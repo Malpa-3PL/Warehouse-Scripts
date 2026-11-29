@@ -693,6 +693,88 @@ const tick = async (k = 6) => { for (let i = 0; i < k; i++) await flush(); };
   eq('job complete after the last short pick', T.State.screen, 'JOB_COMPLETE');
   eq('one pick-short', n('pick-short', 'POST'), 1);
 
+  console.log('\n12. 4.18.5 - cart + count survive re-entering the same job');
+  const CL = (id, job, ref, pos) => ({
+    id, job_id: job, job_instruction_group_id: null, reference_number: ref, cluster_position_id: pos,
+    quantity: 1, item_id: 1, from_location_id: 1,
+    fromLocation: { location_code: 'A10-B08-S102' }, item: ITEM, itemUnitOfMeasure: { id: 7, factor: 1 },
+  });
+  const C30 = CL(9000030, 555, '68087', 10);
+  const jobRows = Array.from({ length: 51 }, (_, i) => ({ id: i + 1, reference_number: i < 2 ? ['68087', '68086'][i] : 'S' + i,
+    quantity: 1, job_instruction_group_id: null }));
+  const S = T.State;
+  T.Busy.end(); S.reset(); T.clearInflight();
+  sandbox.sessionStorage.removeItem('mpk_resume');
+  S.profiles = [{ id: 40, name: 'Group 1', initiation_method: 1 }];
+  S.profile = S.profiles[0];
+  S.containerTypes = [{ container_number_prefix: 'G', name: 'Tote Green' }];
+  S.jobId = 555; S.instruction = C30;
+  S.containersByPosition = { 9: 'G147', 10: 'G099' };
+  S.toteContents = {
+    G147: { tote: 'G147', pos: 9,  items: [{ sku: 'X', qty: 1, ship: '68086' }] },
+    G099: { tote: 'G099', pos: 10, items: [{ sku: 'Y', qty: 1, ship: '68087' }] },
+  };
+  S.lastPick = { sku: 'ORANGEDRINKBOTTLE', desc: '', qty: 1, uom: '', tote: 'G147', pos: 9, at: Date.now() };
+  S.pickProgress = { current: 30, total: 51 };
+  S.screen = 'PICK_ITEM';
+
+  // Session lapses mid-pick: the next Canary7 call 401s.
+  stubFetch({ 'job/job-instruction&job_id=': { __status: 401, __body: {} } });
+  await T.fetchJobInstructions(555); await tick();
+  const dismiss = sandbox.document.getElementById('mpk-session-dismiss');
+  ok('session-expired banner shown', !!dismiss);
+  const saved = T.loadPickResumeState();
+  ok('cart saved the moment the session expired',
+     saved && saved.containersByPosition[10] === 'G099' && saved.pickProgressCurrent === 30);
+  dismiss && dismiss.click();
+  eq('Dismiss still resets to the queue list', [S.screen, Object.keys(S.containersByPosition).length], ['PROFILE_SELECT', 0]);
+
+  // Log back in, Start picking: Canary7 hands back the SAME job.
+  stubFetch({
+    'get-job-instructions': [CL(9000030, 555, '68087', 10)],
+    'get-job-summary': { total_instructions: 51, total_shipments: 51, total_quantity: 51 },
+    'job/job-instruction&job_id=': jobRows,
+    'change-sequence': {},
+  });
+  T.renderProfileSelect();
+  T.R.profileSel.value = '40';
+  await T.onStartPicking(); await tick();
+  eq('summary shown for the same job', [S.screen, S.jobId], ['JOB_SUMMARY', 555]);
+  await T.onAcceptJob(); await tick();
+  eq('pick screen', S.screen, 'PICK_ITEM');
+  eq('cart positions restored', S.containersByPosition, { 9: 'G147', 10: 'G099' });
+  ok('tote contents restored', S.toteContents.G099 && S.toteContents.G147);
+  eq('counter carries on, not 1 / 51', [S.pickProgress.current, S.pickProgress.total], [30, 51]);
+  const html12 = sandbox.document.getElementById('mpk-root')._html || '';
+  ok('header shows 30 / 51', html12.includes('30 / 51 picks'));
+  ok('position 10 strip shows its tote', /mpk-cluster-container assigned[^>]*>G099</.test(html12));
+  ok('last-scanned strip is back', /id="mpk-last"[\s\S]*?G147/.test(html12));
+  eq('Cart Positions counts 2 totes', T.cartSlots().slots.filter(s => s.tote).length, 2);
+
+  // A DIFFERENT job must never inherit the snapshot.
+  S.reset(); S.profile = S.profiles[0];
+  stubFetch({ 'get-job-instructions': [CL(9100001, 777, 'Z1', 10)], 'job/job-instruction&job_id=': [], 'get-job-summary': null });
+  T.renderProfileSelect(); T.R.profileSel.value = '40';
+  await T.onStartPicking(); await tick();
+  await T.onAcceptJob(); await tick();
+  eq('different job starts with an empty cart', Object.keys(S.containersByPosition).length, 0);
+  eq('...and counts from 1', S.pickProgress.current, 1);
+  eq('adoptSavedCart refuses it', T.adoptSavedCart(S.instruction), false);
+
+  // Closing from the queue list no longer throws the snapshot away.
+  sandbox.sessionStorage.setItem('mpk_resume', JSON.stringify(saved));
+  S.screen = 'PROFILE_SELECT';
+  T.closeUI();
+  ok('close from the queue list keeps the saved cart', !!T.loadPickResumeState());
+  // Closing from the multi-tote question saves the cart (was cleared).
+  sandbox.sessionStorage.removeItem('mpk_resume');
+  S.profile = S.profiles[0]; S.jobId = 555; S.instruction = C30;
+  S.containersByPosition = { 10: 'G099' }; S.pickProgress = { current: 31, total: 51 };
+  S.screen = 'TOTE_CONFIRM';
+  T.closeUI();
+  ok('close from the tote question saves the cart',
+     (T.loadPickResumeState() || {}).containersByPosition && T.loadPickResumeState().containersByPosition[10] === 'G099');
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })().catch((e) => { console.log('HARNESS CRASH: ' + (e && e.stack || e)); process.exit(1); });

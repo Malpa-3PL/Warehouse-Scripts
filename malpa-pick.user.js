@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.18.4
+// @version      4.18.5
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,10 @@
 (function () {
   'use strict';
 
+  // 4.18.5 - Cart and pick count survive re-entering the same job by ANY route
+  // (session expired -> Dismiss -> Start picking, "Not now" on Resume, close
+  // from the tote question): Accept adopts the saved cart when Canary7 hands
+  // back the job it was saved for. Was: 0 totes and "1 / 51" mid-job.
   // 4.18.4 - Resume keeps the cart; each tote is checked against the shipment
   // it holds and only stale positions are dropped (4.18.3 wiped good carts).
   // 4.18.3 - Resume no longer carries the saved cart (tote per position, tote
@@ -1348,12 +1352,60 @@
     } catch(_) { return null; }
   }
 
+  // 4.18.5 - screens where a job is mid-pick and the cart must be kept.
+  // TOTE_CONFIRM / PICKING / PERFORMING were missing from closeUI's list, so a
+  // close from the multi-tote question wiped the saved cart.
+  const MID_PICK_SCREENS = ['PICK_ITEM', 'SCAN_CONTAINER', 'QTY_MODAL', 'TRANSITIONING',
+    'SHORT_PICK_LOCATION', 'SHORT_PICK_REASON', 'TOTE_CONFIRM', 'PICKING', 'PERFORMING'];
+
+  /**
+   * 4.18.5 - THE "0 totes, 1 / 51" BUG. The saved cart was only read back by
+   * the Resume banner, which shows once, when the tab opens. Every other way
+   * back into a job the picker already had (session expired -> Dismiss ->
+   * Start picking; "Start fresh" on the banner, which cannot unassign the job
+   * in Canary7) loaded that SAME job with an empty cart and the counter at 1,
+   * and the next pick then overwrote the good snapshot for good.
+   *
+   * Now every job entry (Accept) adopts the snapshot when Canary7 hands back
+   * the job it was saved for. A different job never inherits it; individual
+   * totes are still checked per pick by toteForPosition() / pruneStaleCart().
+   * Returns true when something was restored.
+   */
+  function adoptSavedCart(instruction) {
+    const s = loadPickResumeState();
+    if (!s || !instruction) return false;
+    if (State.profile && s.profileId != null && String(s.profileId) !== String(State.profile.id)) return false;
+    if (!isSameResumeJob(s, instruction)) return false;
+
+    // Saved entries fill the gaps; anything already in memory wins.
+    State.containersByPosition = Object.assign({}, s.containersByPosition || {}, State.containersByPosition || {});
+    State.toteContents = Object.assign({}, s.toteContents || {}, State.toteContents || {});
+    if (!State.lastPick && s.lastPick) State.lastPick = s.lastPick;
+
+    const savedCur = Number(s.pickProgressCurrent) || 1;
+    const p = State.pickProgress || {};
+    const total = (typeof p.total === 'number' && p.total > 0) ? p.total
+      : (Number(s.pickProgressTotal) > 0 ? Number(s.pickProgressTotal) : (p.total || '?'));
+    State.pickProgress = { current: Math.max(Number(p.current) || 1, savedCur), total };
+
+    if (State.allInstructions && State.allInstructions.length) {
+      pruneStaleCart(new Set(State.allInstructions.map(i => String(i.reference_number || '')).filter(Boolean)));
+    }
+    console.log('[MalpaPick] adopted saved cart for job', instruction.job_id,
+      '- positions:', Object.keys(State.containersByPosition).length,
+      'progress:', State.pickProgress.current + '/' + State.pickProgress.total);
+    return true;
+  }
+
   // Session expiry - show a clear banner over whatever screen is active
   let _sessionExpiredShown = false;
   function _showSessionExpired() {
     if (_sessionExpiredShown) return;
     _sessionExpiredShown = true;
     const root = document.getElementById('mpk-root');
+    // 4.18.5 - keep the cart: Dismiss below resets State, and without this
+    // the snapshot was whatever the last perform saved (or nothing).
+    if (MID_PICK_SCREENS.includes(State.screen)) savePickResumeState();
     if (!root) return;
     // Overlay the current screen
     // A 401 mid-perform must not leave the busy lock up behind this banner.
@@ -3961,6 +4013,10 @@
         State.pickProgress = { current: 1, total: total || '?' };
       }
 
+      // 4.18.5 - same job as the saved one? Bring its cart and count back
+      // BEFORE anything can save over the snapshot.
+      adoptSavedCart(State.instruction);
+
       // Build container prefix list for fast O(1) validation
       State.containerPrefixes = State.containerTypes
         .map(ct => (ct.container_number_prefix || '').toUpperCase())
@@ -4843,7 +4899,7 @@
         Pick ${_esc(String(resumeState.pickProgressCurrent))} of ${_esc(String(resumeState.pickProgressTotal))}
       </div>
       <button id="mpk-resume-yes" class="mpk-btn mpk-btn-primary" style="max-width:340px">Resume pick</button>
-      <button id="mpk-resume-no" class="mpk-btn mpk-btn-secondary" style="max-width:340px">Start fresh</button>`;
+      <button id="mpk-resume-no" class="mpk-btn mpk-btn-secondary" style="max-width:340px">Not now</button>`;
 
     root.style.position = 'relative';
     root.appendChild(banner);
@@ -4853,8 +4909,11 @@
       await _resumePickFromState(resumeState);
     });
 
+    // 4.18.5 - was "Start fresh" + clearPickResumeState(). It could not start
+    // anything fresh: Canary7 still has the job assigned, hands the same job
+    // straight back, and the cart was gone. The snapshot is now kept and only
+    // ever applied to that same job (adoptSavedCart on Accept).
     document.getElementById('mpk-resume-no')?.addEventListener('click', () => {
-      clearPickResumeState();
       banner.remove();
     });
   }
@@ -6110,17 +6169,16 @@
     // write was in flight. Refuse; the ledger + reconcile handle crashes.
     if (Busy.isActive()) { Busy.blocked('close'); return false; }
     // Unassign job if picker closes during summary (job assigned but not accepted)
+    // 4.18.5 - the saved cart is no longer cleared here. It used to be wiped
+    // on any close from the queue list or summary - e.g. straight after a
+    // session-expired Dismiss, which is exactly when it is needed. It is only
+    // ever applied to the job it was saved for, and renderJobComplete clears it.
     const preAcceptScreens = ['JOB_SUMMARY', 'JOB_NUM_ENTRY'];
-    const activePickScreens = ['PICK_ITEM','SCAN_CONTAINER','QTY_MODAL','TRANSITIONING',
-                                'SHORT_PICK_LOCATION','SHORT_PICK_REASON'];
     if (preAcceptScreens.includes(State.screen) && State.jobId) {
       unassignJob(State.jobId);
-      clearPickResumeState();
-    } else if (activePickScreens.includes(State.screen) && State.jobId) {
+    } else if (MID_PICK_SCREENS.includes(State.screen) && State.jobId) {
       // Mid-pick close - save resume state so picker can continue on re-open
       savePickResumeState();
-    } else {
-      clearPickResumeState();
     }
     document.removeEventListener('keydown', onGlobalKey);
     window.removeEventListener('resize', measureHeight);
@@ -6247,7 +6305,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.4',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.5',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
@@ -6260,7 +6318,7 @@
     reconcileInflightOnEntry, loadInflight, saveInflight, clearInflight,
     fetchJobInstructions, countPickActions, prefetchGroupRecord, loadGroupRecordIfNeeded,
     get groupCache() { return _groupCache; },
-    isSameResumeJob, toteForPosition, pruneStaleCart, _resumePickFromState, savePickResumeState, loadPickResumeState,
+    isSameResumeJob, adoptSavedCart, toteForPosition, pruneStaleCart, _resumePickFromState, savePickResumeState, loadPickResumeState,
     _onScan, onItemScan, onContainerScan, renderPickScreen, renderContainerScan,
     renderJobSummary, onAcceptJob, onStartPicking, onShortPickConfirm, injectCSS,
   };
