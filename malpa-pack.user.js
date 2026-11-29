@@ -1,16 +1,13 @@
 // ==UserScript==
-// @name         Malpa Pack v5
-// @namespace    https://malpa.canary7.com
-// @version      5.0.0-nl.10
-// @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
-// @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
-// @description  Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
+// @name         Malpa Pack v5 (TEST)
+// @namespace    https://malpa.canary7.com/test
+// @version      5.1.0-test.8
+// @description  TEST BUILD, kept apart from GitHub (no update URL). Turn the live Malpa Pack OFF on the station while this one is on. 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
-// @connect      metrics.malpasoft.com
 // @connect      api.retool.com
 // @connect      192.168.1.27
 // @run-at       document-idle
@@ -53,7 +50,7 @@
 // ═════════════════════════════════════════════════════════════════════════════
 const __NL = (function () {
   'use strict';
-  const VERSION = '5.0.0-nl.10';
+  const VERSION = '5.1.0-test.8';
   const ORIG = {
     fetch: (typeof fetch === 'function') ? fetch : null,
     gm: (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : undefined,
@@ -786,8 +783,13 @@ const __NL = (function () {
   // Same expected-carton source as the standalone Pack Prompt script.
   // Card 581 maps shipment number → expected carton label, then we map that
   // label to a Canary7 container type for dimensions/scan confirmation.
-  const PACK_PROMPT_LABELS_URL = 'https://metrics.malpasoft.com/api/card/581/query';
-  const PACK_PROMPT_LABELS_API_KEY = 'mb_xjGqmq4S/Ckn49W+J8nZqS971EbpWUrz0DKmRRIlkKQ=';
+  //
+  // 5.1.0 — asked of the VM (canary7-proxy GET /expected-cartons), which holds
+  // the Metabase key, exactly as malpa-pick asks it for /pick-queues. The key
+  // that used to sit here could no longer run card 581 once the card moved into
+  // the "Tamper Monkey" collection (4 Nov), which is why the suggested-carton
+  // card read LOOKUP UNAVAILABLE. Same row shape back: [shipment, label, code].
+  const PACK_PROMPT_LABELS_URL = 'http://192.168.1.27:8790/expected-cartons';
 
   const PERF = { enabled: true };
 
@@ -849,17 +851,13 @@ const __NL = (function () {
         const t0 = perfNow(); // v3.3.85: for the OpenReplay breadcrumb below
         if (typeof GM_xmlhttpRequest === 'function') {
           GM_xmlhttpRequest({
-            method: 'POST',
+            method: 'GET',
             url: PACK_PROMPT_LABELS_URL,
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'X-API-Key': PACK_PROMPT_LABELS_API_KEY,
-            },
-            data: JSON.stringify({ parameters: [] }),
+            headers: { Accept: 'application/json' },
             timeout: 20000,
             onload: res => {
               orBreadcrumb('metabase_card581', { status: res.status, ms: Math.round(perfNow() - t0) });
+              if (res.status >= 400) { reject(new Error(`VM answered ${res.status}`)); return; }
               try { resolve(parseRows(res.responseText ? JSON.parse(res.responseText) : null)); }
               catch (e) { reject(e); }
             },
@@ -869,18 +867,9 @@ const __NL = (function () {
           return;
         }
 
-        fetch(PACK_PROMPT_LABELS_URL, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            'X-API-Key': PACK_PROMPT_LABELS_API_KEY,
-          },
-          body: JSON.stringify({ parameters: [] }),
-        })
-          .then(r => r.json())
-          .then(payload => resolve(parseRows(payload)))
-          .catch(reject);
+        // The VM is plain http on the LAN: a page fetch from https Canary7 would be
+        // blocked as mixed content, so without GM_xmlhttpRequest there is no lookup.
+        reject(new Error('GM_xmlhttpRequest unavailable'));
       });
     },
 
@@ -3388,9 +3377,12 @@ const __NL = (function () {
   // NETLOG nl.9: the queue moves on when this order's label call returns (its label is
   // already with PrintNode), not when its set-carrier-piece-no finishes.
   let _consignRelease = null;
+  let _consignActive = 0;   // 5.1.0 — consign chains queued or running (unassign guard)
   function _enqueueConsign(fn) {
     let release; const released = new Promise(r => { release = r; });
+    _consignActive++;
     const run = _consignChain.then(() => { _consignRelease = release; return fn(); });
+    run.then(() => { _consignActive--; }, () => { _consignActive--; });
     _consignChain = Promise.race([run.catch(() => {}), released]);
     return run;
   }
@@ -3831,6 +3823,7 @@ const __NL = (function () {
       userName: currentOperatorName(),
     });
     EventLog.err(`⛔ ${row.shipmentNo} failed at ${stage}: ${row.reason}`);
+    try { if (typeof PK !== 'undefined') PK.exceptions(row.shipmentNo, shipmentHeaderId, row.reason); } catch (_) {}
 
     // v3.6.0 — show the banner NOW, before the three network calls below.
     //
@@ -4202,8 +4195,23 @@ const __NL = (function () {
       popup.append(btn);
     }
 
-    document.body.append(overlay, popup);
+    // 5.1.0-test.6 — mount inside the pack screen, not on the page. On the page
+    // it followed the packer to every other Canary7 tab (e.g. to make the label
+    // by hand) and blocked all of it. In the view it hides with the pack screen
+    // and is still waiting when they come back.
+    const _hostView = document.getElementById('mp-tab-view');
+    if (_hostView) { overlay.classList.add('mp-in-view'); popup.classList.add('mp-in-view'); _hostView.append(overlay, popup); }
+    else document.body.append(overlay, popup);
     _handoffBannerNodes = [overlay, popup];
+    // 5.1.0-test.6 — never leave the choice greyed out for good: if the
+    // hand-off lookup stalls, offer the buttons anyway after 20 s.
+    if (resolving) setTimeout(() => {
+      try {
+        if (_handoffBannerNodes && _handoffBannerNodes[1] === popup && popup.isConnected) {
+          showHandoffBanner(ErroredShipments.find(row.shipmentHeaderId) || row);
+        }
+      } catch (_) {}
+    }, 20000);
     // Once per error, not once per re-render as the handoff resolves.
     if (!replacing) beep('err');
   }
@@ -5825,6 +5833,131 @@ color: #b91c1c;
 .mp-ship-card.open .mp-ship-toggle .arr { transform: rotate(180deg); }
 .mp-ship-body { display: none; margin-top: 10px; }
 .mp-ship-card.open .mp-ship-body { display: block; }
+
+/* ══ 5.1.0 — feature CSS only. The script's original look is unchanged; these
+   rules use its own --c7-* palette. ══ */
+:root { --mp-box: #5a3fb5; --mp-box-bg: #f1edfd; }
+
+/* Tote / item / container rows: the input gives way so the button is never cut off. */
+.mp-sg > .mp-si { min-width: 0; width: 100%; }
+.mp-sg > .mp-sb { flex: 0 0 auto; }
+.mp-sb.secondary { background: var(--c7-surf3); color: var(--c7-text); border: 1px solid var(--c7-border2); }
+.mp-sb.secondary:hover:not(:disabled) { background: var(--c7-bg); }
+
+.mp-print-grp { display: flex; align-items: center; gap: 6px; margin-right: 10px; flex-shrink: 0; }
+.mp-print-grp .mp-reprint-btn { margin-right: 0; }
+.mp-unassign-btn.mp-unassign-busy { border-style: dashed; cursor: help; animation: none; }
+
+.mp-note { position: absolute; top: 48px; left: 50%; transform: translateX(-50%); z-index: 20; max-width: min(760px, 92%);
+  padding: 10px 16px; border-radius: var(--c7-r); font: 600 17px var(--c7-font); border: 1px solid; }
+.mp-note.warn { background: var(--c7-amber-bg); color: #92400e; border-color: #f2c15a; }
+.mp-note.crit { background: #fff0f0; color: #b91c1c; border-color: #ffc9c9; }
+
+/* ══ 5.1.0 — the carton step: its own colour, words and sound, so it can't be
+   mistaken for the item-verify scan ══ */
+.mp-carton-confirm { border: 4px solid var(--mp-box) !important; border-radius: 10px; margin: 10px 12px;
+  background: var(--mp-box-bg); padding: 14px !important; animation: mpBoxPulse 1.6s ease-in-out infinite; }
+@keyframes mpBoxPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(90,63,181,0); } 50% { box-shadow: 0 0 0 8px rgba(90,63,181,.22); } }
+.mp-carton-confirm.mp-carton-confirmed { animation: none; border-color: var(--c7-green) !important; background: var(--c7-green-bg); }
+.mp-carton-confirm .mp-expected-carton { border-color: var(--mp-box); background: var(--c7-surf); }
+.mp-box-step-head { display: block; font-size: 24px; font-weight: 800; color: var(--mp-box); text-transform: none; letter-spacing: 0; }
+.mp-expected-title { text-transform: none !important; }
+.mp-expected-name { font-size: 26px !important; }
+.mp-box-scan-in { border: 3px solid var(--mp-box) !important; font-size: 22px !important; font-weight: 700; text-align: center; background: #fff !important; }
+.mp-box-scan-in::placeholder { color: var(--mp-box) !important; opacity: .8; }
+.mp-box-hint { min-height: 20px; font-size: 16px; font-weight: 600; color: var(--mp-box); text-align: center; }
+.mp-box-hint.bad { color: var(--c7-red); }
+.mp-box-shake { animation: mpBoxShake .35s ease; }
+@keyframes mpBoxShake { 0%,100% { transform: none } 25% { transform: translateX(-6px) } 75% { transform: translateX(6px) } }
+
+/* test.6 — Confirm the Carton is a popup: centred over the pack screen, the rest dimmed. */
+#mp-tab-view > .mp-carton-confirm { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  z-index: 36; width: min(620px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto; margin: 0;
+  box-sizing: border-box; padding: 22px !important; border-width: 6px !important; border-radius: 14px;
+  animation: mpBoxPop .18s ease-out, mpBoxPulse 1.6s ease-in-out .18s infinite; }
+#mp-tab-view > .mp-carton-confirm .mp-box-step-head { font-size: 30px; text-align: center; margin-bottom: 6px; }
+#mp-tab-view > .mp-carton-confirm .mp-expected-carton { margin-bottom: 14px; }
+#mp-tab-view > .mp-carton-confirm .mp-box-scan-in { width: 100%; box-sizing: border-box; padding: 14px !important; font-size: 26px !important; }
+#mp-tab-view > .mp-carton-confirm.mp-carton-confirmed { animation: none; }
+#mp-tab-view > .mp-carton-confirm.mp-box-shake { animation: mpBoxPopShake .35s ease; }
+@keyframes mpBoxPop { from { opacity: 0; transform: translate(-50%, -50%) scale(.92); } to { opacity: 1; transform: translate(-50%, -50%) scale(1); } }
+@keyframes mpBoxPopShake { 0%,100% { transform: translate(-50%, -50%) } 25% { transform: translate(calc(-50% - 8px), -50%) } 75% { transform: translate(calc(-50% + 8px), -50%) } }
+.mp-box-backdrop { display: none; position: absolute; inset: 0; z-index: 35; background: rgba(30, 16, 70, .55); }
+#mp-tab-view > .mp-carton-confirm:not([style*="none"]) + .mp-box-backdrop { display: block; }
+#mp-tab-view.finalising > .mp-carton-confirm, #mp-tab-view.finalising > .mp-box-backdrop { display: none !important; }
+/* the title bar (Unassign Job, Reprint, Update Consignment) stays usable above the dimmed screen */
+#mp-tab-view:has(> .mp-carton-confirm:not([style*="none"])) > .mp-titlebar { position: relative; z-index: 37; }
+
+/* test.6 — the error hand-off popup lives in the pack screen (hides with it) */
+#mp-tab-view > .mp-popup-overlay.mp-in-view { position: absolute; z-index: 60; }
+#mp-tab-view > .mp-handoff-popup.mp-in-view { position: absolute; z-index: 61; max-height: calc(100% - 24px); overflow: auto; }
+
+/* test.8 — order badge: its own button, with the list of orders packed here */
+.mp-orders-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px 0 4px; margin: 0 16px 0 10px;
+  background: var(--c7-surf); border: 1px solid var(--c7-border2); border-radius: var(--c7-r); cursor: pointer;
+  font-family: var(--c7-font); flex-shrink: 0; color: var(--c7-text); }
+.mp-orders-btn:hover, .mp-orders-btn.open { border-color: var(--c7-teal); background: #eef9fd; }
+.mp-orders-btn .mp-ship-badge { margin-left: 0; height: 22px; font-size: 13px; cursor: pointer; }
+.mp-orders-count { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--c7-teal); color: #fff;
+  font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; }
+.mp-orders-arr { font-size: 12px; color: var(--c7-muted); }
+.mp-orders-pop { position: absolute; top: 44px; z-index: 500; width: min(600px, calc(100% - 16px)); max-height: 70%; overflow: auto;
+  background: var(--c7-surf); border: 1px solid var(--c7-border); border-radius: 0 0 8px 8px; box-shadow: 0 10px 30px rgba(0,0,0,.18);
+  font-family: var(--c7-font); color: var(--c7-text); }
+.mp-orders-head { position: sticky; top: 0; display: flex; justify-content: space-between; align-items: center; padding: 10px 14px;
+  background: var(--c7-surf2); border-bottom: 1px solid var(--c7-border); font-weight: 700; font-size: 15px; }
+.mp-orders-sub { font-weight: 600; font-size: 13px; color: var(--c7-muted2); }
+.mp-orders-empty { padding: 18px 14px; color: var(--c7-muted2); font-size: 15px; }
+.mp-orders-day { padding: 8px 14px 4px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--c7-muted2); }
+.mp-orders-row { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--c7-border); }
+.mp-orders-info { flex: 1; min-width: 0; }
+.mp-orders-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mp-orders-time { font-family: var(--c7-mono); font-size: 13px; color: var(--c7-muted2); }
+.mp-orders-no { font-weight: 700; font-size: 15px; }
+.mp-orders-st { font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 10px; }
+.mp-orders-st.ok { background: var(--c7-green-bg); color: #4f9c2f; }
+.mp-orders-st.err { background: #fff0f0; color: #b91c1c; }
+.mp-orders-st.run { background: var(--c7-amber-bg); color: #92400e; }
+.mp-orders-meta { font-size: 13px; color: var(--c7-muted2); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-orders-fix { flex-shrink: 0; font: 600 13px var(--c7-font); padding: 5px 10px; border-radius: var(--c7-r); cursor: pointer;
+  border: 1px solid var(--c7-border2); background: var(--c7-surf); color: var(--c7-text); }
+.mp-orders-fix:hover { border-color: var(--c7-teal); color: var(--c7-teal); }
+
+/* test.6 — ✕ on the finishing card */
+.mp-nl9-fin-x { margin-left: 10px; width: 34px; height: 34px; border-radius: 50%; border: 2px solid currentColor;
+  background: #fff; color: inherit; font-size: 18px; font-weight: 800; line-height: 1; cursor: pointer; flex: 0 0 auto; }
+.mp-nl9-fin-x:hover { background: rgba(0,0,0,.06); }
+
+/* ══ 5.1.0 — UPDATE CONSIGNMENT panel ══ */
+.mp-uc-overlay { position: fixed; inset: 0; z-index: 2147483640; background: rgba(0,0,0,.5);
+  display: flex; align-items: center; justify-content: center; font-family: var(--c7-font); }
+.mp-uc-card { background: var(--c7-surf); color: var(--c7-text); width: min(860px, 94vw); max-height: 88vh; overflow: auto;
+  border-radius: 10px; border: 1px solid var(--c7-border); box-shadow: 0 16px 48px rgba(0,0,0,.3); }
+.mp-uc-head { display: flex; align-items: center; gap: 10px; padding: 16px 20px; border-bottom: 1px solid var(--c7-border); border-top: 4px solid var(--c7-teal); border-radius: 10px 10px 0 0; }
+.mp-uc-head h2 { margin: 0; font-size: 22px; font-weight: 700; }
+.mp-uc-x { margin-left: auto; background: none; border: 0; font-size: 26px; cursor: pointer; color: var(--c7-muted2); }
+.mp-uc-body { padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; font-size: 17px; }
+.mp-uc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.mp-uc-in { font: inherit; font-size: 18px; padding: 8px 10px; border: 1px solid var(--c7-border2); border-radius: var(--c7-r); color: var(--c7-text); background: #fff; }
+.mp-uc-in:focus { outline: none; border-color: var(--c7-teal); }
+.mp-uc-btn { font: inherit; font-weight: 600; font-size: 17px; padding: 9px 16px; border-radius: var(--c7-r); cursor: pointer;
+  border: 1px solid var(--c7-border2); background: var(--c7-surf); color: var(--c7-text); }
+.mp-uc-btn:hover:not(:disabled) { background: var(--c7-surf3); }
+.mp-uc-btn:disabled { opacity: .45; cursor: not-allowed; }
+.mp-uc-btn.primary { background: var(--c7-teal); border-color: var(--c7-teal); color: #fff; }
+.mp-uc-btn.primary:hover:not(:disabled) { background: #1985ac; }
+.mp-uc-table { width: 100%; border-collapse: collapse; }
+.mp-uc-table th { text-align: left; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--c7-muted2); padding: 6px; border-bottom: 1px solid var(--c7-border); }
+.mp-uc-table td { padding: 6px; border-bottom: 1px solid var(--c7-border); vertical-align: middle; }
+.mp-uc-table td .mp-uc-in { width: 84px; }
+.mp-uc-table td.trk { font-family: var(--c7-mono); font-size: 13px; color: var(--c7-muted2); }
+.mp-uc-table tr.new td.trk { color: var(--c7-teal); }
+.mp-uc-msg { padding: 10px 12px; border-radius: var(--c7-r); font-size: 16px; display: none; }
+.mp-uc-msg.ok { display: block; background: var(--c7-green-bg); color: #4f9c2f; }
+.mp-uc-msg.err { display: block; background: #fff0f0; color: #b91c1c; }
+.mp-uc-msg.info { display: block; background: var(--c7-surf3); color: var(--c7-text); }
+.mp-uc-foot { display: flex; gap: 10px; justify-content: flex-end; padding: 14px 20px; border-top: 1px solid var(--c7-border); background: var(--c7-surf2); border-radius: 0 0 10px 10px; }
+.mp-uc-pick { display: flex; flex-direction: column; gap: 6px; }
 </style>`);
   }
 
@@ -6085,6 +6218,22 @@ color: #b91c1c;
     unassignBtn.disabled = true;
     unassignBtn.title = 'Enter a tote number, then click to unassign its job';
     unassignBtn.addEventListener('click', async () => {
+      // 5.1.0 — never pull a job out from under work that is still running.
+      const busyWhy = unassignBlockedReason();
+      if (busyWhy) {
+        flashNote(`🔒 Unassign is locked: ${busyWhy}`, 'warn');
+        setStatus(`Can't unassign now — ${busyWhy}`, 'warn');
+        EventLog.err(`Unassign refused: ${busyWhy}`);
+        beep('err');
+        return;
+      }
+      // 5.1.0-test.6 — Abort order is gone; this button does its job. With an
+      // order open here: reason popup -> error handler + error label -> unassign.
+      if (unassignNeedsHandoff()) {
+        const jobId = _currentJobId;
+        AB.open({ after: () => unassignAfterHandoff(jobId) });
+        return;
+      }
       unassignBtn.disabled = true;
 
       try {
@@ -6103,9 +6252,18 @@ color: #b91c1c;
           _currentJobId = jobId;
         }
 
+        // Re-check: the job lookup above awaited, and a load may have started.
+        const busyNow = unassignBlockedReason();
+        if (busyNow) throw new Error(`stopped — ${busyNow}`);
         unassignBtn.textContent = '⛔ Unassigning…';
         setStatus(`Unassigning job ${jobId}…`, 'loading');
-        await unassignJob(jobId);
+        try {
+          await unassignJob(jobId);
+        } catch (e) {
+          // Already free is the outcome the operator wanted.
+          if (!/already unassigned/i.test(String(e.message))) throw e;
+        }
+        try { JR.release(jobId); } catch (_) {}
 
         _currentJobId = null;
         unassignBtn.classList.remove('mp-unassign-alert');
@@ -6206,10 +6364,23 @@ color: #b91c1c;
       }
     });
 
-    titlebar.append(tabChip, logPill, shipBadge, reprintBtn);
+    // 5.1.0 — fix a consignment's parcels at AusPost and reprint (see UC).
+    const updConsBtn = h('button', { cls: 'mp-reprint-btn mp-updcons-btn', title: 'Change the boxes on a consignment at AusPost and reprint its labels' }, '📦 Update Consignment');
+    updConsBtn.addEventListener('click', (e) => { e.stopPropagation(); UC.open(); });
+    const printGrp = h('div', { cls: 'mp-print-grp' });
+    printGrp.append(reprintBtn, updConsBtn);
+    // 5.1.0-test.8 — the order badge is its own button (it sat against Reprint
+    // and read as part of it). It opens the list of orders this packer packed.
+    const ordersBtn = h('button', { cls: 'mp-orders-btn', id: 'mp-orders-btn', type: 'button', title: 'Last order. Click for every order you packed here' });
+    const ordersCount = h('span', { cls: 'mp-orders-count', id: 'mp-orders-count' }, '0');
+    ordersBtn.append(shipBadge, ordersCount, h('span', { cls: 'mp-orders-arr' }, '▾'));
+    titlebar.append(tabChip, logPill, ordersBtn, printGrp);
     view.append(titlebar);
     view.append(dcPopover); // popover sits outside tabChip so it can overflow below titlebar
     view.append(logPopover); // log popover also outside tabChip, right-aligned
+    // 5.1.0-test.8 — PK is defined further down the script: attach once it exists.
+    const _pkAttach = () => { try { if (typeof PK !== 'undefined' && PK) PK.attach(ordersBtn, view); else setTimeout(_pkAttach, 200); } catch (_) {} };
+    _pkAttach();
 
     // ── Layout: left panel + right panel ──────────────────────────────────
     const layout = h('div', { cls: 'mp-layout' });
@@ -6334,20 +6505,21 @@ color: #b91c1c;
     const dimsLbl  = null;
     const expectedCarton = h('div', { cls: 'mp-expected-carton' });
     const expectedCartonTitle = h('div', { cls: 'mp-expected-title' });
-    expectedCartonTitle.innerHTML = '<strong>Expected Carton</strong>';
+    expectedCartonTitle.innerHTML = '<span class="mp-box-step-head">📦 Confirm the Carton</span>';
     const expectedCartonName = h('div', { cls: 'mp-expected-name' }, '—');
     const expectedCartonDims = h('div', { cls: 'mp-expected-dims' }, 'Dimensions —');
     expectedCarton.append(expectedCartonTitle, expectedCartonName, expectedCartonDims);
-    const cartonScanIn = h('input', { cls: 'mp-si', type: 'text', placeholder: 'SCAN TO CONFIRM CONTAINER', autocomplete: 'off' });
+    const cartonScanIn = h('input', { cls: 'mp-si mp-box-scan-in', type: 'text', placeholder: 'Scan Carton', autocomplete: 'off' });
+    const cartonHint = h('div', { cls: 'mp-box-hint' }, '');
     const lIn  = mkHiddenDimInput('length');
     const wdIn = mkHiddenDimInput('width');
     const htIn = mkHiddenDimInput('height');
     const wIn  = mkHiddenDimInput('weight');
-    dimsSection.append(expectedCarton, cartonScanIn, lIn.inp, wdIn.inp, htIn.inp, wIn.inp);
+    dimsSection.append(expectedCarton, cartonScanIn, cartonHint, lIn.inp, wdIn.inp, htIn.inp, wIn.inp);
 
     // ── Item scan ─────────────────────────────────────────────────────────
     const scanSection = h('div', { cls: 'mp-section', style: 'display:none' });
-    const scanLbl = h('label', { cls: 'mp-lbl' }, 'Scan Item');
+    const scanLbl = h('label', { cls: 'mp-lbl' }, 'Scan items');
     const scanGrp = h('div', { cls: 'mp-sg' });
     const scanIn  = h('input', { cls: 'mp-si', type: 'text', placeholder: 'Scan item barcode or SKU…', autocomplete: 'off' });
     const scanBtn = h('button', { cls: 'mp-sb' }, 'OK');
@@ -6383,7 +6555,7 @@ color: #b91c1c;
     left.append(
       locSection, profSection,
       toteSection, shipCard, boxSection, contNoSection,
-      newContCard, dimsSection, scanSection,
+      newContCard, scanSection,
       progWrap, rollbackBanner, actSection,
     );
 
@@ -6417,17 +6589,26 @@ color: #b91c1c;
       <span class="mp-fi">Container <strong id="mp-f-cont">—</strong></span>
       <span class="mp-fi-sep">|</span>
       <span class="mp-fi">Shipment <strong id="mp-f-ship">—</strong></span>
-      <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack v7</span>`;
+      <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack 5.1.0-test.8</span>`;
 
     layout.append(left, right);
     const finaliseOverlay = h('div', { cls: 'mp-finalise-overlay' });
     finaliseOverlay.innerHTML = `<div class="mp-finalise-card"><span class="mp-finalise-spinner"></span><span id="mp-finalise-text">Finalising container… printing label</span></div>`;
-    view.append(layout, foot, finaliseOverlay);
+    // 5.1.0-test.6 — the carton step sits over the whole pack screen, not in the column.
+    const boxBackdrop = h('div', { cls: 'mp-box-backdrop' });
+    view.append(layout, foot, finaliseOverlay, dimsSection, boxBackdrop);
 
     // Inject view into body — fixed positioned overlay
     document.body.appendChild(view);
     positionTabView(view);
     window.addEventListener('resize', () => positionTabView(view));
+    // 5.1.0 — collapsing C7's sidebar fires no window resize, so the view kept
+    // its old left edge and C7's own tab showed through beside it. Follow it.
+    try {
+      const sb = document.querySelector('div.sidebar, .sidebar');
+      if (sb && typeof ResizeObserver === 'function') new ResizeObserver(() => positionTabView(view)).observe(sb);
+    } catch (_) {}
+    const _posTimer = setInterval(() => { if (!view.isConnected) { clearInterval(_posTimer); return; } positionTabView(view); }, 500);
 
     // Activate our tab in the tab bar
     activateMalpaTab();
@@ -6439,6 +6620,7 @@ color: #b91c1c;
       finaliseOverlay,
       queueBadge,
       reprintBtn,
+      updConsBtn,
       retainChk,
       profSel,
       locSection, locIn, locBtn, locGrp,
@@ -6448,7 +6630,7 @@ color: #b91c1c;
       contNoSection, contNoIn, contNoBtn,
       newContCard,
       dimsSection,
-      expectedCartonName, expectedCartonDims, cartonScanIn,
+      expectedCartonName, expectedCartonDims, cartonScanIn, cartonHint,
       wIn: wIn.inp, lIn: lIn.inp, wdIn: wdIn.inp, htIn: htIn.inp,
       scanSection, scanIn, scanBtn, qtyIn,
       progWrap, progBar,
@@ -6519,7 +6701,113 @@ color: #b91c1c;
     console.log(`[MalpaPack] ${type}: ${msg}`);
   }
 
+  /**
+   * 5.1.0 — why the Unassign Job button must not run right now, or null.
+   *
+   * v5 (JR) takes a pack job straight back whenever a move or close is told the
+   * job is "already unassigned". So pressing Unassign mid-order did nothing
+   * useful: the next scan re-assigned the job. Unassign is for a job that is
+   * blocking a LOAD, so it is only allowed when this screen is idle.
+   */
+  function unassignBlockedReason() {
+    try {
+      const ph = Session.phase;
+      // Each reason names what would physically go wrong (PATTERNS 2.4).
+      if (_closeInFlight || ph === 'CLOSING') return 'a box is closing. Unassigning now can leave it without a label.';
+      if (EP.loading) return 'a tote is still loading. Wait for it, then try again.';
+      if (Session.sibpProcessing) return 'an item is still being processed. Wait a moment.';
+      if (typeof AB !== 'undefined' && AB.busy) return 'this order is already being handed to the error handler.';
+      const orderOpen = ['CHOOSE_BOX', 'PACKING'].includes(ph);
+      if (orderOpen && Workflow.usesItemInitiatedFlow()) return 'an order is open here. Finish it first (this pack flow has no error hand-off).';
+      if (!orderOpen && Session.outboundContainer) return 'a box is still open here. Unassigning would strand it. Close it first.';
+      // With an order open, queued moves are sent before the hand-off (AB.run drains them).
+      if (!orderOpen && Q._running + Q._queue.length > 0) return 'item moves are still going to Canary7. Unassigning now loses them.';
+      if (_consignActive > 0) return 'a label is still being made. Unassigning now can stop it printing.';
+      if (typeof PF !== 'undefined' && PF.pending() > 0) return 'a label is still being made. Unassigning now can stop it printing.';
+      if (R.win && R.win.classList.contains('finalising')) return 'the last box is still finalising. Wait for its label.';
+      const j = (typeof FIN !== 'undefined') ? FIN.job : null;
+      if (j && !j.done && Date.now() - (Number(j.stepT0 || j.t0) || 0) < 90000) return 'the last order is still finishing. Wait for its label.';
+    } catch (_) {}
+    return null;
+  }
+
+  /** 5.1.0-test.6 — an order is open here, so Unassign must hand it off first. */
+  function unassignNeedsHandoff() {
+    return ['CHOOSE_BOX', 'PACKING'].includes(Session.phase) && !!ShipmentCache.shipmentHeader;
+  }
+
+  /** 5.1.0-test.6 — second half of Unassign on an open order, after AB.run handed it off. */
+  async function unassignAfterHandoff(jobId) {
+    const b = R.unassignBtn;
+    if (!jobId) {
+      flashNote('Order sent to the error handler. The job number was not known, so the job is still assigned: scan the tote and press Unassign Job.', 'warn', 12000);
+      EventLog.err('Unassign after hand-off skipped: no job id.');
+      return;
+    }
+    try {
+      if (b) { b.disabled = true; b.textContent = '⛔ Unassigning…'; }
+      try {
+        await unassignJob(jobId);
+      } catch (e) {
+        if (!/already unassigned/i.test(String(e.message))) throw e;
+      }
+      try { JR.release(jobId); } catch (_) {}
+      if (_currentJobId === jobId) _currentJobId = null;
+      setStatus(`Order sent to the error handler and job ${jobId} unassigned.`, 'ok');
+      EventLog.ok(`Job ${jobId} unassigned after its order went to the error handler.`);
+      flashNote(`✓ Order sent to the error handler. Job ${jobId} unassigned.`, 'warn', 6000);
+      beep('ok');
+    } catch (err) {
+      EventLog.err(`Order is with the error handler, but unassigning job ${jobId} failed: ${err.message}`);
+      flashNote(`Order is with the error handler, but job ${jobId} is still assigned (${err.message}). Press Unassign Job again.`, 'crit', 12000);
+      beep('err');
+    } finally {
+      if (b) { b.textContent = '⛔ Unassign Job'; b.disabled = false; }
+    }
+  }
+
+  function syncUnassignBusy() {
+    const b = R.unassignBtn;
+    if (!b) return;
+    const why = unassignBlockedReason();
+    // Locked, not greyed out: it stays clickable and a click says why (PATTERNS 2.4).
+    if (why) {
+      if (!b.classList.contains('mp-unassign-busy')) {
+        b.classList.add('mp-unassign-busy');
+        b.disabled = false;
+        if (/Unassign Job$/.test(b.textContent)) b.textContent = '🔒 Unassign Job';
+      }
+      b.title = `Locked: ${why}`;
+    } else if (b.classList.contains('mp-unassign-busy')) {
+      b.classList.remove('mp-unassign-busy');
+      if (b.textContent === '🔒 Unassign Job') b.textContent = '⛔ Unassign Job';
+      const hasTote = !!(R.toteIn && R.toteIn.value.trim());
+      b.disabled = !(hasTote || _currentJobId || b.classList.contains('mp-unassign-alert'));
+      b.title = b.disabled ? 'Enter a tote number above, then click to unassign its job'
+                           : 'Click to unassign the job for this tote';
+    }
+    if (!b.classList.contains('mp-unassign-busy') && unassignNeedsHandoff()) {
+      b.disabled = false;
+      b.title = 'Stop this order: it goes to the error handler, an error label prints, and the job is unassigned';
+    }
+  }
+
+  /** 5.1.0 — a short visible note under the title bar. setStatus() only reaches the Console. */
+  let _noteTimer = null;
+  function flashNote(text, tone = 'warn', ms = 6000) {
+    try {
+      if (!R.win) return;
+      let n = R.win.querySelector('.mp-note');
+      if (!n) { n = document.createElement('div'); n.className = 'mp-note'; n.setAttribute('role', 'status'); R.win.appendChild(n); }
+      n.textContent = text;
+      n.className = `mp-note ${tone}`;
+      clearTimeout(_noteTimer);
+      _noteTimer = setTimeout(() => { try { n.remove(); } catch (_) {} }, ms);
+    } catch (_) {}
+  }
+
   function updateQueueBadge() {
+    syncUnassignBusy();
     if (!R.queueBadge) return;
     const n = Q._running + Q._queue.length;
     R.queueBadge.textContent = `QUEUE ${n}`;
@@ -6709,7 +6997,7 @@ color: #b91c1c;
       if (R.scanSection) {
         R.scanSection.style.display = 'none';
         const lbl = R.scanSection.querySelector('.mp-lbl');
-        if (lbl) lbl.textContent = 'Scan Item';
+        if (lbl) lbl.textContent = 'Scan items';
       }
       if (R.scanIn) {
         R.scanIn.value = '';
@@ -7568,14 +7856,50 @@ color: #b91c1c;
     if (R.qtyIn)   { R.qtyIn.disabled = false; R.qtyIn.value = '1'; }
   }
 
+  /** 5.1.0 — units scanned into the box that is open now (not earlier pieces). */
+  function unitsInCurrentBox() {
+    return ShipmentCache.allItems.reduce((s, t) =>
+      s + Math.max(0, (Number(t.scanned) || 0) - (Number(t._scannedAtPieceStart) || 0)), 0);
+  }
+
+  /**
+   * 5.1.0 — refuse to close an empty box. An empty box still gets a consignment
+   * piece and an AusPost label, which is how "too many containers" turns into a
+   * manual fix at AusPost. Returns true when it refused.
+   *
+   * Before this, Close was enabled on a new box as soon as ANY unit of the order
+   * had been scanned, including units already shut in the previous box.
+   */
+  function refuseEmptyBoxClose(via) {
+    try {
+      if (Session.phase !== 'PACKING' || !Session.outboundContainer) return false;
+      if (!ShipmentCache.allItems.length || unitsInCurrentBox() > 0) return false;
+      const box = Session.outboundContainer.container_no || 'This box';
+      EventLog.err(`Close refused: ${box} is empty (${via || 'close'}).`);
+      setStatus(`⛔ ${box} is empty. Scan an item into it before closing it.`, 'err');
+      beep('err');
+      try {
+        CF.ask({ kind: 'empty_box', tone: 'red', title: `⛔ ${box} is empty`,
+          lines: ['Nothing has been scanned into this box, so it can\'t be closed. An empty box would still get its own AusPost label.',
+                  'Scan the next item into this box. If the order is already fully packed, call a supervisor.'],
+          yes: 'OK', data: { via: via || 'close', box } }).catch(() => {});
+      } catch (_) {}
+      return true;
+    } catch (_) { return false; }
+  }
+
   function updateCloseButtonReady() {
     if (!R.btnClose || Session.phase !== 'PACKING') return;
     const allDone  = ShipmentCache.allDone;
-    const earlyOk  = Workflow.allowEarlyClose() && ShipmentCache.allItems.some(t => t.scanned > 0);
+    const inBox    = unitsInCurrentBox();
+    const earlyOk  = Workflow.allowEarlyClose() && inBox > 0;
+    const empty    = !!Session.outboundContainer && inBox === 0;
 
-    R.btnClose.disabled = (!allDone && !earlyOk);
+    R.btnClose.disabled = empty || (!allDone && !earlyOk);
     R.btnClose.style.opacity = R.btnClose.disabled ? '.55' : '';
-    R.btnClose.title = (!allDone && !earlyOk)
+    R.btnClose.title = empty
+      ? 'This box is empty — scan an item into it first'
+      : (!allDone && !earlyOk)
       ? 'Scan at least one item before closing this container'
       : allDone
         ? 'Close this container'
@@ -7606,6 +7930,16 @@ color: #b91c1c;
       if (track.done) continue;
       if (track.child?._localOnly) continue; // fake split placeholder — not a real C7 child
       if (track.matches(scan)) { matched = track; break; }
+    }
+
+    if (!matched && findContainerTypeByCartonScan(scan)) {
+      // 5.1.0 — a box E-code on the item step.
+      EventLog.err(`Carton barcode "${raw}" scanned on the item step — ignored.`);
+      setStatus('That is a carton barcode. Scan the items first; the carton comes after the last item.', 'err');
+      flashNote('📦 That is a carton barcode. Scan the items first. The carton comes after the last item.', 'crit');
+      beep('err');
+      if (R.scanIn) R.scanIn.focus();
+      return;
     }
 
     if (!matched) {
@@ -7820,7 +8154,42 @@ color: #b91c1c;
     if (R.dimsSection) R.dimsSection.classList.toggle('mp-carton-confirmed', !!confirmed);
   }
 
+  // 5.1.0 — the box step. Packers were scanning their item "confirm" barcode out
+  // of habit straight after the last item, which landed on this prompt and
+  // accepted the suggested box without anyone looking at it. So: it looks and
+  // sounds different, a blank/confirm scan in the first BOX_ARM_MS is refused,
+  // and an item barcode here gets told what it is.
+  const BOX_ARM_MS = 1500;
+  function boxHint(msg, bad) {
+    if (!R.cartonHint) return;
+    R.cartonHint.textContent = msg || '';
+    R.cartonHint.classList.toggle('bad', !!bad);
+    if (bad && R.dimsSection) {
+      R.dimsSection.classList.remove('mp-box-shake');
+      void R.dimsSection.offsetWidth;
+      R.dimsSection.classList.add('mp-box-shake');
+    }
+  }
+  function boxStepChime() {
+    try {
+      const ctx = ac();
+      const now = ctx.currentTime;
+      [[523, 0], [392, 0.16], [523, 0.32]].forEach(([f, off]) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.connect(g); g.connect(ctx.destination);
+        o.type = 'triangle'; o.frequency.value = f;
+        const t = now + off;
+        g.gain.setValueAtTime(0, t);
+        g.gain.linearRampToValueAtTime(0.35, t + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+        o.start(t); o.stop(t + 0.16);
+      });
+    } catch (_) {}
+  }
+
   function showClosePrompt(statusMessage = 'All items verified — scan carton reference to apply dimensions and close.', statusType = 'idle') {
+    const firstShow = !R.dimsSection || R.dimsSection.style.display === 'none';
+    if (firstShow) { Session._boxPromptAt = Date.now(); boxStepChime(); boxHint(''); }
     const suggested = getSuggestedCartonType();
     updateCartonConfirmUI(Session.confirmedCartonType || suggested, !!Session.confirmedCartonType);
     if (R.dimsSection) R.dimsSection.style.display = '';
@@ -7841,6 +8210,27 @@ color: #b91c1c;
 
   async function onCartonConfirmScan(raw) {
     if (Session.phase !== 'PACKING') return;
+
+    // 5.1.0 — an item barcode on the box step: say so, change nothing.
+    const asItem = String(raw || '').trim();
+    if (asItem && !extractCartonCode(asItem) && ShipmentCache.allItems.some(t => t.matches(asItem))) {
+      if (R.cartonScanIn) { R.cartonScanIn.value = ''; R.cartonScanIn.focus(); }
+      setStatus('That is an ITEM barcode. The items are done. Scan the carton now.', 'err');
+      boxHint('⚠ That was an item. Scan the carton E-code, or the confirm barcode.', true);
+      EventLog.err(`Item barcode "${asItem}" scanned on the carton step — ignored.`);
+      beep('err');
+      return;
+    }
+    // 5.1.0 — a blank/confirm scan straight after the prompt appeared is a
+    // habit scan from the item step, not a decision about the box.
+    if (!asItem && Date.now() - (Session._boxPromptAt || 0) < BOX_ARM_MS) {
+      if (R.cartonScanIn) { R.cartonScanIn.value = ''; R.cartonScanIn.focus(); }
+      setStatus('Check the suggested carton, then scan confirm again.', 'err');
+      boxHint('⚠ Too quick. That looked like the item confirm scan. Check the carton, then scan again.', true);
+      EventLog.err('Confirm scan on the carton step ignored — it came within 1.5 s of the prompt.');
+      beep('err');
+      return;
+    }
 
     // Empty scan (e.g. space + Enter from a "confirm" barcode label) — treat as
     // "accept the suggested carton". This mirrors native C7 behaviour where scanning
@@ -7930,6 +8320,7 @@ color: #b91c1c;
   let _closeInFlight = false;
 
   async function onCloseContainer() {
+    if (!_closeInFlight && refuseEmptyBoxClose('close')) return;   // 5.1.0
     if (_closeInFlight) {
       console.warn('[MalpaPack] close already in flight — ignoring duplicate trigger');
       perfMark('close re-entry blocked', perfNow());
@@ -8629,6 +9020,7 @@ color: #b91c1c;
     }, 150);
 
     // v5.0.0 — after a hand-off this said "Shipment complete" (SBDC#71921).
+    if (_handoffBannerNodes && !_handoffBannerNodes[1].isConnected) _handoffBannerNodes = null;   // 5.1.0-test.6: view was closed
     if (_handoffBannerNodes) {
       setStatus('⛔ Last order NOT finished — it has gone to Exceptions. Follow the red popup, then scan the next tote.', 'err');
       return;
@@ -8989,6 +9381,7 @@ color: #b91c1c;
 
   function onGlobalKey(e) {
     if (!R.overlay) return;
+    if (document.querySelector('.mp-uc-overlay')) return;   // 5.1.0 — consignment panel owns the keys
     if (e.key === 'Escape') { closeUI(); return; }
     if (e.key === 'F2')  { e.preventDefault(); R.scanIn && R.scanIn.focus(); }
     if (e.key === 'F3')  { e.preventDefault(); R.toteIn && R.toteIn.focus(); }
@@ -9743,7 +10136,7 @@ color: #b91c1c;
       if (R.scanSection) {
         R.scanSection.style.display = '';
         const lbl = R.scanSection.querySelector('.mp-lbl');
-        if (lbl) lbl.textContent = 'Scan Item';
+        if (lbl) lbl.textContent = 'Scan items';
       }
       if (R.scanIn) {
         if (st.placeholder == null) st.placeholder = R.scanIn.placeholder;
@@ -10073,7 +10466,7 @@ color: #b91c1c;
 
     function blocked() {
       if (!viewUp()) return 'view';
-      if (document.querySelector('.mp-popup-overlay, .mp-multitote-overlay, .mp-nl7-fail-overlay, .mp-nl8-tote-overlay, .mp-nl8-abort-overlay, .mp-nl9-confirm-overlay')) return 'popup';
+      if (document.querySelector('.mp-popup-overlay, .mp-multitote-overlay, .mp-nl7-fail-overlay, .mp-nl8-tote-overlay, .mp-nl8-abort-overlay, .mp-nl9-confirm-overlay, .mp-uc-overlay')) return 'popup';
       try { if (typeof PF !== 'undefined' && PF.alertOpen()) return 'pf-alert'; } catch (_) {}
       const list = R.profSel && R.profSel._list;
       if (list && list.style.display !== 'none') return 'profile-list';
@@ -10550,15 +10943,14 @@ color: #b91c1c;
       btn.addEventListener('click', open);
       R.actSection.appendChild(btn);
     }
-    setInterval(() => {
-      try {
-        ensureButton();
-        if (btn) btn.disabled = busy || Session.phase !== 'PACKING' || !ShipmentCache.shipmentHeader || Workflow.usesItemInitiatedFlow();
-      } catch (_) {}
-    }, 400);
+    // 5.1.0-test.6 — no separate Abort button: Unassign Job opens this popup.
+    void ensureButton;
 
-    function open() {
-      if (busy || Session.phase !== 'PACKING' || !ShipmentCache.shipmentHeader) return;
+    let _after = null;
+    function open(opts = {}) {
+      if (busy || !['PACKING', 'CHOOSE_BOX'].includes(Session.phase) || !ShipmentCache.shipmentHeader) return;
+      if (document.querySelector('.mp-nl8-abort-overlay')) return;
+      _after = typeof opts.after === 'function' ? opts.after : null;
       const shipNo = ShipmentCache.shipmentHeader?.shipment_number || '—';
       const ov = document.createElement('div');
       ov.className = 'mp-nl8-abort-overlay';
@@ -10568,10 +10960,10 @@ color: #b91c1c;
       S(box, { background: '#fff', color: '#111', 'max-width': '720px', width: '92vw', 'border-radius': '8px',
         padding: '22px 26px', border: '8px solid #b91c1c', 'box-shadow': '0 6px 30px rgba(0,0,0,.5)' });
       const h1 = document.createElement('div');
-      h1.textContent = `⛔ Abort order ${shipNo}?`;
+      h1.textContent = `⛔ Unassign Job: stop order ${shipNo}?`;
       S(h1, { 'font-size': '26px', 'font-weight': '800', color: '#b91c1c', 'margin-bottom': '8px' });
       const p = document.createElement('div');
-      p.textContent = 'The order goes to the error handler and an error label prints at your desk. Type why you are aborting:';
+      p.textContent = 'The order goes to the error handler, an error label prints at your desk, and the job is unassigned. Type why you are stopping it:';
       S(p, { 'margin-bottom': '10px' });
       const ta = document.createElement('textarea');
       ta.className = 'mp-nl8-abort-reason';
@@ -10589,7 +10981,7 @@ color: #b91c1c;
         b.addEventListener('keydown', ev => { ev.preventDefault(); ev.stopPropagation(); }, true);   // mouse only
         return b;
       };
-      const go = mk('⛔ Abort and print error label', '#b91c1c', '#fff', '#b91c1c');
+      const go = mk('⛔ Unassign and print error label', '#b91c1c', '#fff', '#b91c1c');
       const cancel = mk('← Keep packing', '#fff', '#166534', '#16a34a');
       go.disabled = true;
       S(go, { opacity: '.5' });
@@ -10599,12 +10991,13 @@ color: #b91c1c;
         go.style.setProperty('opacity', ok ? '1' : '.5', 'important');
       });
       const close = () => { ov.remove(); setTimeout(() => { if (R.scanIn && !R.scanIn.disabled) R.scanIn.focus(); }, 50); };
-      cancel.addEventListener('click', () => { log('nl8_abort_cancel', { shipmentNo: shipNo }); close(); });
+      cancel.addEventListener('click', () => { _after = null; log('nl8_abort_cancel', { shipmentNo: shipNo }); close(); });
       go.addEventListener('click', () => {
         const why = ta.value.trim();
         if (why.length < 3) return;
         close();
-        run(why);
+        const after = _after; _after = null;
+        run(why).then(ok => { if (ok && after) return after(); }).catch(() => {});
       });
       row.append(go, cancel);
       box.append(h1, p, ta, row);
@@ -10615,11 +11008,11 @@ color: #b91c1c;
     }
 
     async function run(why) {
-      if (busy) return;
+      if (busy) return false;
       busy = true;
       try {
-        lockScanForFinalising('Aborting order…');
-        if (!(await EP.waitForContainer('abort'))) return;   // box create failed: that path already reset the bench
+        lockScanForFinalising('Stopping order…');
+        if (!(await EP.waitForContainer('abort'))) return false;   // box create failed: that path already reset the bench
         await Q.drain();
 
         const sh = ShipmentCache.shipmentHeader || {};
@@ -10645,9 +11038,9 @@ color: #b91c1c;
           }
         }
         Session.outboundContainer = null;   // never auto-delete a box holding stock
-        const reason = `ABORTED by packer: ${why} · ${boxNote}`;
+        const reason = `UNASSIGNED by packer: ${why} · ${boxNote}`;
         log('nl8_abort', { shipmentNo: shipNo, reason: why, moved_units: moved, container: contNo, box_deleted: !!(box && box.id && moved === 0) });
-        EventLog.err(`⛔ ${shipNo} aborted: ${why} (${boxNote}).`);
+        EventLog.err(`⛔ ${shipNo} stopped (Unassign Job): ${why} (${boxNote}).`);
 
         const row = await handOffErroredShipment({
           reason, stage: 'aborted',
@@ -10662,9 +11055,11 @@ color: #b91c1c;
           await printErrorSheet(row).catch(() => null);
           showHandoffBanner(ErroredShipments.find(row.shipmentHeaderId) || row);
         }
+        return true;
       } catch (err) {
-        EventLog.err(`Abort failed: ${err.message} — tell a supervisor.`);
+        EventLog.err(`Stopping the order failed: ${err.message} — tell a supervisor. The job was NOT unassigned.`);
         try { unlockScanAfterFinalising(); setFinalising(false); } catch (_) {}
+        return false;
       } finally {
         busy = false;
       }
@@ -10847,7 +11242,9 @@ color: #b91c1c;
 
     // ── 2. Manual close ─────────────────────────────────────────────────────
     async function requestClose(via) {
-      if (Session.phase !== 'PACKING' || !R.btnClose || R.btnClose.disabled) return;
+      if (Session.phase !== 'PACKING' || !R.btnClose) return;
+      if (refuseEmptyBoxClose(via)) return;   // 5.1.0 — before any question about it
+      if (R.btnClose.disabled) return;
       // Already closing, or the dims prompt is still to come: no question, the
       // close handler deals with both (duplicate guard / shows the carton prompt).
       if (_closeInFlight || (_requiresClosePrompt() && !_dimsReady())) { onCloseContainer(); return; }
@@ -11011,6 +11408,7 @@ color: #b91c1c;
       if (card && card.isConnected && card.parentElement === host) return card;
       card = document.createElement('div');
       card.className = 'mp-nl9-fin';
+      card.addEventListener('click', (e) => { if (e.target && e.target.closest && e.target.closest('.mp-nl9-fin-x')) dismiss(); });
       S(card, { margin: '8px 10px 6px', padding: '12px 16px', 'border-radius': '8px', border: '3px solid #d97706',
         background: '#fffbeb', color: '#111', font: '17px/1.4 system-ui,sans-serif', display: 'none' });
       host.insertBefore(card, host.firstChild);
@@ -11041,9 +11439,19 @@ color: #b91c1c;
         };
         if (!job.consign) { delete job.state.label; delete job.state.track; }
         log('nl9_fin_begin', { shipmentNo: job.shipNo, units, box: job.box, source });
+        try { if (typeof PK !== 'undefined') PK.note(job, 'finishing'); } catch (_) {}
         if (!timer) timer = setInterval(render, 100);   // keeps running: also flips the heading to "Last order" when the next one loads
         render();
       } catch (_) {}
+    }
+
+    // 5.1.0-test.6 — the packer can clear a finished (green or red) card.
+    function dismiss() {
+      if (!job || !job.done) return;
+      log('nl9_fin_dismiss', { shipmentNo: job.shipNo, error: Object.values(job.state).includes('err') ? job.err : null });
+      job = null;
+      if (card) { card.__html = ''; card.innerHTML = ''; card.style.setProperty('display', 'none', 'important'); }
+      try { if (R.scanIn && !R.scanIn.disabled) R.scanIn.focus(); } catch (_) {}
     }
 
     function current() {
@@ -11060,7 +11468,10 @@ color: #b91c1c;
       if (nxt && job.state[nxt] === 'wait') { job.state[nxt] = 'run'; job.stepT0 = Date.now(); }
       const need = keys.filter(x => x !== 'track');           // tracking is bookkeeping, not the packer's wait
       if (!job.done && need.every(x => job.state[x] === 'ok')) finish();
-      if (k === 'track') log('nl9_fin_tracking', { shipmentNo: job.shipNo, ms: Date.now() - job.t0, tracking: job.tracking || null });
+      if (k === 'track') {
+        log('nl9_fin_tracking', { shipmentNo: job.shipNo, ms: Date.now() - job.t0, tracking: job.tracking || null });
+        try { if (typeof PK !== 'undefined') PK.note(job); } catch (_) {}
+      }
       render();
     }
 
@@ -11071,6 +11482,7 @@ color: #b91c1c;
       job.done = true;
       job.ms = job.ms || Date.now() - job.t0;
       log('nl9_fin_fail', { shipmentNo: job.shipNo, step: k, msg: job.err, ms: Date.now() - job.t0 });
+      try { if (typeof PK !== 'undefined') PK.note(job, 'error'); } catch (_) {}
       render();
     }
 
@@ -11078,6 +11490,7 @@ color: #b91c1c;
       job.done = true;
       job.ms = Date.now() - job.t0;
       log('nl9_fin_done', { shipmentNo: job.shipNo, ms: job.ms, tracking: job.tracking || null });
+      try { if (typeof PK !== 'undefined') PK.note(job, 'done'); } catch (_) {}
     }
 
     function parse(txt) { try { return typeof txt === 'string' ? JSON.parse(txt) : txt; } catch (_) { return null; } }
@@ -11148,7 +11561,8 @@ color: #b91c1c;
         const wheel = !job.done ? '<span class="mp-nl9-fin-wheel big"></span>' : '';
         const html =
           `<div style="display:flex;align-items:center;gap:12px;font-size:21px;font-weight:800;color:${tone.h}">${wheel}<span class="mp-nl9-fin-head">${esc(head)}</span>` +
-          `<span class="mp-nl9-fin-secs" style="margin-left:auto;font-variant-numeric:tabular-nums">${secs} s</span></div>` +
+          `<span class="mp-nl9-fin-secs" style="margin-left:auto;font-variant-numeric:tabular-nums">${secs} s</span>` +
+          (job.done ? `<button type="button" class="mp-nl9-fin-x" title="Clear this message" aria-label="Clear this message">✕</button>` : '') + `</div>` +
           `<div style="display:grid;grid-template-columns:1fr 1fr;gap:2px 18px;margin-top:6px;font-weight:600">${rows.join('')}</div>` +
           (slow ? `<div class="mp-nl9-fin-slow" style="margin-top:6px;color:#92400e;font-weight:700">C7 is slow, still working. Everything is scanned: do not rescan.</div>` : '');
         if (html === c.__html) return;   // nothing changed since the last tick
@@ -11180,7 +11594,7 @@ color: #b91c1c;
       } catch (_) {}
     }
 
-    return { begin, failFromScript, get job() { return job; } };
+    return { begin, failFromScript, dismiss, get job() { return job; } };
   })();
 
 
@@ -11195,7 +11609,14 @@ color: #b91c1c;
     const log = (e, d) => { try { if (typeof __NL !== 'undefined' && __NL) __NL.event(e, d); } catch (_) {} };
     const RE = /already unassigned/i;
     const tries = new Map();          // shipmentNo -> attempts
+    const released = new Map();       // 5.1.0: job id -> time the packer unassigned it on purpose
+    const RELEASE_MS = 30 * 60 * 1000;
     let inflight = null;
+    function release(jobId) { if (jobId) released.set(Number(jobId), Date.now()); }
+    function wasReleased(jobId) {
+      const t = released.get(Number(jobId));
+      return !!t && Date.now() - t < RELEASE_MS;
+    }
     function matches(path, body) {
       return /move-into-container-v2|close-to-container/.test(String(path || '')) && RE.test(String((body && body.message) || ''));
     }
@@ -11220,6 +11641,7 @@ color: #b91c1c;
           const free = rows.filter(j => j.user_id == null)
             .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0))[0];
           if (!free) { log('v5_reclaim_none', { why, shipmentNo: shipNo, owners: rows.map(j => j.user_id) }); return false; }
+          if (wasReleased(free.id)) { log('v5_reclaim_released', { why, shipmentNo: shipNo, job: free.id }); return false; }
           await assignJobToUser(free.id, me);
           try { _currentJobId = free.id; } catch (_) {}
           log('v5_reclaim_ok', { why, shipmentNo: shipNo, job: free.id });
@@ -11234,7 +11656,7 @@ color: #b91c1c;
       })();
       return inflight;
     }
-    return { matches, reclaim };
+    return { matches, reclaim, release, wasReleased };
   })();
 
   // ── SG: a box with stock in it can't be walked away from ──────────────────────
@@ -11270,7 +11692,7 @@ color: #b91c1c;
         `<div style="font-size:26px;font-weight:800;color:#b91c1c;margin-bottom:10px">⛔ Can't ${verb} yet</div>` +
         `<div style="font-size:19px;line-height:1.45"><b>${n} unit${n === 1 ? ' is' : 's are'}</b> already packed in <b>${esc5(box)}</b>` +
         (shipNo ? ` for <b>${esc5(shipNo)}</b>` : '') + `, and the box is not closed yet.<br><br>` +
-        `Finish it first: scan the carton / press <b>Close</b>.<br>To stop this order, use <b>⛔ Abort order…</b></div>`;
+        `Finish it first: scan the carton / press <b>Close</b>.<br>To stop this order, use <b>⛔ Unassign Job</b></div>`;
       const btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'mp-v5-guard-ok';
       btn.textContent = 'OK, go back to the order';
@@ -11369,12 +11791,44 @@ color: #b91c1c;
         `<div style="font-size:21px;font-weight:800;color:#b91c1c">⛔ Unfinished box: ${esc5(e.no || 'box')}</div>` +
         `<div><b>${esc5(e.shipNo || 'An order')}</b> has <b>${e.units} unit${e.units === 1 ? '' : 's'}</b> packed in <b>${esc5(e.no || 'a box')}</b>` +
         `${e.desk ? ` at ${esc5(e.desk)}` : ''}, but the box was never closed: <b>no label</b>.</div>` +
-        `<div style="margin-top:4px">Do <b>not</b> repack it. Find the box${e.tote ? ` (tote ${esc5(e.tote)})` : ''} and send it to Exceptions.</div>`;
+        `<div style="margin-top:4px">Do <b>not</b> repack it. <b>Resume packing</b> to carry on with this box${e.tote ? ` (tote ${esc5(e.tote)})` : ''}, or send it to Exceptions if something is wrong.</div>` +
+        `<div class="mp-v5-openbox-msg" style="margin-top:6px;font-weight:700;color:#b91c1c"></div>`;
       const row = document.createElement('div');
       S(row, { display: 'flex', gap: '10px', 'margin-top': '10px' });
       const mk = (txt, bg, fg) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = txt;
         S(b, { padding: '10px 14px', 'font-size': '16px', background: bg, color: fg, border: '2px solid #b91c1c', 'border-radius': '6px', cursor: 'pointer' });
         b.addEventListener('keydown', ev => { ev.preventDefault(); ev.stopPropagation(); }, true); return b; };
+      // 5.1.0-test.7 — most of these orders have nothing wrong with them: the
+      // screen was closed or reloaded mid-box. Loading the tote again goes
+      // through initiateContainerCreation, which reuses the open box.
+      const resume = mk('▶ Resume packing', '#16a34a', '#fff');
+      resume.className = 'mp-v5-openbox-resume';
+      S(resume, { 'border-color': '#16a34a', 'font-weight': '700' });
+      const msg = card.querySelector('.mp-v5-openbox-msg');
+      resume.addEventListener('click', async () => {
+        const say = t => { if (msg) msg.textContent = t; };
+        if (['PACKING', 'CHOOSE_BOX', 'CLOSING'].includes(Session.phase)) { say('Finish the order that is open now first.'); return; }
+        if (!e.tote) { say('The tote is not known. Scan the tote that holds this order to resume it.'); try { R.toteIn && R.toteIn.focus(); } catch (_) {} return; }
+        if (!Session.packLocationId) { say('Set the pack-to location first, then press Resume packing.'); return; }
+        if (!Session.profileId) { say('Pick the packing profile above first, then press Resume packing.'); try { R.profSel && R.profSel.focus(); } catch (_) {} return; }
+        log('v5_box_resume', { box: e.no, shipmentNo: e.shipNo, tote: e.tote });
+        resume.disabled = send.disabled = done.disabled = true;
+        resume.textContent = 'Loading…'; say('');
+        let ok = false;
+        try {
+          if (R.toteIn) R.toteIn.value = e.tote;
+          ok = await onLoadTote(e.tote);
+        } catch (err) { say(`Could not load ${e.tote}: ${err.message}`); }
+        if (ok && ShipmentCache.shipmentHeader) {
+          const same = Session.outboundContainer && Number(Session.outboundContainer.id) === Number(e.id);
+          EventLog.ok(same ? `Resumed ${e.shipNo || 'order'} in box ${e.no}.` : `Reloaded ${e.shipNo || 'order'} from tote ${e.tote}.`);
+          try { card.remove(); } catch (_) {} card = null;
+          return;
+        }
+        resume.disabled = send.disabled = done.disabled = false;
+        resume.textContent = '▶ Resume packing';
+        if (msg && !msg.textContent) say(`Tote ${e.tote} did not load (see the message at the top). If Canary7 says the job does not exist, send it to Exceptions.`);
+      });
       const send = mk('Send to Exceptions (print error sheet)', '#b91c1c', '#fff');
       send.className = 'mp-v5-openbox-send';
       const done = mk('Already dealt with', '#fff', '#b91c1c');
@@ -11403,7 +11857,8 @@ color: #b91c1c;
         const mm = load(); delete mm[String(e.id)]; save(mm);
         try { card.remove(); } catch (_) {} card = null;
       });
-      row.append(send, done); card.append(row);
+      S(row, { 'flex-wrap': 'wrap' });
+      row.append(resume, send, done); card.append(row);
       host.insertBefore(card, anchorEl);
       try { beep('err'); } catch (_) {}
     }
@@ -11418,7 +11873,557 @@ color: #b91c1c;
 
     setInterval(() => { check().catch(() => {}); }, 15000);
     setTimeout(() => { check().catch(() => {}); }, 4000);
-    return { check, load, forgetNo, get card() { return card; } };
+    return { check, load, forgetNo, show, get card() { return card; } };
+  })();
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  //  UC — Update Consignment (5.1.0, 27 Nov 2026)
+  //
+  //  A packer forgot to close a box (one label, two boxes) or opened one too
+  //  many (a label on an empty box). Until now the fix was: log in to AusPost,
+  //  edit the shipment's parcels by hand, reprint. This panel does that from the
+  //  pack screen:
+  //
+  //    1. find the consignment from a scanned label (AusPost article id, found
+  //       inside the barcode), a shipment no. or a consignment no. Tracking
+  //       numbers go through the VM (Metabase card 1147): Canary7's API cannot
+  //       filter by tracking_number. The rest use the packer's own Canary7 login. CONFIRMED 27 Nov (read-only):
+  //       shipment/consignment&consignment_no= filters exactly;
+  //       &shipment_number= returns every consignment that shipment ever had
+  //       (other carriers, re-consigns), so the list is narrowed to AusPost
+  //       (carrier 35) with an AusPost shipment id; &id= is IGNORED (returns
+  //       page 1 of everything), so it is never used.
+  //    2. read the parcels AusPost holds from the VM (GET /auspost/shipment).
+  //       carrier_consignment_reference IS the AusPost shipment id.
+  //    3. the packer edits / deletes / adds boxes, confirms, and the VM
+  //       (POST /auspost/shipment/update) replaces the parcels at AusPost,
+  //       makes the labels and prints them at this desk.
+  //
+  //  The AusPost credentials live on the VM only. Canary7's own piece rows are
+  //  not changed (the VM says so in its header too).
+  // ═════════════════════════════════════════════════════════════════════════════
+  var UC = (() => {
+    const VM = 'http://192.168.1.27:8790';
+    const AUSPOST_CARRIER_IDS = [35];
+    const LIMITS = { pieces: 20, side: 105, kg: 22 };
+    const NL = (typeof __NL !== 'undefined') ? __NL : null;
+    const log = (e, d) => { try { if (NL) NL.event(e, d); } catch (_) {} };
+    let ov = null;
+    let st = null;   // { cons, shipmentId, before: [...], rows: [...], busy }
+
+    function el(tag, cls, text) {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text != null) e.textContent = text;
+      return e;
+    }
+
+    function vm(method, path, body) {
+      return new Promise((resolve, reject) => {
+        if (typeof GM_xmlhttpRequest !== 'function') { reject(new Error('This browser cannot reach the VM (no GM_xmlhttpRequest).')); return; }
+        GM_xmlhttpRequest({
+          method, url: VM + path, timeout: 60000,
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          data: body ? JSON.stringify(body) : undefined,
+          onload: r => {
+            let j = null;
+            try { j = JSON.parse(r.responseText || 'null'); } catch (_) {}
+            if (r.status >= 400 || !j || j.ok === false) {
+              reject(new Error((j && j.error) || `The VM answered ${r.status}${r.status === 404 ? ' — the AusPost route is not installed on the VM yet' : ''}.`));
+              return;
+            }
+            resolve(j);
+          },
+          onerror: () => reject(new Error('Could not reach the VM (192.168.1.27).')),
+          ontimeout: () => reject(new Error('The VM took too long to answer.')),
+        });
+      });
+    }
+
+    const asArr = d => Array.isArray(d) ? d : (d && Array.isArray(d.items) ? d.items : []);
+    const FIELDS = 'id,consignment_no,carrier_id,carrier_consignment_reference,status_id';
+
+    // An AusPost article id: 2 digits, 3 letters, 18 digits (34DKK657617101000931503).
+    // A label's barcode can carry it inside a longer GS1 string, so it is found
+    // anywhere in the scan rather than matched whole.
+    const ARTICLE_RE = /\d{2}[A-Z]{3}\d{18}/;
+
+    /** What a scan or typed value is, in the order it is tried. */
+    function classify(raw) {
+      const v = String(raw || '').trim();
+      const compact = v.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (/^MET\d+$/i.test(v)) return { kind: 'consignment', value: v.toUpperCase() };
+      const art = compact.match(ARTICLE_RE);
+      if (art) return { kind: 'tracking', value: art[0] };
+      if (compact.length >= 12 && /[A-Z]/.test(compact) && /\d{6,}/.test(compact)) return { kind: 'tracking', value: compact };
+      return { kind: 'shipment', value: v };
+    }
+
+    async function byConsignmentNo(no) {
+      return asArr(await apiGet(`shipment/consignment&consignment_no=${encodeURIComponent(no)}&expand=consignmentPieces&fields=${FIELDS}`))
+        .filter(r => String(r.consignment_no || '').toUpperCase() === String(no).toUpperCase());
+    }
+
+    /** Tracking no. -> consignment rows. Canary7's API can't do this; card 1147 via the VM can. */
+    async function byTracking(t) {
+      const res = await vm('GET', `/consignment-by-tracking?tracking=${encodeURIComponent(t)}`);
+      const nos = [...new Set((res.rows || []).map(r => r.consignment_no).filter(Boolean))];
+      const out = [];
+      for (const no of nos) out.push(...await byConsignmentNo(no));
+      return out;
+    }
+
+    async function findConsignments(q) {
+      const c = classify(q);
+      if (!c.value) return [];
+      let rows = [];
+      if (c.kind === 'consignment') rows = await byConsignmentNo(c.value);
+      else if (c.kind === 'tracking') rows = await byTracking(c.value);
+      else {
+        rows = await byConsignmentNo(c.value);
+        if (!rows.length) rows = asArr(await apiGet(`shipment/consignment&shipment_number=${encodeURIComponent(c.value)}&expand=consignmentPieces&fields=${FIELDS}&per-page=50`));
+      }
+      return rows
+        .filter(r => AUSPOST_CARRIER_IDS.includes(Number(r.carrier_id)) && String(r.carrier_consignment_reference || '').trim())
+        .sort((a, b) => Number(b.id) - Number(a.id));
+    }
+
+    // ── panel ────────────────────────────────────────────────────────────────
+    function close() {
+      if (st && st.busy) return;
+      try { ov && ov.remove(); } catch (_) {}
+      ov = null; st = null;
+      setTimeout(() => { try { FK.restore('uc-close'); } catch (_) {} }, 0);
+    }
+
+    function msg(text, kind) {
+      const m = ov && ov.querySelector('.mp-uc-msg');
+      if (!m) return;
+      m.className = `mp-uc-msg ${kind || ''}`;
+      m.textContent = text || '';
+    }
+
+    function defaultQuery() {
+      const sh = ShipmentCache.shipmentHeader || {};
+      if (sh.shipment_number) return String(sh.shipment_number);
+      const b = R.shipBadge && R.shipBadge.textContent.trim();
+      return b && b !== '—' ? b : '';
+    }
+
+    function open(query) {
+      if (ov && ov.isConnected) {
+        const qi = ov.querySelector('.mp-uc-q');
+        if (qi && typeof query === 'string' && query) { qi.value = query; find(); }
+        if (qi) qi.focus();
+        return;
+      }
+      st = { cons: null, shipmentId: null, before: [], rows: [], busy: false };
+      ov = el('div', 'mp-uc-overlay');
+      ov.setAttribute('role', 'dialog');
+      const card = el('div', 'mp-uc-card');
+      const head = el('div', 'mp-uc-head');
+      head.append(el('h2', null, '📦 Update consignment'));
+      const x = el('button', 'mp-uc-x', '×'); x.type = 'button'; x.title = 'Close';
+      x.addEventListener('click', close);
+      head.append(x);
+
+      const body = el('div', 'mp-uc-body');
+      const findRow = el('div', 'mp-sg');
+      const q = el('input', 'mp-si mp-uc-q'); q.type = 'text';
+      q.placeholder = 'Scan label: tracking, shipment or consignment no.';
+      q.value = (typeof query === 'string' && query) || defaultQuery(); q.autocomplete = 'off'; q.spellcheck = false;
+      // A fresh scan must replace the last one, not append to it.
+      q.addEventListener('focus', () => { try { q.select(); } catch (_) {} });
+      // Secondary: the panel's one primary action is Update & reprint (DESIGN-SYSTEM §5).
+      const findBtn = el('button', 'mp-sb secondary', 'Find'); findBtn.type = 'button';
+      findRow.append(q, findBtn);
+      const pick = el('div', 'mp-uc-pick');
+      const tableWrap = el('div', 'mp-uc-tablewrap');
+      const m = el('div', 'mp-uc-msg');
+      body.append(findRow, pick, tableWrap, m);
+
+      const foot = el('div', 'mp-uc-foot');
+      const cancel = el('button', 'mp-uc-btn', 'Close'); cancel.type = 'button';
+      cancel.addEventListener('click', close);
+      const save = el('button', 'mp-uc-btn primary mp-uc-save', 'Update & reprint labels'); save.type = 'button';
+      save.disabled = true;
+      foot.append(cancel, save);
+
+      card.append(head, body, foot);
+      ov.append(card);
+      // Keys stay in the panel: Esc closes it (not the pack screen), Enter in the
+      // search box finds, nothing reaches the pack screen's own key handling.
+      ov.addEventListener('keydown', e => {
+        e.stopPropagation();
+        if (e.key === 'Escape') { e.preventDefault(); close(); }
+        if (e.key === 'Enter' && e.target === q) { e.preventDefault(); find(); }
+      });
+      ov.addEventListener('click', e => { e.stopPropagation(); if (e.target === ov) close(); });
+      findBtn.addEventListener('click', () => find());
+      save.addEventListener('click', () => submit());
+      document.body.appendChild(ov);
+      log('uc_open', { q: q.value });
+      setTimeout(() => { q.focus(); q.select(); }, 30);
+      if (q.value) find();
+    }
+
+    async function find() {
+      if (!ov || st.busy) return;
+      const q = ov.querySelector('.mp-uc-q').value.trim();
+      const pick = ov.querySelector('.mp-uc-pick');
+      pick.innerHTML = '';
+      ov.querySelector('.mp-uc-save').disabled = true;
+      renderTable(null);
+      if (!q) { msg('Scan the parcel label, or type a shipment or consignment number.', 'err'); return; }
+      const kind = classify(q).kind;
+      msg(`Looking up ${kind === 'tracking' ? 'tracking number' : kind === 'consignment' ? 'consignment' : 'shipment'} ${classify(q).value}…`, 'info');
+      let list;
+      try { list = await findConsignments(q); }
+      catch (e) {
+        // Plain English and what to do; the raw reply goes to the Console.
+        EventLog.err(`Update consignment lookup for "${q}" failed: ${e.message}`);
+        msg(kind === 'tracking'
+          ? 'Could not look up that tracking number (the VM did not answer). Try the shipment number instead.'
+          : 'Could not reach Canary7. Check you are still signed in, then scan again.', 'err');
+        return;
+      }
+      if (!ov) return;
+      if (!list.length) { msg(`No labelled Australia Post consignment for ${q}.`, 'err'); try { beep('err'); } catch (_) {} return; }
+      if (list.length === 1) { load(list[0]); return; }
+      msg(`${list.length} AusPost consignments match "${q}". Pick one:`, 'info');
+      for (const c of list) {
+        const n = (c.consignmentPieces || []).length;
+        const b = el('button', 'mp-uc-btn', `${c.consignment_no} · ${n} parcel${n === 1 ? '' : 's'} in Canary7`);
+        b.type = 'button';
+        b.addEventListener('click', () => { pick.innerHTML = ''; load(c); });
+        pick.append(b);
+      }
+    }
+
+    async function load(c) {
+      if (!ov) return;
+      st.cons = c;
+      st.shipmentId = String(c.carrier_consignment_reference).trim();
+      const c7n = (c.consignmentPieces || []).length;
+      log('uc_pick', { consignment: c.consignment_no, c7_pieces: c7n });
+      msg('Reading the parcels from AusPost…', 'info');
+      try {
+        const res = await vm('GET', `/auspost/shipment?shipment_id=${encodeURIComponent(st.shipmentId)}`);
+        if (!ov) return;
+        st.before = res.items || [];
+        st.rows = st.before.map(it => ({
+          length: it.length, width: it.width, height: it.height, weight: it.weight, article: it.article_id, isNew: false }));
+        renderTable();
+        msg('', '');   // §11: no instruction sentence; the table and the one primary button say it
+        log('uc_loaded', { consignment: c.consignment_no, parcels: st.rows.length, c7_pieces: c7n });
+      } catch (e) {
+        // Show what Canary7 has, read-only, so the packer still sees the boxes.
+        st.before = [];
+        st.rows = (c.consignmentPieces || []).map(p => ({
+          length: p.length, width: p.width, height: p.height, weight: p.weight, article: p.tracking_number, isNew: false }));
+        renderTable(true);
+        msg(`Could not read the parcels from AusPost: ${e.message} Showing Canary7's copy, read-only.`, 'err');
+      }
+    }
+
+    function cartonTypes() {
+      return (Session.containerTypes || []).filter(ct =>
+        Number(ct.container_length) > 0 && Number(ct.container_width) > 0 && Number(ct.container_height) > 0);
+    }
+
+    function renderTable(readOnly) {
+      const wrap = ov && ov.querySelector('.mp-uc-tablewrap');
+      const save = ov && ov.querySelector('.mp-uc-save');
+      if (!wrap) return;
+      wrap.innerHTML = '';
+      if (readOnly === null || !st || !st.cons) { if (save) save.disabled = true; return; }
+      const t = el('table', 'mp-uc-table');
+      const hr = el('tr');
+      for (const h of ['Box', 'Length cm', 'Width cm', 'Height cm', 'Weight kg', 'AusPost article', '']) hr.append(el('th', null, h));
+      t.append(hr);
+      st.rows.forEach((r, i) => {
+        const tr = el('tr', r.isNew ? 'new' : '');
+        tr.append(el('td', null, String(i + 1)));
+        for (const k of ['length', 'width', 'height', 'weight']) {
+          const td = el('td');
+          const inp = el('input', 'mp-uc-in');
+          inp.type = 'number'; inp.min = '0'; inp.step = k === 'weight' ? '0.01' : '1';
+          inp.value = r[k] == null ? '' : String(r[k]);
+          inp.disabled = !!readOnly;
+          inp.addEventListener('input', () => { r[k] = inp.value; });
+          td.append(inp); tr.append(td);
+        }
+        tr.append(el('td', 'trk', r.isNew ? 'new label' : (r.article || '—')));
+        const td = el('td');
+        // A consignment always keeps at least one box: no ✕ on the last one.
+        if (!readOnly && st.rows.length > 1) {
+          const del = el('button', 'mp-uc-btn', '✕'); del.type = 'button'; del.title = 'Remove this box';
+          del.addEventListener('click', () => { st.rows.splice(i, 1); renderTable(); });
+          td.append(del);
+        }
+        tr.append(td);
+        t.append(tr);
+      });
+      wrap.append(t);
+      if (!readOnly) {
+        const add = el('div', 'mp-uc-row');
+        add.style.marginTop = '10px';
+        const sel = el('select', 'mp-uc-in');
+        sel.append(new Option('Add a box: pick a carton…', ''));
+        for (const ct of cartonTypes()) {
+          sel.append(new Option(`${cartonLabel(ct)} (${ct.container_length}×${ct.container_width}×${ct.container_height})`, String(ct.id)));
+        }
+        const addBtn = el('button', 'mp-uc-btn', '+ Add box'); addBtn.type = 'button';
+        addBtn.addEventListener('click', () => {
+          const ct = cartonTypes().find(x => String(x.id) === sel.value);
+          const last = st.rows[st.rows.length - 1] || {};
+          st.rows.push(ct
+            ? { length: ct.container_length, width: ct.container_width, height: ct.container_height,
+                weight: Number(ct.container_weight) > 0 ? ct.container_weight : 0.5, isNew: true }
+            : { length: last.length || '', width: last.width || '', height: last.height || '', weight: '', isNew: true });
+          renderTable();
+          const ins = wrap.querySelectorAll('tr:last-child .mp-uc-in');
+          if (ins.length) (ct ? ins[3] : ins[0]).focus();
+        });
+        add.append(sel, addBtn);
+        wrap.append(add);
+      }
+      if (save) save.disabled = !!readOnly || !st.rows.length;
+    }
+
+    function validate(rows) {
+      if (!rows.length) return 'There must be at least one box. To cancel a whole consignment, ask a supervisor.';
+      if (rows.length > LIMITS.pieces) return `No more than ${LIMITS.pieces} boxes on one consignment.`;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        for (const k of ['length', 'width', 'height']) {
+          const v = Number(r[k]);
+          if (!(v >= 1 && v <= LIMITS.side)) return `Box ${i + 1}: ${k} must be 1–${LIMITS.side} cm.`;
+        }
+        const kg = Number(r.weight);
+        if (!(kg >= 0.01 && kg <= LIMITS.kg)) return `Box ${i + 1}: weight must be 0.01–${LIMITS.kg} kg.`;
+      }
+      return null;
+    }
+
+    async function submit() {
+      if (!ov || !st || !st.cons || st.busy) return;
+      const bad = validate(st.rows);
+      if (bad) { msg(bad, 'err'); try { beep('err'); } catch (_) {} return; }
+      const desk = Session.packLocationCode || null;
+      const before = st.before.length, after = st.rows.length;
+      const ok = await CF.ask({
+        kind: 'update_consignment', tone: 'amber',
+        title: `Update ${st.cons.consignment_no} at AusPost?`,
+        lines: [
+          before === after ? `${after} box${after === 1 ? '' : 'es'}, new sizes / weights.` : `Boxes: ${before} → ${after}.`,
+          `All ${after} label${after === 1 ? '' : 's'} will be reprinted${desk ? ` at ${desk}` : ''}. Replace EVERY old label on these boxes.`,
+          'Canary7 will still show the old boxes. AusPost (what is billed and delivered) will be right.',
+        ],
+        yes: 'Yes, update and reprint', no: '← No, go back',
+        hintText: 'Click Yes or No.',
+        data: { consignment: st.cons.consignment_no, before, after },
+      });
+      if (!ok || !ov) return;
+      st.busy = true;
+      const save = ov.querySelector('.mp-uc-save');
+      save.disabled = true; save.textContent = 'Updating…';
+      msg('Updating AusPost and making the labels… this can take up to 30 seconds.', 'info');
+      const pieces = st.rows.map(r => ({ length: Number(r.length), width: Number(r.width), height: Number(r.height), weight: Number(r.weight) }));
+      try {
+        const res = await vm('POST', '/auspost/shipment/update', {
+          shipment_id: st.shipmentId, consignment_no: st.cons.consignment_no, desk,
+          operator: currentOperatorName(), pieces,
+        });
+        st.busy = false;
+        if (!ov) return;
+        st.before = res.items || [];
+        st.rows = st.before.map(it => ({ length: it.length, width: it.width, height: it.height, weight: it.weight, article: it.article_id, isNew: false }));
+        renderTable();
+        save.textContent = 'Update & reprint labels';
+        EventLog.ok(`Consignment ${st.cons.consignment_no} updated at AusPost: ${before} → ${after} box(es).${res.printed ? ` Labels sent to ${desk}.` : ''}`);
+        log('uc_updated', { consignment: st.cons.consignment_no, before, after, printed: !!res.printed });
+        try { beep('ok'); } catch (_) {}
+        if (res.printed) {
+          msg(`✓ Updated. ${after} new label${after === 1 ? '' : 's'} sent to the printer at ${desk}. Replace every old label.`, 'ok');
+        } else {
+          msg(`✓ Updated at AusPost. Open the labels and print them, then replace every old label.`, 'ok');
+          const m = ov.querySelector('.mp-uc-msg');
+          const a = el('button', 'mp-uc-btn primary', '🖨 Open labels'); a.type = 'button';
+          a.style.marginLeft = '12px';
+          a.addEventListener('click', () => { try { window.open(res.label_url, '_blank', 'noopener'); } catch (_) {} });
+          m.append(a);
+        }
+      } catch (e) {
+        st.busy = false;
+        if (!ov) return;
+        save.disabled = false; save.textContent = 'Update & reprint labels';
+        msg(`Not updated: ${e.message}`, 'err');
+        EventLog.err(`Update consignment ${st.cons.consignment_no} failed: ${e.message}`);
+        log('uc_failed', { consignment: st.cons.consignment_no, error: e.message });
+        try { beep('err'); } catch (_) {}
+      }
+    }
+
+    return { open, close, find, findConsignments, classify, validate, get state() { return st; }, get isOpen() { return !!(ov && ov.isConnected); } };
+  })();
+
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  //  PK — orders packed at this station, per packer (5.1.0-test.8)
+  //
+  //  The title-bar order badge opens this list. It is filled from the pack
+  //  screen's own outcomes, so it needs no extra Canary7 calls:
+  //    FIN.begin -> finishing, FIN finish -> label printed, FIN fail -> error,
+  //    set-carrier-piece-no -> tracking, handOffErroredShipment -> exceptions.
+  //  Stored in this browser (localStorage), newest first, last 7 days, max 400.
+  //  It is what THIS station saw: an order packed on another desk is not here.
+  // ═════════════════════════════════════════════════════════════════════════════
+  var PK = (() => {
+    const KEY = 'mp_packed_orders';
+    const MAX = 400, KEEP_MS = 7 * 24 * 3600 * 1000;
+    const NL = (typeof __NL !== 'undefined') ? __NL : null;
+    const log = (e, d) => { try { if (NL) NL.event(e, d); } catch (_) {} };
+    let pop = null;
+
+    const me = () => { try { return currentOperatorName() || 'this station'; } catch (_) { return 'this station'; } };
+    function load() {
+      try {
+        const a = JSON.parse(localStorage.getItem(KEY) || '[]');
+        const cut = Date.now() - KEEP_MS;
+        return Array.isArray(a) ? a.filter(r => r && r.t > cut) : [];
+      } catch (_) { return []; }
+    }
+    function save(a) { try { localStorage.setItem(KEY, JSON.stringify(a.slice(0, MAX))); } catch (_) {} }
+    const keyOf = r => String(r.shipId || r.shipNo || '');
+
+    /** Add or update this packer's row for an order. */
+    function upsert(fields) {
+      try {
+        if (!fields || !(fields.shipId || fields.shipNo) || fields.shipNo === '—') return null;
+        const user = me();
+        const a = load();
+        const k = keyOf(fields);
+        const i = a.findIndex(r => r.user === user && (keyOf(r) === k || (fields.shipNo && r.shipNo === fields.shipNo)));
+        let r;
+        if (i >= 0) { r = Object.assign(a[i], fields); a.splice(i, 1); }
+        else r = Object.assign({ user, t: Date.now(), desk: Session.packLocationCode || null }, fields);
+        r.u = Date.now();
+        a.unshift(r);
+        save(a);
+        updateCount();
+        if (pop && pop.style.display === 'block') render();
+        return r;
+      } catch (_) { return null; }
+    }
+    function note(job, status) {
+      if (!job) return;
+      const f = { shipNo: job.shipNo, units: job.units, boxes: job.boxes, box: job.box };
+      if (job.shipId) f.shipId = job.shipId;
+      if (status) f.status = status;
+      if (status === 'error') f.err = job.err || 'error';
+      if (job.tracking) f.tracking = job.tracking;
+      upsert(f);
+    }
+    function exceptions(shipNo, shipId, reason) {
+      const f = { shipNo, status: 'exceptions', err: reason || '' };
+      if (shipId) f.shipId = shipId;
+      upsert(f);
+    }
+    function mine() { const u = me(); return load().filter(r => r.user === u); }
+    function today() { const d = new Date().toDateString(); return mine().filter(r => new Date(r.t).toDateString() === d); }
+
+    function updateCount() {
+      try {
+        const c = document.getElementById('mp-orders-count');
+        if (c) { const n = today().length; c.textContent = String(n); c.title = `${n} order${n === 1 ? '' : 's'} packed today`; }
+      } catch (_) {}
+    }
+
+    const STATUS = {
+      done:       ['✓ Label printed', 'ok'],
+      finishing:  ['… Finishing', 'run'],
+      error:      ['✗ Error', 'err'],
+      exceptions: ['⛔ Exceptions', 'err'],
+    };
+    const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+    const hhmm = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const dayLabel = t => {
+      const d = new Date(t), now = new Date();
+      if (d.toDateString() === now.toDateString()) return 'Today';
+      const y = new Date(now); y.setDate(now.getDate() - 1);
+      if (d.toDateString() === y.toDateString()) return 'Yesterday';
+      return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' });
+    };
+
+    function render() {
+      if (!pop) return;
+      const rows = mine();
+      pop.innerHTML = '';
+      const head = el('div', 'mp-orders-head');
+      head.append(el('span', null, `Orders packed by ${me()}`), el('span', 'mp-orders-sub', `${today().length} today`));
+      pop.append(head);
+      if (!rows.length) {
+        pop.append(el('div', 'mp-orders-empty', 'No orders packed on this station yet. They appear here as each box closes.'));
+        return;
+      }
+      let day = '';
+      const list = el('div', 'mp-orders-list');
+      for (const r of rows) {
+        const dl = dayLabel(r.t);
+        if (dl !== day) { day = dl; list.append(el('div', 'mp-orders-day', dl)); }
+        const row = el('div', 'mp-orders-row');
+        const st = STATUS[r.status] || ['—', ''];
+        const main = el('div', 'mp-orders-main');
+        main.append(el('span', 'mp-orders-time', hhmm(r.t)), el('span', 'mp-orders-no', r.shipNo || '—'),
+          el('span', 'mp-orders-st ' + st[1], st[0]));
+        const bits = [];
+        if (r.units) bits.push(`${r.units} unit${r.units === 1 ? '' : 's'}`);
+        if (r.boxes) bits.push(`${r.boxes} box${r.boxes === 1 ? '' : 'es'}`);
+        if (r.tracking) bits.push(r.tracking);
+        if ((r.status === 'error' || r.status === 'exceptions') && r.err) bits.push(r.err);
+        const info = el('div', 'mp-orders-info');
+        info.append(main, el('div', 'mp-orders-meta', bits.join(' · ')));
+        row.append(info);
+        if (r.shipNo) {
+          const fix = el('button', 'mp-orders-fix', 'Update consignment');
+          fix.type = 'button';
+          fix.title = `Open Update Consignment for ${r.shipNo}`;
+          fix.addEventListener('click', ev => { ev.stopPropagation(); hide(); log('pk_open_uc', { shipmentNo: r.shipNo }); UC.open(r.shipNo); });
+          row.append(fix);
+        }
+        list.append(row);
+      }
+      pop.append(list);
+    }
+
+    function attach(btn, view) {
+      pop = el('div', 'mp-orders-pop');
+      pop.id = 'mp-orders-pop';
+      pop.style.display = 'none';
+      pop.addEventListener('click', e => e.stopPropagation());
+      view.append(pop);
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        if (pop.style.display === 'block') { hide(); return; }
+        render();
+        pop.style.display = 'block';
+        const vb = view.getBoundingClientRect(), bb = btn.getBoundingClientRect();
+        const w = pop.offsetWidth || 560;
+        pop.style.left = Math.max(8, Math.min(bb.left - vb.left, vb.width - w - 8)) + 'px';
+        btn.classList.add('open');
+        log('pk_open', { count: today().length });
+      });
+      document.addEventListener('click', e => { if (pop && !pop.contains(e.target) && !btn.contains(e.target)) hide(); });
+      updateCount();
+    }
+    function hide() {
+      if (pop) pop.style.display = 'none';
+      const b = document.getElementById('mp-orders-btn');
+      if (b) b.classList.remove('open');
+    }
+
+    return { upsert, note, exceptions, mine, today, attach, hide, render, get pop() { return pop; } };
   })();
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -11434,8 +12439,9 @@ color: #b91c1c;
       // 10–11 Sep, so anyone checking the running build was told the wrong
       // answer with total confidence. GM_info is absent in the Node test
       // harness, hence the literal fallback.
-      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '3.9.0',
-      Session, ShipmentCache, SourceToteCache, Workflow, R, EventLog, PF, EP, FK, LV, TG, SL, AB, CF, FIN, JR, SG, OB,
+      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.1.0-test.8',
+      Session, ShipmentCache, SourceToteCache, Workflow, get R() { return R; }, EventLog, PF, EP, FK, LV, TG, SL, AB, CF, FIN, JR, SG, OB, UC,
+      unassignBlockedReason, syncUnassignBusy, flashNote, showMultiToteModal, renderShipCard, unitsInCurrentBox, refuseEmptyBoxClose, onCartonConfirmScan, showClosePrompt, updateCloseButtonReady, ExpectedCartonCache, unassignNeedsHandoff, unassignAfterHandoff, PK,
       // v3.7.0 — error log internals, so the pipeline can be inspected from
       // the console on a bench instead of guessed at from null columns.
       ShipmentSnapshot, PickerByTote, reportPackError, ERROR_LOG_URL,
