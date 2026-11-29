@@ -775,6 +775,53 @@ const tick = async (k = 6) => { for (let i = 0; i < k; i++) await flush(); };
   ok('close from the tote question saves the cart',
      (T.loadPickResumeState() || {}).containersByPosition && T.loadPickResumeState().containersByPosition[10] === 'G099');
 
+  console.log('\n13. 4.18.6 - pick counter comes from Canary7 status_id');
+  documentStub.body.appendChild(tabView);            // closeUI above removed the panel
+  if (!sandbox.document.getElementById('mpk-root')) tabView.appendChild(rootEl);
+  // Shaped like job 2112580 on 30 Nov 2026: 52 instructions, one group of 2,
+  // so 51 picks. 12 instructions done (status 3), the rest open (status 2).
+  const rows13 = Array.from({ length: 52 }, (_, i) => ({
+    id: 5000 + i, reference_number: 'R' + Math.floor(i / 2), quantity: 1,
+    job_instruction_group_id: (i === 3 || i === 4) ? 76722 : null,
+    status_id: i >= 40 ? 3 : 2,                     // 12 done, group (3,4) open
+  }));
+  eq('rows without status_id give no count (proxy today)', T.pickProgressFromRows(rows13.map(({ status_id, ...r }) => r)), null);
+  eq('12 done of 51 picks (a group counts once)', T.pickProgressFromRows(rows13), { done: 12, total: 51 });
+  const half = rows13.map((r, i) => i === 3 ? { ...r, status_id: 3 } : r);
+  eq('a group with one instruction still open is not done', T.pickProgressFromRows(half).done, 12);
+  const both = half.map((r, i) => i === 4 ? { ...r, status_id: 3 } : r);
+  eq('...and counts once both are done', T.pickProgressFromRows(both).done, 13);
+
+  // Same job re-entered with a saved device tally of 30: Canary7's 12 done wins.
+  const C13 = CL(9000030, 555, 'R0', 10);
+  S.reset(); T.Busy.end(); T.clearInflight();
+  S.profile = S.profiles[0];
+  sandbox.sessionStorage.setItem('mpk_resume', JSON.stringify(Object.assign({}, saved, { pickProgressCurrent: 30, toteContents: { G099: { tote: 'G099', pos: 10, items: [{ sku: 'Y', qty: 1, ship: 'R0' }] } } })));
+  let apiListCalls = 0;
+  stubFetch({
+    'get-job-instructions': [C13],
+    'get-job-summary': null,
+    'job/job-instruction&job_id=': () => { apiListCalls++; return rows13; },
+    'change-sequence': {},
+  });
+  T.renderProfileSelect(); T.R.profileSel.value = '40';
+  await T.onStartPicking(); await tick();
+  await T.onAcceptJob(); await tick();
+  ok('job list asked Canary7 for status_id', calls.some(c => c.url.includes('job/job-instruction&job_id=') && decodeURIComponent(c.url).includes('status_id')));
+  eq('counter = Canary7 done + 1, not the saved 30', [S.pickProgress.current, S.pickProgress.total], [13, 51]);
+  ok('header shows 13 / 51', (sandbox.document.getElementById('mpk-root')._html || '').includes('13 / 51 picks'));
+  eq('cart still restored from the save', S.containersByPosition[10], 'G099');
+
+  // Proxy rows lack status_id -> background Canary7 read corrects the counter.
+  S.reset(); S.profile = S.profiles[0]; S.jobId = 555; S.instruction = C13;
+  S.pickProgress = { current: 1, total: 51 };
+  apiListCalls = 0;
+  const ok13 = await T.refreshProgressFromCanary7(555);
+  ok('background refresh reads Canary7 and applies', ok13 === true && apiListCalls === 1);
+  eq('...counter now 13 / 51', [S.pickProgress.current, S.pickProgress.total], [13, 51]);
+  S.jobId = 999;
+  eq('a refresh for a job no longer on screen is ignored', await T.refreshProgressFromCanary7(555), false);
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })().catch((e) => { console.log('HARNESS CRASH: ' + (e && e.stack || e)); process.exit(1); });

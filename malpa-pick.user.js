@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.18.5
+// @version      4.18.6
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,9 @@
 (function () {
   'use strict';
 
+  // 4.18.6 - The "x / 51 picks" counter comes from Canary7 (job_instruction
+  // status_id: picks done + 1) on every job load / resume, not a device tally
+  // that reset to 1 and drifted (showed 30 / 51 with 9 done).
   // 4.18.5 - Cart and pick count survive re-entering the same job by ANY route
   // (session expired -> Dismiss -> Start picking, "Not now" on Resume, close
   // from the tote question): Accept adopts the saved cart when Canary7 hands
@@ -1382,11 +1385,15 @@
     State.toteContents = Object.assign({}, s.toteContents || {}, State.toteContents || {});
     if (!State.lastPick && s.lastPick) State.lastPick = s.lastPick;
 
-    const savedCur = Number(s.pickProgressCurrent) || 1;
-    const p = State.pickProgress || {};
-    const total = (typeof p.total === 'number' && p.total > 0) ? p.total
-      : (Number(s.pickProgressTotal) > 0 ? Number(s.pickProgressTotal) : (p.total || '?'));
-    State.pickProgress = { current: Math.max(Number(p.current) || 1, savedCur), total };
+    // 4.18.6 - the saved tally is only a stand-in until Canary7's count lands;
+    // once Canary7 has set it, leave it alone.
+    if (!State._progressFromC7) {
+      const savedCur = Number(s.pickProgressCurrent) || 1;
+      const p = State.pickProgress || {};
+      const total = (typeof p.total === 'number' && p.total > 0) ? p.total
+        : (Number(s.pickProgressTotal) > 0 ? Number(s.pickProgressTotal) : (p.total || '?'));
+      State.pickProgress = { current: Math.max(Number(p.current) || 1, savedCur), total };
+    }
 
     if (State.allInstructions && State.allInstructions.length) {
       pruneStaleCart(new Set(State.allInstructions.map(i => String(i.reference_number || '')).filter(Boolean)));
@@ -1731,6 +1738,7 @@
       this.lastItemScan = null;
       this.toteContents = {};
       this.lastPick = null;
+      this._progressFromC7 = false;
       try { _groupCache.clear(); } catch (_) {}
     },
   };
@@ -3335,7 +3343,7 @@
   // Also no longer silently capped: 4.13 asked for 200 rows and took page 1,
   // so a big SIBP/MIBP job under-counted. Page 1 asks for 400 (C7's own cap)
   // and any further pages named by x-pagination-page-count are read in turn.
-  const _SUMMARY_FIELDS = 'id,reference_number,quantity,job_instruction_group_id';
+  const _SUMMARY_FIELDS = 'id,reference_number,quantity,job_instruction_group_id,status_id';
 
   // 4.16.0 - the same four columns straight from the Canary7 database via the
   // LAN canary7-proxy (Metabase card 1146, job_instruction.job_id index):
@@ -3364,9 +3372,11 @@
     });
   }
 
-  async function fetchJobInstructions(jobId) {
-    const fast = await fetchJobInstructionsFast(jobId);
-    if (fast) return fast;
+  async function fetchJobInstructions(jobId, opts) {
+    if (!(opts && opts.apiOnly)) {
+      const fast = await fetchJobInstructionsFast(jobId);
+      if (fast) return fast;
+    }
     const base = `job/job-instruction&job_id=${jobId}&per-page=400` +
                  `&fields=${encodeURIComponent(_SUMMARY_FIELDS)}`;
     const asArr = (d) => Array.isArray(d) ? d : (d && Array.isArray(d.items) ? d.items : []);
@@ -3399,6 +3409,74 @@
       } else { n++; }
     }
     return n;
+  }
+
+  // ---------------------------------------------------------------------------
+  // PICK COUNTER FROM CANARY7 (4.18.6)
+  //
+  // Until 4.18.5 the "x / 51 picks" counter was a tally kept on the device:
+  // +1 per perform, 1 on any fresh entry. It could not be recovered once lost,
+  // and it drifted - on 30 Nov 2026 job 2112580 showed 30 / 51 while Canary7
+  // had 9 picks done. job_instruction.status_id is the truth (2 = open,
+  // 3 = done; confirmed in the DB and via job/job-instruction&fields=status_id
+  // on that job). Picks done = pick actions (a group = one pick) whose
+  // instructions are all no longer open. The counter is set from that
+  // whenever a job is loaded or resumed; between loads the +1 per perform
+  // carries on as before.
+  // ---------------------------------------------------------------------------
+  const _OPEN_STATUS = new Set([1, 2]);
+
+  /** { done, total } from instruction rows, or null if the rows have no status_id. */
+  function pickProgressFromRows(all) {
+    if (!Array.isArray(all) || !all.length) return null;
+    if (all.some(i => !i || i.status_id === undefined || i.status_id === null)) return null;
+    const actions = new Map();              // key -> all instructions done?
+    for (const i of all) {
+      const key = i.job_instruction_group_id ? 'g' + i.job_instruction_group_id : 'i' + i.id;
+      const isDone = !_OPEN_STATUS.has(Number(i.status_id));
+      actions.set(key, actions.has(key) ? (actions.get(key) && isDone) : isDone);
+    }
+    let done = 0;
+    for (const v of actions.values()) if (v) done++;
+    return { done, total: actions.size };
+  }
+
+  function paintProgress() {
+    const p = State.pickProgress;
+    if (!p) return;
+    const txt = document.querySelector('.mpk-loc-progress-text');
+    if (txt) txt.textContent = p.current + ' / ' + p.total + ' picks';
+    const fill = document.querySelector('.mpk-progress-fill');
+    if (fill && typeof p.total === 'number' && p.total > 0) {
+      fill.style.width = Math.round(((p.current - 1) / p.total) * 100) + '%';
+    }
+  }
+
+  /** Set the counter from Canary7's rows. True if the rows carried status. */
+  function applyCanary7Progress(all) {
+    const r = pickProgressFromRows(all);
+    if (!r || !r.total) return false;
+    State.pickProgress = { current: Math.min(r.done + 1, r.total), total: r.total };
+    State._progressFromC7 = true;
+    paintProgress();
+    console.log('[MalpaPick] counter from Canary7:', r.done, 'of', r.total, 'done');
+    return true;
+  }
+
+  /**
+   * The LAN proxy's /job-instructions does not pass status_id through yet, so
+   * when its rows lack it, ask Canary7's own list (6-8s) in the background.
+   * Nothing waits on this; it only corrects the counter when it lands.
+   */
+  let _performCount = 0;      // confirmed performs on this device (stale-read guard)
+
+  function refreshProgressFromCanary7(jobId) {
+    if (!jobId) return Promise.resolve(false);
+    const at = _performCount;
+    return fetchJobInstructions(jobId, { apiOnly: true }).then(rows => {
+      if (State.jobId !== jobId || _performCount !== at) return false;
+      return applyCanary7Progress(rows);
+    }).catch(() => false);
   }
 
   async function fetchFirstInstruction(profileId, jobNum) {
@@ -3829,6 +3907,7 @@
     const sku         = instruction?.item?.item_code || '';
     const SPIN        = '<span class="mpk-spinner" style="width:16px;height:16px;border-width:2px"></span>';
     const jobIdAtRender = State.jobId;
+    const performsAtRender = _performCount;
 
     // v4.14.0 - start BOTH background reads before painting, so they are
     // already on the wire while the picker reads the card:
@@ -3957,8 +4036,18 @@
             } catch (_) {}
           }
         }
-        // Set or update pickProgress -- may already exist if Accept fired first
-        if (!State.pickProgress || State.pickProgress.total === '?') {
+        // 4.18.6 - Canary7's own done count sets the counter. Rows read
+        // before a perform on this device are stale for it, so skip them then.
+        // Proxy rows have no status_id yet -> ask Canary7 in the background.
+        const fresh = _performCount === performsAtRender;
+        if (fresh && applyCanary7Progress(all)) {
+          // counter set from Canary7
+        } else if (fresh && !pickProgressFromRows(all)) {
+          refreshProgressFromCanary7(jobIdAtRender);
+        }
+        if (State._progressFromC7) {
+          // total already set by applyCanary7Progress
+        } else if (!State.pickProgress || State.pickProgress.total === '?') {
           State.pickProgress = { current: State.pickProgress?.current || 1, total: pickTotal };
         } else {
           State.pickProgress.total = pickTotal;
@@ -4991,6 +5080,8 @@
       State.pickProgress = sameJob
         ? { current: resumeState.pickProgressCurrent, total: resumeState.pickProgressTotal }
         : { current: 1, total: (State.allInstructions.length ? countPickActions(State.allInstructions) : '?') };
+      // 4.18.6 - Canary7's done count wins over the saved device tally.
+      if (!applyCanary7Progress(State.allInstructions)) refreshProgressFromCanary7(State.jobId);
 
       Audio.init();
       await loadGroupRecordIfNeeded(instruction);
@@ -5596,6 +5687,7 @@
    * start a second perform against an instruction that was already done.
    */
   async function advanceAfterPerform(prev, nextHint, isJobDone, isClusterDone, clusterPos, note) {
+    _performCount++;
     if (State.pickProgress) State.pickProgress.current++;
     forgetGroupRecord(prev.job_instruction_group_id);   // its updated_at is now stale
     savePickResumeState();
@@ -6305,7 +6397,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.5',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.6',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
@@ -6318,7 +6410,7 @@
     reconcileInflightOnEntry, loadInflight, saveInflight, clearInflight,
     fetchJobInstructions, countPickActions, prefetchGroupRecord, loadGroupRecordIfNeeded,
     get groupCache() { return _groupCache; },
-    isSameResumeJob, adoptSavedCart, toteForPosition, pruneStaleCart, _resumePickFromState, savePickResumeState, loadPickResumeState,
+    isSameResumeJob, adoptSavedCart, pickProgressFromRows, applyCanary7Progress, refreshProgressFromCanary7, toteForPosition, pruneStaleCart, _resumePickFromState, savePickResumeState, loadPickResumeState,
     _onScan, onItemScan, onContainerScan, renderPickScreen, renderContainerScan,
     renderJobSummary, onAcceptJob, onStartPicking, onShortPickConfirm, injectCSS,
   };
