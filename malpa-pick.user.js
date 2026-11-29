@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.18.3
+// @version      4.18.4
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,8 @@
 (function () {
   'use strict';
 
+  // 4.18.4 - Resume keeps the cart; each tote is checked against the shipment
+  // it holds and only stale positions are dropped (4.18.3 wiped good carts).
   // 4.18.3 - Resume no longer carries the saved cart (tote per position, tote
   // contents, last pick, progress) into a different job than the one saved.
   // 4.18.2 - promoted from the Test-Malpa-Pick trial build (4.14.0-4.18.2):
@@ -4187,7 +4189,7 @@
     const uomName    = instruction?.itemUnitOfMeasure?.unitOfMeasure?.name || '';
     const showUom    = uomName && uomName.toLowerCase() !== 'each';
     const clusterPos = instruction?.cluster_position_id;
-    const container  = clusterPos ? (State.containersByPosition[clusterPos] || '') : '';
+    const container  = toteForPosition(instruction);
 
     const progCurrent = State.pickProgress?.current || 1;
     const progTotal   = State.pickProgress?.total   || '?';
@@ -4433,6 +4435,63 @@
       ship: instr.reference_number || '',
       at:   Date.now(),
     });
+  }
+
+  /** 4.18.4: shipments a tote has been picked for on this device (empty = unknown). */
+  function toteShipments(tote) {
+    const rec = tote ? (State.toteContents || {})[String(tote).toUpperCase()] : null;
+    return new Set((rec?.items || []).map(it => String(it.ship || '')).filter(Boolean));
+  }
+
+  function _dropPosition(pos) {
+    const map = State.containersByPosition || {};
+    const tote = map[pos];
+    delete map[pos];
+    if (!tote) return;
+    const key = String(tote).toUpperCase();
+    // only forget the contents if no other position still uses this tote
+    const stillUsed = Object.values(map).some(t => String(t).toUpperCase() === key);
+    if (!stillUsed) delete State.toteContents[key];
+    if (State.lastPick && String(State.lastPick.tote || '').toUpperCase() === key && !stillUsed) State.lastPick = null;
+  }
+
+  /**
+   * 4.18.4: the tote at this pick's cluster position, or '' if there is none or
+   * the tote holds a different shipment (a stale entry from another cart) - in
+   * which case the stale entry is dropped so the picker scans the real tote.
+   */
+  function toteForPosition(instr) {
+    const pos = instr?.cluster_position_id;
+    if (!pos) return '';
+    const tote = (State.containersByPosition || {})[pos];
+    if (!tote) return '';
+    const ships = toteShipments(tote);
+    const ref = String(instr.reference_number || '');
+    if (ref && ships.size && !ships.has(ref)) {
+      console.warn('[MalpaPick] Position', pos, 'tote', tote, 'holds', [...ships].join(','),
+        'not', ref, '- dropping stale position');
+      _dropPosition(pos);
+      return '';
+    }
+    return tote;
+  }
+
+  /** 4.18.4: drop every position whose tote holds none of this job's shipments. */
+  function pruneStaleCart(validRefs) {
+    if (!validRefs || !validRefs.size) return 0;
+    let dropped = 0;
+    for (const pos of Object.keys(State.containersByPosition || {})) {
+      const ships = toteShipments(State.containersByPosition[pos]);
+      if (ships.size && ![...ships].some(r => validRefs.has(r))) { _dropPosition(pos); dropped++; }
+    }
+    for (const [key, rec] of Object.entries(State.toteContents || {})) {
+      const ships = new Set((rec.items || []).map(it => String(it.ship || '')).filter(Boolean));
+      const onCart = Object.values(State.containersByPosition || {}).some(t => String(t).toUpperCase() === key);
+      if (!onCart && ships.size && ![...ships].some(r => validRefs.has(r))) delete State.toteContents[key];
+    }
+    if (State.lastPick?.tote && !State.toteContents[String(State.lastPick.tote).toUpperCase()]) State.lastPick = null;
+    if (dropped) console.warn('[MalpaPick] resume: dropped', dropped, 'stale cart position(s)');
+    return dropped;
   }
 
   /** Slots to draw: cluster positions (1..max, min 20) or, without positions, the totes used. */
@@ -4840,20 +4899,18 @@
         return;
       }
 
-      // 4.18.3 - the profile hands out whatever job is next, which is not
-      // necessarily the job that was saved (finished on another device,
-      // reassigned, cleared). The saved cart is only valid for the saved job:
-      // carrying it over painted the old cart's tote (e.g. G099) on Position 10
-      // of a shipment nobody had picked yet.
+      // 4.18.4 - the profile hands out whatever job is next, which is not
+      // necessarily the job that was saved. 4.18.3 wiped the whole cart on a
+      // job-id mismatch, which also wiped good carts (a refresh mid-cluster
+      // lost every tote). Now the cart is always kept and each tote is checked
+      // against the shipment it holds: pruneStaleCart() below drops totes whose
+      // shipments are not in this job, and toteForPosition() refuses a tote
+      // whose shipment differs from the pick's. Only stale positions go.
       const sameJob = isSameResumeJob(resumeState, instruction);
       if (!sameJob) {
         console.warn('[MalpaPick] resume: saved job', resumeState.jobId,
-          'but profile returned job', instruction.job_id, '- discarding saved cart');
-        State.containersByPosition = {};
-        State.toteContents = {};
-        State.lastPick = null;
+          'profile returned job', instruction.job_id, '- keeping cart, checking totes by shipment');
         State.allInstructions = [];
-        clearPickResumeState();
       }
 
       State.instruction = instruction;
@@ -4864,6 +4921,11 @@
       if (instruction.job_instruction_group_id) prefetchGroupRecord(instruction.job_instruction_group_id);
       if (!State.allInstructions.length) {
         State.allInstructions = await fetchJobInstructions(State.jobId).catch(() => []);
+      }
+
+      // Drop only the totes whose shipments are not in this job.
+      if (State.allInstructions.length) {
+        pruneStaleCart(new Set(State.allInstructions.map(i => String(i.reference_number || '')).filter(Boolean)));
       }
 
       // Restore progress (saved job) or start the count fresh (different job)
@@ -5043,9 +5105,7 @@
   // -----------------------------------------------------------------------------
 
   function resolveContainerForInstruction(instruction) {
-    const pos = instruction?.cluster_position_id;
-    if (!pos) return null;
-    return State.containersByPosition[pos] || null;
+    return toteForPosition(instruction) || null;
   }
 
   function showMultiToteModal(containerNo, existingPositionId, newPositionId) {
@@ -5622,7 +5682,7 @@
     State.screen = 'SCAN_CONTAINER';
 
     const clusterPos = State.instruction?.cluster_position_id;
-    const existingContainer = clusterPos ? State.containersByPosition[clusterPos] : null;
+    const existingContainer = toteForPosition(State.instruction) || null;
     const total = State.pickProgress?.total || '?';
     const cur   = State.pickProgress?.current || 1;
     const pct   = State.pickProgress?.total ? Math.round(((cur - 1) / State.pickProgress.total) * 100) : 0;
@@ -6187,7 +6247,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.3',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.4',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
@@ -6200,7 +6260,7 @@
     reconcileInflightOnEntry, loadInflight, saveInflight, clearInflight,
     fetchJobInstructions, countPickActions, prefetchGroupRecord, loadGroupRecordIfNeeded,
     get groupCache() { return _groupCache; },
-    isSameResumeJob, _resumePickFromState, savePickResumeState, loadPickResumeState,
+    isSameResumeJob, toteForPosition, pruneStaleCart, _resumePickFromState, savePickResumeState, loadPickResumeState,
     _onScan, onItemScan, onContainerScan, renderPickScreen, renderContainerScan,
     renderJobSummary, onAcceptJob, onStartPicking, onShortPickConfirm, injectCSS,
   };
