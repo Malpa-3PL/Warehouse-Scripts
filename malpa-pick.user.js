@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.18.2
+// @version      4.18.3
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,8 @@
 (function () {
   'use strict';
 
+  // 4.18.3 - Resume no longer carries the saved cart (tote per position, tote
+  // contents, last pick, progress) into a different job than the one saved.
   // 4.18.2 - promoted from the Test-Malpa-Pick trial build (4.14.0-4.18.2):
   // scan guards + busy lock, reconcile-before-retry, faster summary, queue
   // progress, Cart Positions, Last scanned, portal styling. Offline harness:
@@ -4798,6 +4800,13 @@
     });
   }
 
+  /** 4.18.3: a saved snapshot only applies to the job it was saved for. */
+  function isSameResumeJob(resumeState, instruction) {
+    const saved = resumeState?.jobId, now = instruction?.job_id;
+    if (saved == null || now == null) return false;
+    return String(saved) === String(now);
+  }
+
   async function _resumePickFromState(resumeState) {
     const root = document.getElementById('mpk-root');
     if (!root) return;
@@ -4831,6 +4840,22 @@
         return;
       }
 
+      // 4.18.3 - the profile hands out whatever job is next, which is not
+      // necessarily the job that was saved (finished on another device,
+      // reassigned, cleared). The saved cart is only valid for the saved job:
+      // carrying it over painted the old cart's tote (e.g. G099) on Position 10
+      // of a shipment nobody had picked yet.
+      const sameJob = isSameResumeJob(resumeState, instruction);
+      if (!sameJob) {
+        console.warn('[MalpaPick] resume: saved job', resumeState.jobId,
+          'but profile returned job', instruction.job_id, '- discarding saved cart');
+        State.containersByPosition = {};
+        State.toteContents = {};
+        State.lastPick = null;
+        State.allInstructions = [];
+        clearPickResumeState();
+      }
+
       State.instruction = instruction;
       State.jobId       = instruction.job_id || resumeState.jobId;
 
@@ -4841,11 +4866,10 @@
         State.allInstructions = await fetchJobInstructions(State.jobId).catch(() => []);
       }
 
-      // Restore progress
-      State.pickProgress = {
-        current: resumeState.pickProgressCurrent,
-        total:   resumeState.pickProgressTotal,
-      };
+      // Restore progress (saved job) or start the count fresh (different job)
+      State.pickProgress = sameJob
+        ? { current: resumeState.pickProgressCurrent, total: resumeState.pickProgressTotal }
+        : { current: 1, total: (State.allInstructions.length ? countPickActions(State.allInstructions) : '?') };
 
       Audio.init();
       await loadGroupRecordIfNeeded(instruction);
@@ -6163,7 +6187,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.2',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.3',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
@@ -6176,6 +6200,7 @@
     reconcileInflightOnEntry, loadInflight, saveInflight, clearInflight,
     fetchJobInstructions, countPickActions, prefetchGroupRecord, loadGroupRecordIfNeeded,
     get groupCache() { return _groupCache; },
+    isSameResumeJob, _resumePickFromState, savePickResumeState, loadPickResumeState,
     _onScan, onItemScan, onContainerScan, renderPickScreen, renderContainerScan,
     renderJobSummary, onAcceptJob, onStartPicking, onShortPickConfirm, injectCSS,
   };
