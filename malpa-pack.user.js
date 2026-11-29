@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Malpa Pack v5 (TEST)
+// @name         Malpa Pack v5 
 // @namespace    https://malpa.canary7.com/test
-// @version      5.1.0-test.8
+// @version      5.4
 // @description  TEST BUILD, kept apart from GitHub (no update URL). Turn the live Malpa Pack OFF on the station while this one is on. 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
