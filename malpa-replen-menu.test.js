@@ -280,7 +280,7 @@ const USERS = [
   const j1 = T.normJob(ROW1);
   eq('qty in the job UOM', [j1.qty, j1.uom, j1.factor, j1.baseQty], [3, 'CTN', 12, 36]);
   eq('ids', [j1.jiId, j1.jobId, j1.invId], [9001, 501, 7001]);
-  eq('to-location', j1.to, { id: 60001, code: 'A3-B02-S11', cd: '47', lp: false });
+  eq('to-location', j1.to, { id: 60001, code: 'A3-B02-S11', cd: '47', lp: false, isNew: false });
   eq('barcodes collected', j1.refs, ['93104512']);
   eq('factor 0 or missing falls back to 1', T.normJob(row({ ji: 1, job: 1, item: 'X', bc: 'Y', base: 5, factor: 0, uom: 'EA' })).factor, 1);
 
@@ -526,6 +526,46 @@ const USERS = [
   T.S.teamProgress = null;
   T.open();
   ok('fallback label is still this profile only', /<b>\d+<\/b> done, <b>\d+<\/b> left &middot; Replenishment Profile/.test(handle.innerHTML), handle.innerHTML.slice(0, 160));
+
+  console.log('\n21. NEW to-location starts empty; choose a bin in the dock');
+  eq('NEW / n/a / none / blank mean no to-location', ['NEW', 'new', ' N/A ', 'none', '', null, 'A1-B01-S11'].map((c) => T.isNoLocation(c)), [true, true, true, true, true, true, false]);
+  const ROWNEW = row({ ji: 9100, job: 600, item: 'NW-ITEM-1', bc: '93999001', base: 6, factor: 1, uom: 'EA', inv: 7100, oh: 40,
+    from: 'A20-B01-S11', fromId: 57000, to: 'NEW', toId: 78170, cd: null });
+  stubFetch({
+    'get-replenishment-jobs': [ROWNEW], 'assign-replenishment-job': {}, 'inventory/inventory': [],
+    'configuration/location': (u) => [
+      { id: 61110, location_code: 'A5-B01-S211', check_digit: '91', warehouse_id: 10, enable_license_plate: 0 },
+      { id: 61111, location_code: 'A5-B01-S21', check_digit: '84', warehouse_id: 10, enable_license_plate: 0 }],
+    'execute-replenishment-job': {}
+  });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  eq('NEW job: to-location empty, nothing to load', [T.S.to.id, T.S.to.code, T.S.to.isNew, T.S.to.stock], [null, '', true, []]);
+  ok('no bin-contents lookup for NEW', !called('location_code=NEW').length);
+  ok('card says scan a bin', /Scan a bin/.test(sandbox.document.getElementById('mrp-body').innerHTML));
+  T.handleScan('93999001'); T.confirmUnits();
+  eq('after units: choose a bin', T.S.stage, 'bin');
+  const dock2 = sandbox.document.getElementById('mrp-dock');
+  ok('bin field is in the dock (no sheet over the screen)', /id="mrp-lsearch"/.test(dock2.innerHTML) && !/mrp-sheet/.test(sandbox.document.getElementById('mrp-overlay').innerHTML));
+  ok('bin field is keyboard-on-tap only', /id="mrp-lsearch"[^>]*inputmode="none" data-kb="text"/.test(dock2.innerHTML));
+  const ex0 = called('execute-replenishment-job').length;
+  T.handleScan('A5-B01-S21'); await flush();
+  const exNew = called('execute-replenishment-job').slice(-1)[0] || '';
+  eq('scanning the bin label picks the exact bin (not the prefix neighbour) and saves', [called('execute-replenishment-job').length - ex0, param(exNew, 'location_id'), param(exNew, 'quantity')], [1, '61111', '6']);
+  eq('history shows the chosen bin', T.R.history[0].to, 'A5-B01-S21');
+
+  console.log('\n22. Changing the to-location happens in the dock');
+  stubFetch({ 'get-replenishment-jobs': [ROW1], 'assign-replenishment-job': {}, 'inventory/inventory': [],
+    'configuration/location': [{ id: 62000, location_code: 'A4-B06-S11', check_digit: '62', warehouse_id: 10 }] });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.S.locEdit = true; T.open();
+  ok('pencil opens the bin field in the dock, job card still rendered', /id="mrp-lsearch"/.test(sandbox.document.getElementById('mrp-dock').innerHTML) && /A17-B11-S31/.test(sandbox.document.getElementById('mrp-body').innerHTML));
+  T.R.locQuery = 'A4-B06-S11'; T.R.locSubmitted = true; await T.searchLocations('A4-B06-S11'); await flush();
+  eq('changed, back to the item step, marked Changed', [T.S.to.id, T.S.to.code, T.S.toChanged, T.S.locEdit, T.S.stage], [62000, 'A4-B06-S11', true, false, 'item']);
+  T.S.stage = 'bin';
+  T.chooseLocation({ id: 62001, location_code: 'A4-B06-S12', check_digit: '19' }, false);
+  eq('picked from the list (not scanned) on a bin step: still needs the check digit', T.S.stage, 'cd');
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);

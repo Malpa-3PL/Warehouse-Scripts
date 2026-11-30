@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.3.0
+// @version      1.4.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -174,6 +174,13 @@
     return { toCd: ids.includes(V.TO_CD), units: ids.includes(V.UNITS), item: ids.includes(V.ITEM), fromCd: ids.includes(V.FROM_CD) };
   }
 
+  /**
+   * Canary7's locating rule answers "NEW" (fallback bin, location 78170) when an item
+   * has no home. That is not a real destination: treat new / n/a / none / blank as
+   * "no to-location yet" and make the operator scan a bin.
+   */
+  function isNoLocation(code) { return /^(new|n\/a|none)?$/i.test(String(code == null ? '' : code).trim()); }
+
   /** Flatten a get-replenishment-jobs row into what the screen needs. */
   function normJob(row) {
     const job = (row && row.job) || {};
@@ -194,7 +201,7 @@
       factor, baseQty, qty: baseQty / factor, uom: (iuom.unitOfMeasure && iuom.unitOfMeasure.name) || 'units',
       invId: inv.id != null ? inv.id : rd.inventory_id, listOnHand: inv.on_hand_quantity != null ? Number(inv.on_hand_quantity) : null,
       from: { id: from.id, code: from.location_code || '', cd: from.check_digit },
-      to: { id: to.id, code: to.location_code || '', cd: to.check_digit, lp: !!Number(to.enable_license_plate) }
+      to: { id: to.id, code: to.location_code || '', cd: to.check_digit, lp: !!Number(to.enable_license_plate), isNew: isNoLocation(to.location_code) }
     };
   }
 
@@ -416,37 +423,46 @@
 .mrp-qmain small{display:block;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .mrp-qqty{font-family:var(--mono);font-size:13px;font-weight:500;white-space:nowrap;}
 .mrp-job{background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden;box-shadow:0 1px 2px rgb(20 21 63/.06),0 8px 24px -12px rgb(20 21 63/.18);}
-.mrp-leg{padding:6px 10px;display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:2px 10px;align-items:center;}
-.mrp-k{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);grid-row:span 2;}
-.mrp-loc{font-family:var(--mono);font-size:20px;font-weight:500;overflow-wrap:anywhere;}
-.mrp-oh{font-family:var(--mono);font-size:12px;color:var(--muted);text-align:right;grid-row:span 2;}
-.mrp-sub{font-size:12px;color:var(--muted);}
+.mrp-leg{padding:4px 8px;display:grid;grid-template-columns:32px minmax(0,1fr) auto;gap:2px 10px;align-items:center;}
+.mrp-k{font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);grid-row:span 2;}
+.mrp-loc{font-family:var(--mono);font-size:15px;font-weight:500;overflow-wrap:anywhere;}
+.mrp-oh{font-family:var(--mono);font-size:10px;color:var(--muted);text-align:right;grid-row:span 2;}
+.mrp-sub{font-size:10px;color:var(--muted);}
 .mrp-changed{font:600 11px var(--font);color:var(--warn-fg);background:var(--warn-bg);border-radius:999px;padding:1px 6px;margin-left:6px;vertical-align:middle;}
-.mrp-item{padding:8px 10px;background:var(--subtle);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:grid;gap:3px;}
+.mrp-item{padding:6px 8px;background:var(--subtle);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:grid;gap:3px;}
 .mrp-item.mrp-active{background:var(--brand-subtle);border-color:var(--brand);}
-.mrp-code{font-family:var(--mono);font-size:15px;font-weight:500;}
+.mrp-code{font-family:var(--mono);font-size:12px;font-weight:500;}
 .mrp-code.mrp-done::after{content:" \\2713";color:var(--ok-fg);}
-.mrp-desc{font-size:13px;color:var(--muted);}
+.mrp-desc{font-size:11px;color:var(--muted);}
 .mrp-qty{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;}
-.mrp-qty .mrp-big{font-size:24px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;}
+.mrp-qty .mrp-big{font-size:18px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;}
 .mrp-qty .mrp-uom{font-weight:600;}
-.mrp-qty .mrp-base{font-family:var(--mono);font-size:12px;color:var(--muted);}
+.mrp-qty .mrp-base{font-family:var(--mono);font-size:10px;color:var(--muted);}
 .mrp-to.mrp-active{background:var(--brand-subtle);}
-.mrp-icon{grid-row:span 2;width:40px;height:40px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);display:grid;place-items:center;}
-.mrp-stock{margin:0 10px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);max-height:118px;overflow-y:auto;overscroll-behavior:contain;}
-.mrp-srow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 10px;}
+.mrp-icon{grid-row:span 2;width:30px;height:30px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);display:grid;place-items:center;}
+.mrp-stock{margin:0 8px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);max-height:118px;overflow-y:auto;overscroll-behavior:contain;}
+.mrp-srow{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 8px;}
 .mrp-srow+.mrp-srow{border-top:1px solid var(--border);}
 .mrp-srow.mrp-this{background:var(--ok-bg);}
 .mrp-sitem{min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;}
-.mrp-sitem span{font-family:var(--mono);font-size:13px;font-weight:500;}
+.mrp-sitem span{font-family:var(--mono);font-size:11px;font-weight:500;}
 .mrp-sitem em{font-style:normal;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ok-fg);}
-.mrp-sitem small{flex-basis:100%;font-size:11px;color:var(--muted);overflow-wrap:anywhere;}
-.mrp-sqty{font-family:var(--mono);font-weight:500;white-space:nowrap;}
+.mrp-sitem small{flex-basis:100%;font-size:9px;color:var(--muted);overflow-wrap:anywhere;}
+.mrp-sqty{font-family:var(--mono);font-size:11px;font-weight:500;white-space:nowrap;}
 .mrp-sqty small{font-size:11px;color:var(--muted);}
 .mrp-sempty{padding:8px 10px;font-size:12px;color:var(--muted);}
 .mrp-banner{border-radius:6px;padding:8px 10px;font-size:13px;}
 .mrp-dock{flex-shrink:0;display:grid;gap:6px;padding:6px 8px;background:var(--surface);border-top:1px solid var(--border);}
 .mrp-dlabel{font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#mrp-root.mrp-short .mrp-foot{display:none;}
+#mrp-root.mrp-short .mrp-body{min-height:76px;}
+#mrp-root.mrp-short .mrp-locres{max-height:58px;}
+#mrp-root.mrp-short .mrp-dlabel{display:none;}
+.mrp-locres{max-height:120px;overflow-y:auto;display:grid;gap:4px;overscroll-behavior:contain;}
+.mrp-locres:empty{display:none;}
+.mrp-locopt{text-align:left;border:1px solid var(--border);background:var(--subtle);border-radius:6px;padding:5px 8px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px;}
+.mrp-locopt span{color:var(--muted);font-size:11px;}
+.mrp-noloc{color:var(--brand-on-subtle);font-family:var(--font);font-weight:600;}
 .mrp-slim .mrp-input{height:36px;font-size:14px;padding:0 10px;}
 .mrp-slim .mrp-btn{height:36px;padding:0 12px;font-size:13px;}
 .mrp-slim .mrp-input::placeholder{font-family:var(--font);color:var(--muted);}
@@ -464,10 +480,10 @@
 .mrp-stepper button{height:44px;font-size:22px;font-weight:600;border-radius:6px;border:1px solid var(--border-strong);background:var(--subtle);}
 .mrp-stepper input{height:44px;text-align:center;font:700 22px var(--mono);border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);color:var(--text);min-width:0;}
 .mrp-stepper .mrp-btn{font-size:15px;padding:0 12px;border-color:var(--brand);}
-.mrp-foot{display:flex;justify-content:space-between;gap:8px;padding:6px 8px 8px;background:var(--surface);flex-shrink:0;}
-.mrp-foot .mrp-btn{min-width:110px;height:40px;}
+.mrp-foot{display:flex;justify-content:space-between;gap:8px;padding:4px 8px 6px;background:var(--surface);flex-shrink:0;}
+.mrp-foot .mrp-btn{min-width:90px;height:32px;padding:0 12px;font-size:13px;}
 .mrp-scrim{position:absolute;inset:0;background:rgb(20 21 63/.35);z-index:5;}
-.mrp-sheet{position:absolute;left:0;right:0;bottom:0;background:var(--surface);border-radius:14px 14px 0 0;padding:14px;display:flex;flex-direction:column;gap:8px;z-index:6;max-height:85%;box-shadow:0 -8px 30px rgb(20 21 63/.25);}
+.mrp-sheet{position:absolute;left:0;right:0;bottom:0;background:var(--surface);border-radius:14px 14px 0 0;padding:14px;display:flex;flex-direction:column;gap:8px;z-index:6;max-height:75%;box-shadow:0 -8px 30px rgb(20 21 63/.25);}
 .mrp-sheet h2{font-size:15px;margin:0;}
 .mrp-list{overflow-y:auto;display:grid;gap:6px;min-height:0;}
 .mrp-opt{text-align:left;border:1px solid var(--border);background:var(--subtle);border-radius:6px;padding:10px 12px;display:grid;gap:2px;}
@@ -551,6 +567,10 @@
     const vv = window.visualViewport;
     const h = Math.floor((vv ? vv.height : window.innerHeight) - panel.getBoundingClientRect().top);
     if (h > 100) { panel.style.height = h + 'px'; panel.style.maxHeight = h + 'px'; }
+    // Keyboard up (or a very short screen): drop Exit / Skip and squeeze the dock so the
+    // top of the job card stays in view while the operator types.
+    const root = document.getElementById('mrp-root');
+    if (root) root.classList.toggle('mrp-short', h > 0 && h < 380);
   }
 
   function otherPanels() {
@@ -861,7 +881,9 @@
     S.sheet = null;
     if (!j) { S.screen = 'done'; S.cur = null; render(); return; }
     S.cur = j; S.screen = 'job';
-    S.to = Object.assign({}, j.to); S.toChanged = false;
+    // A NEW to-location starts empty: no bin, no contents, and the operator scans one.
+    S.to = j.to.isNew ? { id: null, code: '', cd: null, lp: false, isNew: true, stock: [] } : Object.assign({}, j.to);
+    S.toChanged = false; S.locEdit = false; R.locQuery = ''; R.locResults = null; R.locSubmitted = false;
     S.units = String(j.qty); S.shortOk = false; S.container = ''; S.msg = null;
     S.stage = S.flags.item ? 'item' : 'units';
     render();
@@ -875,9 +897,9 @@
         });
     }
     refreshLive(j);
-    loadToStock();
+    if (S.to.id) loadToStock();
     const nxt = S.jobs[S.idx + 1];
-    if (nxt) fetchStock(nxt.to);
+    if (nxt && !nxt.to.isNew) fetchStock(nxt.to);
   }
 
   function refreshLive(j) {
@@ -914,6 +936,11 @@
       else { S.msg = { kind: 'err', text: 'Wrong item. You scanned ' + v + '. This job needs ' + j.itemCode + '.' }; sound.err(); }
       render(); return;
     }
+    if (S.stage === 'bin' || S.locEdit) {
+      // A scan while choosing a to-location is the bin's own label.
+      R.locQuery = v; R.locSubmitted = true; searchLocations(v);
+      return;
+    }
     if (S.stage === 'lp') {
       S.container = v; S.msg = null; sound.scan();
       if (S.flags.toCd) { S.stage = 'cd'; render(); } else execute();
@@ -937,6 +964,7 @@
     }
     S.msg = d.kind === 'over' ? { kind: 'info', text: 'Moving ' + (n - j.qty) + ' ' + j.uom + ' extra. Canary7 checks the extra is free stock when it saves.' } : null;
     sound.scan();
+    if (!S.to.id) { S.stage = 'bin'; render(); return; }
     if (S.to.lp) { S.stage = 'lp'; render(); return; }
     if (S.flags.toCd) { S.stage = 'cd'; render(); return; }
     execute();
@@ -945,6 +973,7 @@
   /** Commit in the background (serialised), move to the next job now. */
   function execute() {
     const j = S.cur, n = Number(S.units);
+    if (!S.to.id) { S.stage = 'bin'; S.msg = { kind: 'err', text: 'Scan a bin to move this stock to first.' }; sound.err(); render(); return; }
     const params = executeParams(j, S.to, n, S.profile.id, S.container);
     const entry = {
       id: Date.now() + '-' + j.jiId, at: Date.now(), status: 'saving', profileId: S.profile.id, profileName: S.profile.name,
@@ -1022,28 +1051,47 @@
     render(); prefetchAllJobs(); loadTeamProgress();
   }
 
+  /**
+   * Look up a bin. Only the small results list re-renders while searching, so a
+   * field being typed into keeps its text and the keyboard stays up. A submitted
+   * exact match (a scan, or Enter) is chosen straight away. configuration/location
+   * is a PREFIX match, so "exact" is checked here.
+   */
   async function searchLocations(q) {
     const v = String(q || '').trim();
-    if (!v) { R.locResults = null; render(); return; }
-    R.locBusy = true; render();
+    const submitted = !!R.locSubmitted;
+    if (!v) { R.locResults = null; renderLocResults(); return; }
+    R.locBusy = true; renderLocResults();
     try {
       const rows = await apiGet('configuration/location', { location_code: v, 'per-page': 20 });
       if (R.locQuery.trim() !== v) { R.locBusy = false; return; }   // typed on; the newer search renders
       const list = (Array.isArray(rows) ? rows : []).filter(l => Number(l.warehouse_id) === Number(warehouseId()) || l.warehouse_id == null);
       const exact = list.find(l => String(l.location_code).toUpperCase() === v.toUpperCase());
-      R.locResults = list;
-      R.locBusy = false;
-      if (exact && R.locSubmitted) { chooseLocation(exact); return; }
-    } catch (e) { R.locResults = []; R.locError = e.message; }
-    R.locBusy = false; render();
+      R.locResults = list; R.locBusy = false;
+      if (exact && submitted) { chooseLocation(exact, true); return; }
+      if (submitted && !exact) { S.msg = { kind: 'err', text: 'No bin called ' + v + '. Scan the bin label, or pick one from the list.' }; sound.err(); render(); return; }
+    } catch (e) { if (e.code === 'SESSION_EXPIRED') return; R.locResults = []; }
+    R.locBusy = false; renderLocResults();
   }
 
-  function chooseLocation(l) {
+  /**
+   * Set the to-location. `scanned` = the operator scanned that bin's own label,
+   * which proves they are at it - so on a NEW job it replaces the check-digit scan.
+   */
+  function chooseLocation(l, scanned) {
+    const choosing = S.stage === 'bin';
     S.to = { id: l.id, code: l.location_code, cd: l.check_digit, lp: !!Number(l.enable_license_plate) };
-    S.toChanged = true; S.sheet = null; R.locQuery = ''; R.locResults = null; R.locSubmitted = false;
-    S.msg = { kind: 'warn', text: 'To-location changed to ' + S.to.code + '. Scan its check digit when you get there.' };
+    S.toChanged = !(S.cur && S.cur.to.isNew);
+    S.locEdit = false; R.locQuery = ''; R.locResults = null; R.locSubmitted = false;
+    loadToStock();
+    if (choosing) {
+      if (S.to.lp) { S.stage = 'lp'; S.msg = null; render(); return; }
+      if (scanned || !S.flags.toCd) { sound.scan(); execute(); return; }
+      S.stage = 'cd'; S.msg = { kind: 'info', text: 'Now scan the check digit at ' + S.to.code + '.' }; render(); return;
+    }
+    S.msg = { kind: 'warn', text: 'To-location changed to ' + S.to.code + '.' + (S.stage === 'cd' ? ' Scan its check digit.' : '') };
     if (S.stage === 'lp' && !S.to.lp) S.stage = S.flags.toCd ? 'cd' : 'units';
-    render(); loadToStock();
+    render();
   }
 
   // ---------------------------------------------------------------------------
@@ -1100,7 +1148,10 @@
   }
 
   function jobStages() {
-    return ['item', 'units', 'lp', 'cd'].filter(s => (s === 'item' && S.flags.item) || s === 'units' || (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd));
+    // A NEW job: scanning the chosen bin's label stands in for the check digit.
+    const isNew = !!(S.cur && S.cur.to.isNew);
+    return ['item', 'units', 'bin', 'lp', 'cd'].filter(s => (s === 'item' && S.flags.item) || s === 'units' || (s === 'bin' && isNew) ||
+      (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd && (!isNew || S.stage === 'cd')));
   }
 
   /** Progress lives in the top bar on the job screen (no separate strip: the TC51 has ~480px for us). */
@@ -1135,7 +1186,16 @@
     const scanField = (ph, aria) => '<div class="mrp-scanrow mrp-slim"><input id="mrp-scan" class="mrp-input" inputmode="none" data-kb="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + ph + '" aria-label="' + aria + '">' +
       '<button class="mrp-btn" data-act="enter">Enter</button></div>';
     let html;
-    if (S.stage === 'item') html = scanField(step + 'Scan item', 'Scan the item');
+    if (S.locEdit || S.stage === 'bin') {
+      // Choosing a to-location happens here in the dock, not in a sheet over the screen,
+      // so the job stays visible above it even with the keyboard up.
+      const editing = S.locEdit;
+      html = '<div class="mrp-dlabel">' + (editing ? 'Change to-location' : step + 'No to-location yet: scan any bin') + '</div>' +
+        '<div class="mrp-locres" id="mrp-locres">' + locResultsHtml() + '</div>' +
+        '<div class="mrp-scanrow mrp-slim"><input id="mrp-lsearch" class="mrp-input" inputmode="none" data-kb="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Scan or type a bin" aria-label="To-location" value="' + esc(R.locQuery || '') + '">' +
+        (editing ? '<button class="mrp-btn" data-act="locCancel">Cancel</button>' : '<button class="mrp-btn" data-act="locGo">Find</button>') + '</div>';
+    }
+    else if (S.stage === 'item') html = scanField(step + 'Scan item', 'Scan the item');
     else if (S.stage === 'units') {
       html = '<div class="mrp-dlabel">' + step + 'Units to move (' + esc(j.uom) + ')</div>' +
         '<div class="mrp-stepper"><button data-act="minus" aria-label="One less">&minus;</button>' +
@@ -1145,8 +1205,33 @@
     }
     else if (S.stage === 'lp') html = scanField(step + 'Scan container', 'Scan the container for ' + esc(S.to.code));
     else html = scanField(step + 'Scan check digit', 'Scan the check digit at ' + esc(S.to.code));
+
+    // A background save re-renders the dock. If the operator is typing, keep their
+    // text, caret and keyboard rather than wiping the field under their thumb.
+    const a = document.activeElement;
+    const keep = a && a.tagName === 'INPUT' && a.id && d.contains(a)
+      ? { id: a.id, mode: a.getAttribute('inputmode'), val: a.value, pos: a.selectionStart } : null;
     d.innerHTML = banner() + html;
+    if (keep) {
+      const n = document.getElementById(keep.id);
+      if (n) {
+        if (keep.id !== 'mrp-units') n.value = keep.val;
+        if (keep.mode) n.setAttribute('inputmode', keep.mode);
+        n.focus({ preventScroll: true });
+        try { if (keep.pos != null) n.setSelectionRange(keep.pos, keep.pos); } catch (_) {}
+      }
+    }
   }
+
+  function locResultsHtml() {
+    if (R.locBusy) return '<div class="mrp-sempty">Searching...</div>';
+    const res = R.locResults;
+    if (res == null) return '';
+    if (!res.length) return '<div class="mrp-sempty">No bin matches that.</div>';
+    return res.map((l, i) => '<button class="mrp-locopt" data-act="pickLoc" data-i="' + i + '"><b class="mrp-mono">' + esc(l.location_code) + '</b><span>' +
+      (l.check_digit ? 'then scan its check digit' : 'no check digit') + '</span></button>').join('');
+  }
+  function renderLocResults() { const el = document.getElementById('mrp-locres'); if (el) el.innerHTML = locResultsHtml(); }
 
   // A tap on a docked field is the operator asking to type: allow the keyboard.
   function onFieldTap(e) {
@@ -1164,7 +1249,9 @@
     const si = stages.indexOf(S.stage);
     const oh = onHandFor(j);
     const stock = S.to.stock;
-    const stockHtml = stock === undefined ? '<div class="mrp-stock"><div class="mrp-sempty">Loading bin contents...</div></div>'
+    const noBin = !S.to.id;
+    const stockHtml = noBin ? '<div class="mrp-stock"><div class="mrp-sempty">No home for this item yet (Canary7 says NEW). Scan any bin to put it in.</div></div>'
+      : stock === undefined ? '<div class="mrp-stock"><div class="mrp-sempty">Loading bin contents...</div></div>'
       : stock === null ? '<div class="mrp-stock"><div class="mrp-sempty">Could not load bin contents.</div></div>'
       : !stock.length ? '<div class="mrp-stock"><div class="mrp-sempty">Empty bin</div></div>'
       : '<div class="mrp-stock">' + stock.map(s => '<div class="mrp-srow' + (s.itemCode === j.itemCode ? ' mrp-this' : '') + '"><div class="mrp-sitem"><span>' + esc(s.itemCode) + '</span>' +
@@ -1185,9 +1272,10 @@
         '<div class="mrp-item' + (S.stage === 'item' || S.stage === 'units' ? ' mrp-active' : '') + '"><div class="mrp-code' + (si > stages.indexOf('item') && S.flags.item ? ' mrp-done' : '') + '">' + esc(j.itemCode) + '</div>' +
           '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-big">' + esc(j.qty) + '</span><span class="mrp-uom">' + esc(j.uom) + '</span>' +
           (j.factor > 1 ? '<span class="mrp-base">= ' + j.baseQty + ' EA (' + j.factor + ' per ' + esc(j.uom) + ')</span>' : '') + '</div></div>' +
-        '<div class="mrp-to' + (S.stage === 'cd' || S.stage === 'lp' ? ' mrp-active' : '') + '"><div class="mrp-leg"><div class="mrp-k">To</div><div class="mrp-loc">' + esc(S.to.code) +
+        '<div class="mrp-to' + (S.stage === 'cd' || S.stage === 'lp' || S.stage === 'bin' || S.locEdit ? ' mrp-active' : '') + '"><div class="mrp-leg"><div class="mrp-k">To</div><div class="mrp-loc">' +
+          (noBin ? '<span class="mrp-noloc">Scan a bin</span>' : esc(S.to.code)) +
           (S.toChanged ? '<span class="mrp-changed">Changed</span>' : '') + '</div><button class="mrp-icon" data-act="changeLoc" aria-label="Change to-location">' + PENCIL + '</button>' +
-          '<div class="mrp-sub">In this bin now: ' + esc(stockSum) + '</div></div>' + stockHtml + '</div>' +
+          '<div class="mrp-sub">' + (noBin ? 'No to-location set' : 'In this bin now: ' + esc(stockSum)) + '</div></div>' + stockHtml + '</div>' +
       '</div>';
     const q = document.getElementById('mrp-queue');
     if (q && qScroll) q.scrollTop = qScroll;
@@ -1240,18 +1328,6 @@
       if (keepFocus) { const s = document.getElementById('mrp-usearch'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }
       return;
     }
-    if (S.sheet === 'changeLoc') {
-      const keepFocus = document.activeElement && document.activeElement.id === 'mrp-lsearch';
-      const res = R.locResults;
-      const body = R.locBusy ? '<div class="mrp-empty">Searching...</div>'
-        : res == null ? '<div class="mrp-hint">Scan the new bin, or type part of its code. % works as a wildcard.</div>'
-        : res.length ? res.map((l, i) => '<button class="mrp-opt" data-act="pickLoc" data-i="' + i + '"><b class="mrp-mono">' + esc(l.location_code) + '</b><span>' + (l.check_digit ? 'Check digit on label' : 'No check digit - scan the location code') + '</span></button>').join('')
-        : '<div class="mrp-empty">No location matches that.</div>';
-      o.innerHTML = '<div class="mrp-scrim" data-act="closeSheet"></div><div class="mrp-sheet" role="dialog" aria-label="Change to-location"><h2>Change to-location</h2>' +
-        '<div class="mrp-scanrow"><input id="mrp-lsearch" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Location code" value="' + esc(R.locQuery) + '"><button class="mrp-btn" data-act="locGo">Search</button></div>' +
-        '<div class="mrp-list">' + body + '</div><button class="mrp-btn mrp-ghost" data-act="closeSheet">Cancel</button></div>';
-      if (keepFocus) { const s = document.getElementById('mrp-lsearch'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1271,9 +1347,10 @@
       if (act === 'enter') { const i = document.getElementById('mrp-scan'); const v = i ? i.value : ''; if (i) i.value = ''; return handleScan(v); }
       if (act === 'minus' || act === 'plus') { const n = Math.max(0, (parseInt(S.units, 10) || 0) + (act === 'plus' ? 1 : -1)); S.units = String(n); S.shortOk = false; return render(); }
       if (act === 'confirm') return confirmUnits();
-      if (act === 'changeLoc') { S.sheet = 'changeLoc'; R.locQuery = ''; R.locResults = null; return render(); }
-      if (act === 'locGo') { R.locSubmitted = true; return searchLocations(R.locQuery); }
-      if (act === 'pickLoc') { const l = R.locResults && R.locResults[Number(el.dataset.i)]; if (l) chooseLocation(l); return; }
+      if (act === 'changeLoc') { S.locEdit = true; R.locQuery = ''; R.locResults = null; R.locSubmitted = false; return render(); }
+      if (act === 'locCancel') { S.locEdit = false; R.locQuery = ''; R.locResults = null; return render(); }
+      if (act === 'locGo') { const i = document.getElementById('mrp-lsearch'); if (i) R.locQuery = i.value; R.locSubmitted = true; return searchLocations(R.locQuery); }
+      if (act === 'pickLoc') { const l = R.locResults && R.locResults[Number(el.dataset.i)]; if (l) chooseLocation(l, false); return; }
       if (act === 'skip') { S.sheet = 'skip'; R.userQuery = ''; render(); loadUsers().then(() => { if (S.sheet === 'skip') render(); }); return; }
       if (act === 'skipTo') { const u = (R.users || []).find(x => String(x.id) === el.dataset.uid); if (u) skipTo(u); return; }
       if (act === 'skipNobody') return skipTo(null);
@@ -1303,7 +1380,7 @@
       }
       confirmUnits();
     }
-    else if (id === 'mrp-lsearch') { e.preventDefault(); R.locSubmitted = true; searchLocations(R.locQuery); }
+    else if (id === 'mrp-lsearch') { e.preventDefault(); R.locQuery = e.target.value; R.locSubmitted = true; searchLocations(R.locQuery); }
     else if (id === 'mrp-usearch') {
       e.preventDefault();
       const list = R.users ? filterUsers(R.users, R.userQuery) : [];
@@ -1339,8 +1416,8 @@
   // ---------------------------------------------------------------------------
   function focusTarget() {
     if (S.sheet === 'skip') return document.getElementById('mrp-usearch');
-    if (S.sheet === 'changeLoc') return document.getElementById('mrp-lsearch');
     if (S.histOpen || S.screen !== 'job') return null;
+    if (S.locEdit || S.stage === 'bin') return document.getElementById('mrp-lsearch');
     return document.getElementById(S.stage === 'units' ? 'mrp-units' : 'mrp-scan');
   }
   function focusLater() {
@@ -1392,7 +1469,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, searchLocations
   };
 
   let _tries = 0;
