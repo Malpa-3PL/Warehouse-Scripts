@@ -550,8 +550,13 @@ const USERS = [
   ok('bin field is keyboard-on-tap only', /id="mrp-lsearch"[^>]*inputmode="none" data-kb="text"/.test(dock2.innerHTML));
   const ex0 = called('execute-replenishment-job').length;
   T.handleScan('A5-B01-S21'); await flush();
+  eq('scanning the bin label picks the exact bin (not the prefix neighbour)', [T.S.to.id, T.S.to.code], [61111, 'A5-B01-S21']);
+  eq('choosing a bin does NOT save: the check digit is still required', [T.S.stage, called('execute-replenishment-job').length - ex0], ['cd', 0]);
+  T.handleScan('99'); await flush();
+  eq('wrong check digit for the chosen bin is refused', [T.S.stage, called('execute-replenishment-job').length - ex0], ['cd', 0]);
+  T.handleScan('84'); await flush();
   const exNew = called('execute-replenishment-job').slice(-1)[0] || '';
-  eq('scanning the bin label picks the exact bin (not the prefix neighbour) and saves', [called('execute-replenishment-job').length - ex0, param(exNew, 'location_id'), param(exNew, 'quantity')], [1, '61111', '6']);
+  eq('right check digit saves to the chosen bin', [called('execute-replenishment-job').length - ex0, param(exNew, 'location_id'), param(exNew, 'quantity')], [1, '61111', '6']);
   eq('history shows the chosen bin', T.R.history[0].to, 'A5-B01-S21');
 
   console.log('\n22. Changing the to-location happens in the dock');
