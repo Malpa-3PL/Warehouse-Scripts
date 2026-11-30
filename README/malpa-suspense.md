@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.2.1. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+Version 0.2.2. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
 cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
 configured. What's left: the first live book-out on MA-TRL, then release the userscript.
 
@@ -80,9 +80,9 @@ confirm on the first live run.
    read back. If any of it is still suspended, clear-suspense runs and is read back too. A failed
    clear never undoes the book-out and is never retried as a second one. The screen says the stock
    is booked out but still suspended, and keeps the row so **Clear suspense** is one tap away.
-   **Watch on the first live book-out:** api-traps 5 says suspended units cannot be adjusted. If
-   Canary7 refuses the adjust, nothing has changed (the clear only runs after a successful
-   book-out). Set `BOOKOUT_CLEARS_SUSPENSE_FIRST = true` to go back to clearing first.
+   **Confirmed live 1 Dec 2026:** Canary7 accepts a book-out on suspended stock. A −1 "Adjustment"
+   with reason "Cycle Count" on A7-B11-S206 went through with the record suspended. It left the
+   record at 0 on hand and 1 suspended, so the clear afterwards is needed.
 9. **Book-out reason code is "Cycle Count"** (Zaynne). Reason id 26, class Adjustment. It is sent as
    its text, the same way Canary7's own multi-adjust screen sends it (its option value is
    `reason.reason_code`).
@@ -179,6 +179,11 @@ In this order. Each missing piece only disables its own action: the screen names
 | Ticket | proxy `POST /suspense/ticket` → Zendesk |
 | Training | proxy `POST /suspense/training` → Slack `chat.postMessage` |
 | Audit | proxy `POST /suspense/audit` → `suspense-audit.ndjson` |
+
+**Headers:** `x-access-token` goes only to the logging service. `stgauth.canary7.com` is a different
+origin from the page, and its CORS preflight doesn't allow that header (measured 1 Dec 2026). A
+legacy call carrying it is blocked by the browser and shows as "Network error". That broke clear,
+book-out and record reads in 0.2.0–0.2.1; it was fixed in 0.2.2.
 
 Canary7 calls use the operator's own token, so Canary7's role permissions apply as usual. The floor
 role needs `clear-suspense`, `multi-adjust` and `send-to-pool`. The proxy's floor denylist does not

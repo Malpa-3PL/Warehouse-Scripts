@@ -336,6 +336,16 @@ const LOG_ROWS = [
   eq('only the row without suspended_by was looked up', calls.filter(c => c.url.includes('inventory_log')).length, 1);
   eq('suspended-by filled from the log', T.S.rows.find(r => r.invId === 11).suspendedBy, 'riley');
   ok('tab added to the C7 tab bar with its badge', !!sandbox.document.getElementById('msp-tab-li') && !!sandbox.document.getElementById('msp-tab-badge'));
+  {
+    // stgauth's CORS preflight rejects x-access-token: a legacy call carrying it never leaves the browser.
+    stubFetch({ 'clear-suspense': null, 'inventory/inventory': [{ id: 11, suspended_quantity: 0, on_hand_quantity: 10 }] });
+    const rr = T.S.rows.find(r => r.invId === 11); const keep = rr.suspBase; rr.suspBase = 3;
+    await T.clearSuspense(rr);
+    rr.suspBase = keep;
+    const legacy = calls.filter(c => c.url.includes('stgauth.canary7.com'));
+    ok('legacy (stgauth) calls never carry x-access-token (CORS preflight would block them)', legacy.length >= 2 && legacy.every(c => !('x-access-token' in c.init.headers)));
+    ok('legacy calls still carry Authorization + x-warehouse-id', legacy.every(c => /^Bearer /.test(c.init.headers.Authorization) && 'x-warehouse-id' in c.init.headers));
+  }
 
   console.log('\n4. Row menu');
   const root = sandbox.document.getElementById('msp-root');

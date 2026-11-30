@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.2.1
+// @version      0.2.2
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -72,7 +72,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.2.1';
+  const VERSION = '0.2.2';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -124,9 +124,16 @@
     try { return (localStorage.getItem('username') || '').replace(/"/g, '').trim() || null; } catch (_) { return null; }
   }
 
-  function headers(json) {
+  /**
+   * x-access-token goes ONLY to the logging service (same origin, it auths on that header).
+   * stgauth's CORS preflight does not allow x-access-token (measured 1 Dec 2026), so adding it
+   * to a legacy call makes the browser block the request: it surfaced as "Network error" on
+   * clear suspense, and would have on book-out and every record read-back too.
+   */
+  function headers(json, url) {
     const t = getToken();
-    const h = { Accept: 'application/json', Authorization: 'Bearer ' + t, 'x-access-token': 'Bearer ' + t, 'x-warehouse-id': warehouseId() };
+    const h = { Accept: 'application/json', Authorization: 'Bearer ' + t, 'x-warehouse-id': warehouseId() };
+    if (url && String(url).indexOf(LOGGING) === 0) h['x-access-token'] = 'Bearer ' + t;
     if (json) h['Content-Type'] = 'application/json';
     return h;
   }
@@ -142,7 +149,7 @@
   async function c7(method, url, data) {
     let res;
     try {
-      res = await fetch(url, { method, headers: headers(data !== undefined), body: data !== undefined ? JSON.stringify(data) : undefined });
+      res = await fetch(url, { method, headers: headers(data !== undefined, url), body: data !== undefined ? JSON.stringify(data) : undefined });
     } catch (e) { const err = new Error('Network error - check the handheld is on Wi-Fi.'); err.network = true; throw err; }
     let body = null;
     const text = await res.text();
