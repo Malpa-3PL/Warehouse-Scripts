@@ -504,7 +504,7 @@ const USERS = [
 
   console.log('\n19. Sidebar item matches Malpa Pick');
   const navA = sandbox.document.getElementById('mrp-nav');
-  ok('icon is an SVG and the label reads Malpa Replen', /<svg/.test(navA.innerHTML) && /mrp-nav-label">Malpa Replen/.test(navA.innerHTML));
+  ok('icon is the forklift PNG and the label reads Malpa Replen', /<img[^>]*src="data:image\/png;base64,/.test(navA.innerHTML) && /mrp-nav-label">Malpa Replen/.test(navA.innerHTML));
   ok('coral 17px semibold, like Malpa Pick', src.indexOf('#mrp-nav{display:flex !important') !== -1 && src.indexOf('color:#f5836a !important') !== -1 && src.indexOf('#mrp-nav .mrp-nav-label{font-size:17px;font-weight:600;}') !== -1);
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));

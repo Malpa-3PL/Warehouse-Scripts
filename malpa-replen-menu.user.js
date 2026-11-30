@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.2.0
+// @version      1.2.1
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.2.0';
+  const VERSION = '1.2.1';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -508,8 +508,8 @@
       if (nav === e.target || nav.contains(e.target)) { e.preventDefault(); e.stopPropagation(); open(); }
     }, true);
   }
-  // Stock moving up into a pick face: a box with an up arrow.
-  const NAV_ICON = '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12v5h14v-5"/><path d="M10 13V3"/><path d="M6 7l4-4 4 4"/></svg>';
+  // Order-picker forklift, coral on C7's dark sidebar (40px PNG shown at 20px for sharp edges).
+  const NAV_ICON = '<img alt="" width="20" height="20" style="width:20px;height:20px;object-fit:contain" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAACyUlEQVR42u3YwYscRRQG8F/3jKgECbK7EEEMBIwIggmCeFwQhRUUPIUksGAgBjwInnI15JJcAptLUATvgiAoCPGksCCI6D+gCZsEDcQNJLsZmd2ZySGvoWh6ZmfG7uwK86CYma6pqq+/evXeVy/bPP+RCmsbbhly9HEG72AJ1/ESuvGfgRqsXVp4gHlcxb74nZXGDAJghg4u4c2YqxZQOzH1BI5OMMcLTQCrAlgscgevo1WxtRk+xVv4GWfxTzzrNQ2wsC38MmLM+/gOiziHL4a4QmMAVbCX+t4m3k1ALkZfIyDzIc97Fa2P7RizESB/LB2wweMCOMr6Me4+3sNP8XwDr+LzOtnMpxzXD/e4F7GwcIFn8MpuM5iCTANyFi7wYK8AVLGVWQ1z1gpQk0Fa3W87AzgDWGOqMyIFDhLh0B+hGXcFYG/MU11bJmmX2OlhGZ/E9zwJysfwIu7iANbwWwnIIPTk0/i3bh/sB8gf8AEuhqo+hQ9xEy/jWRzGXGk7W5H63sDlANuqe4t7+CvaLazi96T/a9zGr1ivuHsUDC7U7YPFQm/HVh7Ck9G/WhIIW8HmN/hqyEHZqhNg4XtncWGCscdxBFeaPMV5wsBysNgtidQq8dqNvpMVvthYHOzEIu0xAnihWjpNAas6xflezESzXDwD+H9TM+NalsTYbIorRL/IUE0A7EX42Y62pxhsRVvyqCyXFp3SvJ1+pglgO4pR3+IasnbpzbeTysE41YVUHz6FP/FlyLLXgslO3JU7Udd5UGqdUlvDjeKFUoBzUzC6UJJbGyHPaj0kBd0reD6pGOzkyHlIr25JT04qHAYVanxQ5YPzeC6pYO00aXE/SSVbq6Ik8p+uEu1kshOhAyexv/FZwmCnyTi4joNjHpL0UnQ6Pvfj42BjHAYLN/kD3w8b064IEZMUgA6E0BV3lZUpSLoaAPOqrX4IfEnCR4QBfykAAAAASUVORK5CYII=">';
 
   function injectNav() {
     attachNavClick();
