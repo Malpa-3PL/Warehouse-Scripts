@@ -1,0 +1,116 @@
+# malpa-replen-menu.user.js — Malpa Replen
+
+A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
+TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
+Version 1.0.0.
+
+It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
+that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
+
+---
+
+## What the operator does
+
+1. Tap **Malpa Replen** in the sidebar, then tap a profile. The first job is on screen at once.
+2. Scan the **item** (item code or any of its barcodes).
+3. **Units** are pre-filled with the job quantity. Press Enter, or change them with − / +.
+4. Scan the **check digit** on the to-location. The move saves in the background and the next job
+   is already showing.
+
+Canary7's screen needs about six actions per job, with a fixed 0.5 s delay before every step. This
+needs three, with no waiting.
+
+On the job screen:
+
+| Control | What it does |
+|---|---|
+| **% bar** (top) | Progress. Tap it to open your next jobs, five rows tall with its own scroll. |
+| **Pencil** beside the to-location | Change the to-location: scan or type a bin (`%` is a wildcard). |
+| **To-location contents** | Every SKU already in that bin and its quantity in EA. The job's item is marked "This item". |
+| **Skip job** | Takes the job off you, asks who should get it (everyone with the Receiver role, search as you type), then starts your next job. **Leave unassigned** puts it back in the pool. |
+| **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
+| **×** (top left) | Back to Canary7 without losing anything. The job stays assigned and on screen. |
+| **History** | Today's moves on this handheld: Saving, Saved, Failed, Check, Skipped. |
+
+---
+
+## How it works
+
+Everything here was confirmed on 30 Nov 2026 from Canary7's own app code (the
+`ReplenishmentJobExecutionComponent` in its Angular bundle) and read-only probes. The header
+comment of the script lists each endpoint and the evidence. **Don't change one without
+re-probing.**
+
+| Step | Call |
+|---|---|
+| Profiles | `configuration/replenishment-profile&expand=replenishmentProfileJobTypes,replenishmentProfileVerifications` |
+| Job list | `inventory/replenishment-detail/get-replenishment-jobs&profile_id=&location_id=&per-page=400` |
+| Start a job | `inventory/replenishment-detail/assign-replenishment-job&job_id=` (only if nobody holds it) |
+| Save | `inventory/replenishment-detail/execute-replenishment-job&job_instruction_id=&container_no=&location_id=&quantity=&profile_id=` |
+| Short move | `cycle-count/cc-plan/create-plan-after-picking-last&location_id=<from>` (what Canary7 does) |
+| Skip / Exit | `job/job/unassign-job&job_id=`, then `job/job/assign-job&job_id=&user_id=` |
+| Skip list | `configuration/user&status=1&per-page=400&expand=roles`, filtered to role 11 (Receiver) |
+| Bin contents / live on-hand | `inventory/inventory&location_code=` (prefix match, filtered on `location_id`) |
+
+### Why it is fast
+
+- **Job lists are prefetched** for every profile the moment the menu opens, so tapping a profile
+  shows the first job without a wait.
+- **Saves run in the background**, one at a time, while the next job is already on screen.
+- **Check digits are checked on the device**, exactly as Canary7 does. There is no call to wait for.
+- The start location is the operator's **last to-location**, remembered per warehouse. It only
+  sets the job order (`order_by = start_position`), so it is safe to fill in automatically.
+
+### Rules you must not break
+
+1. **Quantity is base units on the save.** `quantity = units × itemUnitOfMeasure.factor`. Canary7
+   does the same. Sending cartons as eaches moves the wrong amount.
+2. **`location_id` on the save is the to-location.** A changed location is just a different id.
+3. **Never re-send a save blind.** Execute is not idempotent. *Check and retry* re-reads the job
+   list first: if the instruction is gone or closed, it marks the entry Saved without sending.
+4. **A Canary7 refusal (HTTP 500 with a numeric `code`) is final.** It is shown as Failed with
+   Canary7's reason and is never retried automatically.
+5. **Fail open on unknown stock.** The over-move guard (units × factor must not exceed live
+   on-hand) only blocks when the on-hand figure is known. A lookup miss allows the move. This is
+   the lesson from `malpa-replen` Incident 3: a wrong block stops the floor.
+6. **An empty job list is HTTP 500 code 1150**, not `[]`. It means "no jobs", not an error.
+7. **Follow the profile's verifications.** 1 = to check digit, 2 = units, 3 = item. A profile with
+   none (UOM Adjust) saves straight after units. Verification id 7 on profile 7 is ignored, as
+   Canary7's own screen ignores it.
+
+---
+
+## Testing and shipping
+
+```bash
+node malpa-replen-menu.test.js
+```
+
+It must print `ALL n CHECKS PASSED`. The harness runs the real script in a stubbed DOM with
+payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
+raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
+reassign, the 1150 empty list, and profiles with no verifications.
+
+Ship with the `release-userscript` skill. Bump `@version` **and** the `VERSION` constant together,
+or Tampermonkey will not update the handhelds.
+
+---
+
+## Known gaps
+
+- **The % bar shows only your own list for now.** Team progress (done today ÷ done + open, per
+  profile) is read from `GET http://192.168.1.27:8790/replen-progress?warehouse_id=` on the
+  canary7-proxy. **That route doesn't exist yet.** Until it does, the bar shows "Your list: done /
+  to go". The route should return `{ ok: true, profiles: { "7": { done, open }, ... } }`. Source:
+  Metabase db 3, `replenishment_detail` (status 1/2 open, 3 closed) joined to `job.job_type_id`
+  and `replenishment_profile_job_type`, for jobs created today in that warehouse.
+- **History is per handheld.** It is kept in `localStorage` for the signed-in user and today's
+  date. A Metabase-backed history (instructions with status 3, `updated_by` = the operator) would
+  follow the operator across devices; it belongs on the same proxy.
+- **Labour tracking.** Canary7's screen calls `startInstructionActivity` for shift users. This
+  screen doesn't yet.
+- **Exit and Skip unassign the job.** Jobs are often pre-assigned to an operator when the replen
+  runs. Exit releases it, the same as Canary7's own Exit button. **×** keeps it.
+- **Not yet tried on a TC51.** Everything above is checked offline and against Canary7's code. The
+  first live run should be one job on the MA-TRL test account or a low-risk bin, with the console
+  open.
