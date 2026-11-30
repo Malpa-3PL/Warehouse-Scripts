@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.6.1
+// @version      1.6.2
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.6.1';
+  const VERSION = '1.6.2';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -373,7 +373,7 @@
     const j = await proxyGet('/replen-history?warehouse_id=' + warehouseId() + '&limit=300');
     R.teamHistory = j && Array.isArray(j.rows) ? j.rows : null;
     R.teamHistoryAt = Date.now();
-    renderHistoryIfOpen();
+    if (S.histOpen) softRender(renderHistory);
   }
 
   /**
@@ -440,6 +440,8 @@
  --focus:#6ea8ff;--ok-bg:rgb(60 190 120/.16);--ok-fg:#86e0ab;--warn-bg:rgb(240 190 80/.16);--warn-fg:#f2cf72;--crit-bg:rgb(255 110 100/.16);--crit-fg:#ff9f9b;--info-bg:rgb(110 160 255/.16);--info-fg:#a8cbff;
  color-scheme:dark;}
 #mrp-root{color-scheme:light;}
+#mrp-root,#mrp-root *{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default;}
+#mrp-root button,#mrp-root [data-act]{-webkit-user-select:none;user-select:none;}
 #mrp-root *{box-sizing:border-box;}
 .mrp-theme{width:36px;height:36px;border:1px solid var(--border);border-radius:6px;background:var(--subtle);display:grid;place-items:center;}
 #mrp-root button{font:inherit;color:inherit;cursor:pointer;}
@@ -900,7 +902,7 @@
   }
 
   function prefetchAllJobs() {
-    (S.profiles || []).forEach(p => { fetchJobs(p.id).then(() => { if (S.screen === 'profiles') render(); }).catch(() => {}); });
+    (S.profiles || []).forEach(p => { fetchJobs(p.id).then(() => { if (S.screen === 'profiles') softRender(); }).catch(() => {}); });
   }
 
   // Team progress moves as anyone on the floor saves: re-read it every 30s while open
@@ -917,7 +919,7 @@
 
   async function loadTeamProgress() {
     const j = await proxyGet('/replen-progress?warehouse_id=' + warehouseId());
-    if (j && j.profiles) { S.teamProgress = j.profiles; render(); }
+    if (j && j.profiles) { S.teamProgress = j.profiles; softRender(); }
   }
 
   /** Bin contents (base units), cached briefly; staleness-checked by the caller. */
@@ -996,7 +998,7 @@
         // No matching record is "unknown", not 0: fail open rather than block a move on a lookup miss.
         const total = rec ? Number(rec.on_hand_quantity) : here.length ? here.reduce((a, r) => a + (Number(r.on_hand_quantity) || 0), 0) : null;
         R.live[j.jiId] = total != null && isFinite(total) ? total : null;
-        if (S.cur === j) render();
+        if (S.cur === j) softRender();
       }).catch(() => {});
   }
 
@@ -1006,7 +1008,7 @@
       if (S.cur !== j || S.to.code !== to.code) return;   // stale
       to.stock = rows ? binContents(rows, to.id) : null;
       to.stockFailed = !rows;
-      render();
+      softRender();
     });
   }
 
@@ -1576,8 +1578,29 @@
     if (S.locEdit || S.stage === 'bin') return document.getElementById('mrp-lsearch');
     return document.getElementById(S.stage === 'units' ? 'mrp-units' : 'mrp-scan');
   }
+  /**
+   * True while the operator has text highlighted (long-press / drag to copy a code).
+   * Focusing a field or redrawing the screen would wipe that selection, so both wait.
+   */
+  function hasSelection() {
+    try {
+      const sel = window.getSelection && window.getSelection();
+      return !!(sel && !sel.isCollapsed && String(sel).trim());
+    } catch (_) { return false; }
+  }
+  /** Background redraws (polling, lookups) hold off while text is selected; selectionchange replays them. */
+  function softRender(fn) {
+    if (hasSelection()) { R.pendingRender = R.pendingRender === render || !fn ? render : fn; return; }
+    (fn || render)();
+  }
+  document.addEventListener('selectionchange', () => {
+    if (!R.pendingRender || hasSelection()) return;
+    const fn = R.pendingRender; R.pendingRender = null;
+    if (R.open) fn();
+  });
   function focusLater() {
     setTimeout(() => {
+      if (hasSelection()) return;   // operator is copying something: leave the selection alone
       const root = document.getElementById('mrp-root');
       if (!root || !ourTabActive()) return;   // another C7 tab is in front: leave focus alone
       const el = focusTarget();
@@ -1631,7 +1654,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, searchLocations,
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, searchLocations,
     historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 

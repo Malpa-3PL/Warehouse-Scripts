@@ -132,7 +132,8 @@ const documentStub = (() => {
   doc.getElementById = (id) => findIn(doc, '#' + id);
   doc.querySelector = (s) => findIn(doc, s);
   doc.querySelectorAll = (s) => findAllIn(doc, s);
-  doc.addEventListener = () => {}; doc.removeEventListener = () => {};
+  doc._docListeners = {};
+  doc.addEventListener = (t, fn) => { (doc._docListeners[t] || (doc._docListeners[t] = [])).push(fn); }; doc.removeEventListener = () => {};
   doc.contains = (n) => { let hit = false; walk(doc, (e) => { if (e === n) hit = true; }); return hit; };
   return doc;
 })();
@@ -180,6 +181,7 @@ const sandbox = {
   fetch: () => Promise.reject(new Error('no network in harness')),
   setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
   addEventListener: () => {}, removeEventListener: () => {},
+  getSelection: () => sandbox._sel,
   encodeURIComponent, URL, Date, Math, JSON, Number, String, Array, Object, Boolean, Error, Map, Set,
   // AudioContext deliberately absent - the script must degrade quietly.
 };
@@ -664,6 +666,31 @@ const USERS = [
   ok('different units: job quantity struck through, orange chip shows 4 CTN', /class="mrp-jobqty mrp-struck"/.test(bodyH()) && /id="mrp-moving" title="Units you are moving">4 CTN</.test(bodyH()));
   T.S.units = '3'; T.open();
   ok('back to the job quantity: line removed', /class="mrp-jobqty" id="mrp-jobqty"/.test(bodyH()));
+
+  console.log('\n27. Copying text: selection survives focus pulls and background redraws');
+  const selOn = (t) => { sandbox._sel = { isCollapsed: false, toString: () => t }; };
+  const selOff = () => { sandbox._sel = { isCollapsed: true, toString: () => '' }; };
+  const fireSel = () => (sandbox.document._docListeners.selectionchange || []).forEach((f) => f({}));
+  selOff();
+  eq('no selection: hasSelection false', T.hasSelection(), false);
+  selOn('A3-B02-S11');
+  eq('text highlighted: hasSelection true', T.hasSelection(), true);
+  selOn('   ');
+  eq('whitespace-only selection does not count', T.hasSelection(), false);
+  selOn('HB-BOT-750B');
+  const titleBefore = sandbox.document.getElementById('mrp-title').innerHTML;
+  T.S.teamProgress = { 7: { done: 99, open: 1, pct: 99 } };
+  T.softRender();
+  eq('background redraw held while text is selected', sandbox.document.getElementById('mrp-title').innerHTML, titleBefore);
+  ok('redraw queued for later', !!T.R.pendingRender);
+  fireSel();
+  eq('selection still there: still held', sandbox.document.getElementById('mrp-title').innerHTML, titleBefore);
+  selOff(); fireSel();
+  ok('selection cleared: queued redraw runs', !T.R.pendingRender && /99/.test(sandbox.document.getElementById('mrp-title').innerHTML));
+  let ran = 0; T.softRender(() => { ran++; });
+  eq('no selection: softRender runs straight away', ran, 1);
+  sandbox._sel = undefined;
+  eq('no getSelection support: treated as no selection', T.hasSelection(), false);
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
