@@ -292,15 +292,16 @@
   /**
    * Jobs this handheld has already dealt with today, which a job list read while
    * a save is landing (or before Canary7 catches up) can still show as open.
-   * Failed saves are not here: Canary7 refused them, so the job is still open.
+   * Failed saves count too: the operator already moved the stock, so the job must
+   * not be offered again - History's Check and retry finishes it.
    * A skipped job comes back only if someone assigns it back to me.
    */
   function handledIds(history) {
     const done = {}, skipped = {};
     (Array.isArray(history) ? history : []).forEach(h => {
       if (!h || h.jiId == null) return;
-      if (h.status === 'saved' || h.status === 'saving' || h.status === 'unknown') done[String(h.jiId)] = true;
-      else if (h.status === 'skipped') skipped[String(h.jiId)] = true;
+      if (h.status === 'skipped' || h.skip) skipped[String(h.jiId)] = true;
+      else if (h.status === 'saved' || h.status === 'saving' || h.status === 'unknown' || h.status === 'failed') done[String(h.jiId)] = true;
     });
     return { done, skipped };
   }
@@ -338,6 +339,18 @@
   function pct(done, open) { const t = (Number(done) || 0) + (Number(open) || 0); return t ? Math.round(Number(done) / t * 100) : 100; }
 
   /** A business rejection (HTTP 500 with a numeric C7 code) - never retried blindly. */
+  /**
+   * Canary7's database gave up on the save because another write held the same rows
+   * (MySQL deadlock 1213 / lock wait 1205, SQLSTATE 40001). MySQL rolls the whole
+   * transaction back, so nothing moved and re-sending is safe - confirmed 1 Dec 2026:
+   * five such failures, every job still open and the stock untouched.
+   */
+  function isDeadlock(err) {
+    return !!err && err.code !== 'SESSION_EXPIRED' && /SQLSTATE\[40001\]|Deadlock found|Lock wait timeout exceeded/i.test(String(err.message || ''));
+  }
+  const DEADLOCK_TEXT = 'Canary7 was busy and did not save this (database deadlock). Nothing moved in Canary7. Tap Check and retry.';
+  function pause(ms) { return ms > 0 ? new Promise(r => setTimeout(r, ms)) : Promise.resolve(); }
+
   function isBusinessError(err) { return !!(err && err.status >= 400 && err.status < 600 && err.c7code != null && err.code !== 'SESSION_EXPIRED'); }
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -370,6 +383,7 @@
     userQuery: '', locQuery: '', locResults: null, locBusy: false,
     chain: Promise.resolve(),
     syncChain: Promise.resolve(),   // job-list re-reads, one at a time
+    deadlockWaits: [1500, 3000, 6000], // re-send a deadlocked save after these pauses
     myUserId: null, userNames: {},  // from configuration/user: who 'me' is, and names for 'now assigned to X'
     history: [],
     open: false, hidden: false
@@ -1219,12 +1233,21 @@
     entry.status = 'saving'; saveHistory(); renderHistoryIfOpen();
     try {
       console.log(TAG, 'execute', JSON.stringify(entry.params));
-      await apiGet('inventory/replenishment-detail/execute-replenishment-job', entry.params);
-      entry.status = 'saved'; entry.error = null;
+      for (let attempt = 0; ; attempt++) {
+        try { await apiGet('inventory/replenishment-detail/execute-replenishment-job', entry.params); break; }
+        catch (err) {
+          const waits = R.deadlockWaits || [];
+          if (!isDeadlock(err) || attempt >= waits.length) throw err;
+          console.warn(TAG, 'deadlock on save, re-sending', entry.jiId, 'attempt', attempt + 2);
+          await pause(waits[attempt]);
+        }
+      }
+      entry.status = 'saved'; entry.error = null; entry.tries = undefined;
       if (S.teamProgress && S.teamProgress[entry.profileId]) { const t = S.teamProgress[entry.profileId]; t.done += 1; t.open = Math.max(0, t.open - 1); }
       if (entry.short) apiGet('cycle-count/cc-plan/create-plan-after-picking-last', { location_id: entry.fromId }).catch(() => {});
     } catch (err) {
       if (err.code === 'SESSION_EXPIRED') { entry.status = 'unknown'; entry.error = 'Session expired before the save was confirmed.'; }
+      else if (isDeadlock(err)) { entry.status = 'failed'; entry.error = DEADLOCK_TEXT; sound.err(); toast('Canary7 was busy and did not save ' + entry.item + '. Open History and tap Check and retry.'); }
       else if (isBusinessError(err)) { entry.status = 'failed'; entry.error = err.message; sound.err(); toast('Canary7 refused ' + entry.item + ': ' + err.message); }
       else { entry.status = 'unknown'; entry.error = err.message; sound.err(); toast('Save not confirmed for ' + entry.item + '. Open History to check it.'); }
     }
@@ -1770,7 +1793,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
     historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 

@@ -705,8 +705,10 @@ const USERS = [
   const mixed = [ROW1, ROW2, row(Object.assign({}, R3, { status: 3 })), row(Object.assign({}, R3, { ji: 9004, job: 504, user: 291 }))];
   eq('queue: drops closed, saved-here and someone else\'s', ids(T.queueFrom(mixed, [{ jiId: 9001, status: 'saved' }], 500)), [9002]);
   eq('queue: my id unknown -> cannot tell whose, keeps assigned jobs', ids(T.queueFrom(mixed, [], null)), [9001, 9002, 9004]);
-  eq('queue: saving and unknown count as handled, failed does not',
-    ids(T.queueFrom([ROW1, ROW2], [{ jiId: 9001, status: 'unknown' }, { jiId: 9002, status: 'failed' }], 500)), [9002]);
+  eq('queue: saving, unknown and failed all count as handled (the stock was moved)',
+    ids(T.queueFrom([ROW1, ROW2, ROW3], [{ jiId: 9001, status: 'unknown' }, { jiId: 9002, status: 'failed' }], 500)), [9003]);
+  eq('queue: a skip whose unassign failed is still a skip, not a save',
+    ids(T.queueFrom([row(Object.assign({}, R1, { user: 500 }))], [{ jiId: 9001, status: 'failed', skip: true }], 500)), [9001]);
   eq('queue: skipped job stays out while unassigned', ids(T.queueFrom([ROW1], [{ jiId: 9001, status: 'skipped' }], 500)), []);
   eq('queue: skipped job comes back if assigned back to me', ids(T.queueFrom([row(Object.assign({}, R1, { user: 500 }))], [{ jiId: 9001, status: 'skipped' }], 500)), [9001]);
   const jv = T.normJob(ROW1);
@@ -787,6 +789,49 @@ const USERS = [
   T.S.msg = null;
   await T.syncQueue(); await flush();
   eq('one empty read then the job is back: stays on it, no warning', [T.S.cur.jiId, T.S.msg], [9003, null]);
+
+  console.log('\n29. Deadlock on save: re-sent automatically, plain message if it keeps failing');
+  const DL = { __status: 500, body: { name: 'Database Exception', code: 40001, message: 'SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction The SQL being executed was: UPDATE `job_instruction` SET `status_id`=3' } };
+  ok('deadlock recognised', T.isDeadlock({ message: DL.body.message }));
+  ok('lock wait timeout recognised', T.isDeadlock({ message: 'SQLSTATE[HY000]: General error: 1205 Lock wait timeout exceeded; try restarting transaction' }));
+  ok('a real refusal is not a deadlock', !T.isDeadlock({ message: 'Multiple Items not allowed in this location' }));
+  T.R.deadlockWaits = [0, 0, 0];
+
+  // deadlocks twice, then goes through
+  let execN = 0;
+  stubFetch({ 'execute-replenishment-job': () => (++execN <= 2 ? DL : {}), 'get-replenishment-jobs': () => [ROW1, ROW3],
+    'assign-replenishment-job': {}, 'inventory/inventory': [], 'configuration/user': USERS, 'job/job/unassign-job': {} });
+  T.R.history = []; T.R.jobCache = {}; T.R.chain = Promise.resolve();
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.handleScan('93104512'); T.S.units = '3'; T.confirmUnits(); T.handleScan('47'); await flush(12);
+  const dl1 = T.R.history.find((h) => h.jiId === 9001);
+  eq('two deadlocks then saved on the third send', [dl1.status, execN], ['saved', 3]);
+  eq('operator already on the next job', T.S.cur && T.S.cur.jiId, 9003);
+
+  // deadlocks every time: gives up after 3 re-sends with a plain message, job kept out of the queue
+  execN = 0;
+  stubFetch({ 'execute-replenishment-job': () => { execN++; return DL; }, 'get-replenishment-jobs': () => [ROW3, ROW1],
+    'assign-replenishment-job': {}, 'inventory/inventory': [], 'configuration/user': USERS, 'job/job/unassign-job': {} });
+  T.handleScan('93330019'); T.confirmUnits(); T.handleScan('93'); await flush(12);
+  const dl2 = T.R.history.find((h) => h.jiId === 9003);
+  eq('four sends in all, then failed', [dl2.status, execN], ['failed', 4]);
+  ok('plain message, no SQL dump', /Canary7 was busy/.test(dl2.error) && !/SQLSTATE/.test(dl2.error), dl2.error);
+  eq('the failed job is not offered again', T.queueFrom([ROW3, ROW1], T.R.history, 500).map((j) => j.jiId).indexOf(9003), -1);
+
+  // Check and retry: still open in Canary7 -> sent again and saved
+  stubFetch({ 'execute-replenishment-job': {}, 'get-replenishment-jobs': () => [ROW3], 'assign-replenishment-job': {},
+    'inventory/inventory': [], 'configuration/user': USERS });
+  await T.retry(dl2.id); await flush(12);
+  eq('Check and retry after a deadlock: saved', [dl2.status, dl2.error], ['saved', null]);
+
+  // a real refusal is not re-sent
+  execN = 0;
+  stubFetch({ 'execute-replenishment-job': () => { execN++; return { __status: 500, body: { message: 'Multiple Items not allowed in this location', code: 1087 } }; },
+    'get-replenishment-jobs': () => [ROW1], 'assign-replenishment-job': {}, 'inventory/inventory': [], 'configuration/user': USERS });
+  T.R.history = []; T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.handleScan('93104512'); T.S.units = '3'; T.confirmUnits(); T.handleScan('47'); await flush(12);
+  eq('refusal: one send only', execN, 1);
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
