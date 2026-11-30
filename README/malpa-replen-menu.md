@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.6.2.
+Version 1.7.0.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -30,6 +30,8 @@ On the job screen:
 | **Pencil** beside the to-location | Change the to-location. The bin field opens in the bottom dock (not over the screen), so the job stays visible; scan the bin or type part of its code (`%` is a wildcard) and pick from the list. |
 | **NEW to-location** | When Canary7's locating rule says `NEW` (the item has no home), the to-location shows **NEW** and the job runs as normal: item, units, then the dock asks for the location you put it in. Scan the bin's label (or pick it from the typed list), then **scan its check digit** as usual: choosing a bin never replaces the check digit. |
 | **To-location contents** | Every SKU already in that bin and its quantity in EA. The job's item is marked "This item". |
+| **Live job queue** | The job list is re-read from Canary7 as each job starts and every 30 seconds, after any save still on its way has landed. Jobs done elsewhere or reassigned to someone else drop out, and jobs newly assigned to you appear. If the job on screen is done or given to someone else, it says so ("now assigned to Calvin") and moves to your next job. A job is only claimed after that check, so it never takes one off a colleague. A job this handheld has already saved never comes back, even if Canary7's list is a moment behind. The "no jobs" screen picks up new work by itself. |
+| **Busy-database retry** | When Canary7's database is too busy to take a save (a "deadlock" error), the app sends the save again by itself up to 3 times over about 10 seconds. That error means nothing moved, so sending it again is safe. If it still fails, History shows "Canary7 was busy and did not save this" with **Check and retry**, and the job is not offered again, since the stock has already been moved. |
 | **Skip job** | Takes the job off you, asks who should get it (everyone with the Receiver role, search as you type), then starts your next job. **Leave unassigned** puts it back in the pool. |
 | **Back** | Steps back one step on this job: from the check digit to units (to change the quantity) or, on a NEW job, to the location step (the location is emptied so a different one can be scanned); from units to the item. Nothing is saved by going back. With the change-location field open, Back just closes it. |
 | **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
@@ -93,7 +95,7 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED` (165 at 1.6.2). The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (200 at 1.7.0). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
 reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab
