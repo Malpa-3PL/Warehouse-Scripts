@@ -328,6 +328,9 @@ const LOG_ROWS = [
   ok('carton row shows units in the record UOM (12 EA / 6 = 2)', /A1-B02-S11<\/span><span class="msp-td msp-item"[^>]*>SKU-CTN<\/span><span class="msp-td msp-num">2</.test(bodyH()));
   ok('age is red after a day', /msp-age crit">3d 0h/.test(bodyH()));
   ok('orders badge highlighted when > 0', /msp-ord has">2</.test(bodyH()));
+  ok('actions (dots) are the FIRST cell of every row', /role="row" data-act="menu" data-id="11"><button class="msp-dots"/.test(bodyH()) && /<span><\/span><span>Location<\/span>/.test(bodyH()));
+  ok('table sits in a sideways-scroll container', /<div class="msp-tscroll"><div class="msp-table"/.test(bodyH()));
+  ok('CSS: columns keep real widths and the container scrolls', /\.msp-tscroll\{overflow-x:auto/.test(src) && /\.msp-tr\{display:grid;grid-template-columns:36px 118px/.test(src));
   const logCall = calls.find(c => c.url.includes('logging/inventory_log/list'));
   ok('suspended-by read from the logging service with x-access-token', !!logCall && /^Bearer /.test(logCall.init.headers['x-access-token']) && /item_code=SKU-ONE/.test(logCall.url));
   eq('only the row without suspended_by was looked up', calls.filter(c => c.url.includes('inventory_log')).length, 1);
