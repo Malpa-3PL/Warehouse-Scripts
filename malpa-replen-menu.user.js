@@ -1,0 +1,1186 @@
+// ==UserScript==
+// @name         Malpa Replen
+// @namespace    https://malpa.canary7.com
+// @version      1.1.0
+// @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
+// @author       Malpa 3PL
+// @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
+// @supportURL   https://github.com/Malpa-3PL/Warehouse-Scripts/issues
+// @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-replen-menu.user.js
+// @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-replen-menu.user.js
+// @match        https://*.canary7.com/*
+// @grant        GM_xmlhttpRequest
+// @connect      192.168.1.27
+// @run-at       document-idle
+// ==/UserScript==
+
+/* =============================================================================
+ * MALPA REPLEN - a replacement for Canary7's "Replenishment Job Execution" screen.
+ *
+ * Canary7's own screen: pick profile -> enter location -> start job -> scan item
+ * -> type units -> Next -> scan check digit -> Execute, with a fixed 500 ms delay
+ * before every step and a toast after every assign. This screen: pick profile,
+ * then scan item -> confirm pre-filled units -> scan check digit, and the next
+ * job is already on screen while the save finishes in the background.
+ *
+ * This script does NOT touch Canary7's own replen screen. The older
+ * malpa-replen.user.js (which annotates that screen) can stay installed.
+ *
+ * -----------------------------------------------------------------------------
+ * CONFIRMED 2026-11-30 - from Canary7's own Angular bundle (main-E74SX2Z4.js,
+ * ReplenishmentJobExecutionComponent + ReplenishmentDetailService) and read-only
+ * probes through the malpa-canary7 MCP. Do not change without re-probing.
+ *
+ *  JOB LIST   GET inventory/replenishment-detail/get-replenishment-jobs
+ *               &profile_id=&location_id=&expand=...&per-page=400&page=1
+ *             location_id only seeds the start_position ordering; C7 itself
+ *             sends "null" for profiles not ordered by position. The list is
+ *             USER-SCOPED. An empty list is HTTP 500 code 1150 "No Jobs
+ *             Available For Selected Profile", not [].
+ *  ASSIGN     GET inventory/replenishment-detail/assign-replenishment-job&job_id=
+ *             C7 only calls it when row.job.user_id is empty.
+ *  UNASSIGN   GET job/job/unassign-job&job_id=           (C7's Exit button)
+ *  ASSIGN TO  GET job/job/assign-job&job_id=&user_id=    (C7's job enquiry)
+ *  EXECUTE    GET inventory/replenishment-detail/execute-replenishment-job
+ *               &job_instruction_id=&container_no=&location_id=&quantity=&profile_id=
+ *             A GET MUTATION. location_id = the TO location (a changed
+ *             location is just a different id). quantity is BASE units:
+ *             C7 sends entered units x itemUnitOfMeasure.factor. container_no
+ *             is the literal string "undefined" when there is none (that is
+ *             what C7 sends). job_number is only for job-number profiles.
+ *  SHORT      after a short execute on a shortpick profile C7 calls
+ *               GET cycle-count/cc-plan/create-plan-after-picking-last&location_id=<from>
+ *  CHECK DIGIT  compared ON THE DEVICE against toLocation.check_digit. No call.
+ *  ITEM       accepted if == item.item_code or any itemUnitOfMeasureReference.
+ *  UNITS      exact -> ok; fewer -> only if profile.shortpick; more -> only if
+ *             profile.overpick. Entered in the job's UOM (rd.quantity / factor).
+ *  VERIFICATIONS  replenishmentProfileVerifications.verification_id:
+ *             1 = to check digit, 2 = units, 3 = item, 4 = from check digit.
+ *             Profile 7 also carries an id 7 that C7's own screen ignores.
+ *  PROFILES   GET configuration/replenishment-profile
+ *               &expand=replenishmentProfileJobTypes,replenishmentProfileVerifications
+ *  USERS      GET configuration/user&status=1&per-page=400&expand=roles
+ *             per-page is capped at 400 silently. Receiver = role id 11.
+ *  BIN STOCK  GET inventory/inventory&location_code=<code>&per-page=100&expand=item
+ *             location_id is NOT a filter (ignored), location_code is a prefix
+ *             match - so rows are filtered on location_id client-side.
+ *             on_hand_quantity is BASE units.
+ * ========================================================================== */
+
+(function () {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // 0. CONSTANTS
+  // ---------------------------------------------------------------------------
+  const VERSION = '1.1.0';
+  const TAG = '[Malpa Replen]';
+  const API = 'https://stgauth.canary7.com/index.php?r=';
+  const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
+  const RECEIVER_ROLE_ID = 11;
+  const JOBS_TTL = 60000;                        // a prefetched job list is reused for this long
+  const STOCK_TTL = 30000;                       // bin contents cache
+  const HISTORY_MAX = 300;
+  const JOB_EXPAND = [
+    'job', 'job.jobType', 'item', 'item.itemUnitOfMeasures', 'item.itemUnitOfMeasures.itemUnitOfMeasureReference',
+    'toLocation', 'fromLocation', 'job.replenishmentDetail.inventory', 'job.replenishmentDetail.inventory.item',
+    'job.replenishmentDetail.inventory.itemUnitOfMeasure', 'job.replenishmentDetail.inventory.itemUnitOfMeasure.unitOfMeasure'
+  ].join(',');
+  const V = { TO_CD: 1, UNITS: 2, ITEM: 3, FROM_CD: 4 };
+
+  // ---------------------------------------------------------------------------
+  // 1. AUTH + API
+  // ---------------------------------------------------------------------------
+  function getToken() {
+    for (const store of [localStorage, sessionStorage]) {
+      try {
+        for (const key of ['access_token', 'token', 'id_token', 'auth_token']) {
+          const v = store.getItem(key);
+          if (v && v.length > 20) return v.replace(/^"|"$/g, '').replace(/^Bearer\s+/i, '');
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+  function warehouseId() {
+    try { const w = (localStorage.getItem('warehouse_id') || '').replace(/"/g, '').trim(); if (/^\d+$/.test(w)) return w; } catch (_) {}
+    return '10';
+  }
+  function myUsername() {
+    try { return (localStorage.getItem('username') || '').replace(/"/g, '').trim() || null; } catch (_) { return null; }
+  }
+
+  let _sessionId = null;
+  function captureSessionId() {
+    if (_sessionId) return;
+    if (window._mrpXHRPatched) return;
+    window._mrpXHRPatched = true;
+    const origSet = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      try {
+        if (!_sessionId && String(name).toLowerCase() === 'x-session-id' && value) _sessionId = String(value);
+      } catch (_) {}
+      return origSet.call(this, name, value);
+    };
+  }
+
+  function headers() {
+    const h = { Accept: 'application/json', Authorization: 'Bearer ' + getToken(), 'x-warehouse-id': warehouseId() };
+    if (_sessionId) h['x-session-id'] = _sessionId;
+    return h;
+  }
+
+  function qs(params) {
+    return Object.keys(params || {}).filter(k => params[k] !== undefined)
+      .map(k => '&' + encodeURIComponent(k) + '=' + encodeURIComponent(params[k])).join('');
+  }
+
+  /** GET a legacy route. Throws an Error carrying status, code and body; 401 -> code SESSION_EXPIRED. */
+  async function apiGet(route, params) {
+    const url = API + route + qs(params);
+    let res;
+    try { res = await fetch(url, { method: 'GET', headers: headers() }); }
+    catch (e) { const err = new Error('Network error - check the handheld is on Wi-Fi.'); err.network = true; throw err; }
+    let body = null;
+    const text = await res.text();
+    try { body = text ? JSON.parse(text) : null; } catch (_) { body = text; }
+    if (res.ok) return body;
+    const err = new Error((body && body.message) || ('HTTP ' + res.status));
+    err.status = res.status; err.body = body; err.c7code = body && body.code;
+    if (res.status === 401 || (res.status === 500 && /jwt expired/i.test(err.message))) { err.code = 'SESSION_EXPIRED'; showSessionExpired(); }
+    console.warn(TAG, 'API', route, res.status, err.message);
+    throw err;
+  }
+
+  /** canary7-proxy on the LAN. Optional: resolves null on any failure. Needs GM_xhr (mixed content). */
+  function proxyGet(path) {
+    return new Promise((resolve) => {
+      try {
+        if (typeof GM_xmlhttpRequest !== 'function') { resolve(null); return; }
+        GM_xmlhttpRequest({
+          method: 'GET', url: PROXY + path, timeout: 6000,
+          onload: (r) => { try { const j = JSON.parse(r.responseText); resolve(j && j.ok ? j : null); } catch (_) { resolve(null); } },
+          onerror: () => resolve(null), ontimeout: () => resolve(null)
+        });
+      } catch (_) { resolve(null); }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. PURE LOGIC  (no DOM, no network - exercised by malpa-replen-menu.test.js)
+  // ---------------------------------------------------------------------------
+  function verifFlags(profile) {
+    const ids = ((profile && profile.replenishmentProfileVerifications) || []).map(v => Number(v.verification_id));
+    return { toCd: ids.includes(V.TO_CD), units: ids.includes(V.UNITS), item: ids.includes(V.ITEM), fromCd: ids.includes(V.FROM_CD) };
+  }
+
+  /** Flatten a get-replenishment-jobs row into what the screen needs. */
+  function normJob(row) {
+    const job = (row && row.job) || {};
+    const rd = (Array.isArray(job.replenishmentDetail) ? job.replenishmentDetail[0] : job.replenishmentDetail) || {};
+    const inv = rd.inventory || {};
+    const iuom = inv.itemUnitOfMeasure || {};
+    const factorRaw = Number(iuom.factor);
+    const factor = isFinite(factorRaw) && factorRaw > 0 ? factorRaw : 1;
+    const baseQty = Number(rd.quantity != null ? rd.quantity : row.quantity) || 0;
+    const item = row.item || inv.item || {};
+    const refs = [];
+    (item.itemUnitOfMeasures || []).forEach(u => (u.itemUnitOfMeasureReference || []).forEach(r => { if (r && r.reference) refs.push(String(r.reference)); }));
+    const from = row.fromLocation || {}, to = row.toLocation || {};
+    return {
+      jiId: row.id, jobId: row.job_id != null ? row.job_id : job.id, statusId: Number(row.status_id),
+      assignedTo: job.user_id || null,
+      itemCode: item.item_code || '', desc: item.description || '', refs,
+      factor, baseQty, qty: baseQty / factor, uom: (iuom.unitOfMeasure && iuom.unitOfMeasure.name) || 'units',
+      invId: inv.id != null ? inv.id : rd.inventory_id, listOnHand: inv.on_hand_quantity != null ? Number(inv.on_hand_quantity) : null,
+      from: { id: from.id, code: from.location_code || '', cd: from.check_digit },
+      to: { id: to.id, code: to.location_code || '', cd: to.check_digit, lp: !!Number(to.enable_license_plate) }
+    };
+  }
+
+  function itemMatches(j, scan) {
+    const v = String(scan || '').trim();
+    if (!v) return false;
+    if (v.toUpperCase() === String(j.itemCode).toUpperCase()) return true;
+    return j.refs.indexOf(v) !== -1;
+  }
+
+  /** A check digit, or the full location code when the bin has no check digit configured. */
+  function cdMatches(to, scan) {
+    const v = String(scan || '').trim();
+    if (!v) return false;
+    if (to.cd != null && String(to.cd).trim() !== '' && v === String(to.cd).trim()) return true;
+    return v.toUpperCase() === String(to.code || '').toUpperCase();
+  }
+
+  /**
+   * Can these units be moved? Mirrors C7's checkQuantity, plus the over-move
+   * guard from malpa-replen (entered x factor must not exceed live on-hand).
+   * Returns { ok, kind: 'exact'|'short'|'over', error }. Fails OPEN on an
+   * unknown on-hand figure - a wrong block stops the floor.
+   */
+  function unitsDecision(j, n, profile, onHand) {
+    const num = Number(n);
+    if (!isFinite(num) || num <= 0 || Math.floor(num) !== num) return { ok: false, error: 'Enter a whole number above 0. If the bin is empty, skip the job.' };
+    if (onHand != null && isFinite(Number(onHand)) && num * j.factor > Number(onHand)) {
+      const have = Math.floor(Number(onHand) / j.factor);
+      return { ok: false, error: 'Only ' + have + ' ' + j.uom + ' on hand at ' + j.from.code + ' (' + onHand + ' EA). You entered ' + num + '.' };
+    }
+    if (num === j.qty) return { ok: true, kind: 'exact' };
+    if (num < j.qty) {
+      if (!Number(profile && profile.shortpick)) return { ok: false, error: 'This profile does not allow short moves. Move ' + j.qty + ' ' + j.uom + ', or skip the job.' };
+      return { ok: true, kind: 'short' };
+    }
+    if (!Number(profile && profile.overpick)) return { ok: false, error: 'This profile does not allow moving extra. Move ' + j.qty + ' ' + j.uom + '.' };
+    return { ok: true, kind: 'over' };
+  }
+
+  function executeParams(j, to, units, profileId, containerNo) {
+    return {
+      job_instruction_id: j.jiId,
+      container_no: containerNo ? String(containerNo) : 'undefined',
+      location_id: to.id,
+      quantity: Number(units) * j.factor,
+      profile_id: profileId
+    };
+  }
+
+  /** Bin contents: rows for exactly this location, on-hand > 0, summed per item (base units). */
+  function binContents(rows, locationId) {
+    const by = {};
+    (Array.isArray(rows) ? rows : []).forEach(r => {
+      if (!r || String(r.location_id) !== String(locationId)) return;
+      const q = Number(r.on_hand_quantity) || 0;
+      if (q <= 0) return;
+      const code = (r.item && r.item.item_code) || ('item ' + r.item_id);
+      if (!by[code]) by[code] = { itemCode: code, desc: (r.item && r.item.description) || '', qty: 0 };
+      by[code].qty += q;
+    });
+    return Object.values(by).sort((a, b) => b.qty - a.qty);
+  }
+
+  function receiversFrom(users, me) {
+    return (Array.isArray(users) ? users : [])
+      .filter(u => u && Number(u.status) !== 0 && (u.roles || []).some(r => Number(r.id) === RECEIVER_ROLE_ID))
+      .filter(u => !me || String(u.username || '').toLowerCase() !== String(me).toLowerCase())
+      .map(u => ({ id: u.id, name: u.name || u.username, username: u.username || '' }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  }
+
+  /** Partial, case-insensitive match on any word of name or username. */
+  function filterUsers(list, q) {
+    const s = String(q || '').trim().toLowerCase();
+    if (!s) return list;
+    return list.filter(u => String(u.name).toLowerCase().indexOf(s) !== -1 || String(u.username).toLowerCase().indexOf(s) !== -1);
+  }
+
+  function pct(done, open) { const t = (Number(done) || 0) + (Number(open) || 0); return t ? Math.round(Number(done) / t * 100) : 100; }
+
+  /** A business rejection (HTTP 500 with a numeric C7 code) - never retried blindly. */
+  function isBusinessError(err) { return !!(err && err.status >= 400 && err.status < 600 && err.c7code != null && err.code !== 'SESSION_EXPIRED'); }
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  function todayKey() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  function hhmm(t) { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+
+  // ---------------------------------------------------------------------------
+  // 3. STATE
+  // ---------------------------------------------------------------------------
+  const S = {
+    screen: 'profiles',        // profiles | loading | job | done
+    profiles: null, profilesError: null,
+    profile: null, flags: null,
+    jobs: [], idx: 0, cur: null,
+    stage: 'item',             // item | units | lp | cd
+    units: '', shortOk: false, container: '',
+    to: null, toChanged: false,
+    msg: null,                 // { kind: err|warn|ok|info, text }
+    sheet: null,               // null | skip | changeLoc
+    histOpen: false, queueOpen: false,
+    doneThisRun: 0,
+    teamProgress: null,        // { [profileId]: { done, open } } from canary7-proxy
+    loadingText: ''
+  };
+  const R = {
+    jobCache: {},              // profileId -> { at, rows }
+    stock: {},                 // location code -> { at, rows, promise }
+    live: {},                  // jiId -> live from-bin on-hand (base)
+    users: null, usersPromise: null, usersError: null,
+    userQuery: '', locQuery: '', locResults: null, locBusy: false,
+    chain: Promise.resolve(),
+    history: [],
+    open: false, hidden: false
+  };
+
+  // ---------------------------------------------------------------------------
+  // 4. HISTORY  (this device, per operator, per day; survives a reload)
+  // ---------------------------------------------------------------------------
+  function histKey() { return 'mrp_hist_' + (myUsername() || 'anon') + '_' + todayKey(); }
+  function loadHistory() {
+    try { R.history = JSON.parse(localStorage.getItem(histKey()) || '[]') || []; } catch (_) { R.history = []; }
+    // A save that was in flight when the page went away is unknown, not lost.
+    R.history.forEach(h => { if (h.status === 'saving') h.status = 'unknown'; });
+  }
+  function saveHistory() {
+    try { localStorage.setItem(histKey(), JSON.stringify(R.history.slice(0, HISTORY_MAX))); } catch (_) {}
+  }
+  function addHistory(e) { R.history.unshift(e); saveHistory(); }
+
+  // ---------------------------------------------------------------------------
+  // 5. AUDIO + HAPTICS
+  // ---------------------------------------------------------------------------
+  let _actx = null;
+  function tone(freqs, type, dur) {
+    try {
+      _actx = _actx || new (window.AudioContext || window.webkitAudioContext)();
+      let t = _actx.currentTime;
+      freqs.forEach(f => {
+        const o = _actx.createOscillator(), g = _actx.createGain();
+        o.type = type; o.frequency.value = f;
+        g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(g); g.connect(_actx.destination); o.start(t); o.stop(t + dur + 0.02);
+        t += dur * 0.8;
+      });
+    } catch (_) {}
+  }
+  const sound = {
+    scan: () => { tone([1320], 'sine', 0.09); vibrate([30]); },
+    ok: () => { tone([660, 990], 'sine', 0.12); vibrate([30]); },
+    warn: () => { tone([520, 520], 'triangle', 0.14); vibrate([60, 30, 60]); },
+    err: () => { tone([300, 180], 'sawtooth', 0.22); vibrate([120, 60, 120]); }
+  };
+  function vibrate(p) { try { navigator.vibrate && navigator.vibrate(p); } catch (_) {} }
+
+  // ---------------------------------------------------------------------------
+  // 6. CSS  (Malpa Portal tokens; every id/class prefixed mrp-)
+  // ---------------------------------------------------------------------------
+  function injectCSS() {
+    if (document.getElementById('mrp-styles')) return;
+    const st = document.createElement('style');
+    st.id = 'mrp-styles';
+    st.textContent = `
+#mrp-root{--bg:#f3f4f7;--surface:#fff;--subtle:#f8f9fb;--hover:#eef0f4;--sunken:#e8eaef;--border:#e2e4ea;--border-strong:#c9cdd6;
+ --text:#14153f;--muted:#5f6372;--brand:#f26247;--brand-hover:#e0543b;--brand-subtle:#fdece7;--brand-on-subtle:#a52f19;--on-brand:#14153f;
+ --focus:#4f7cff;--ok-bg:#def4e6;--ok-fg:#186a3c;--warn-bg:#fbeecf;--warn-fg:#855400;--crit-bg:#fde2de;--crit-fg:#a3261a;--info-bg:#e0eafc;--info-fg:#2a4f9e;
+ --mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;--font:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+ position:fixed;top:0;left:0;right:0;bottom:0;z-index:2000;background:var(--bg);color:var(--text);font:14px/1.45 var(--font);display:flex;flex-direction:column;}
+#mrp-root[data-theme="dark"]{--bg:#0f1114;--surface:#15181c;--subtle:#1a1e23;--hover:#1e2329;--sunken:#0b0d10;--border:rgb(255 255 255/.08);--border-strong:rgb(255 255 255/.16);
+ --text:#edeff2;--muted:#9ea4ad;--brand:#f5836a;--brand-hover:#ff9a84;--brand-subtle:rgb(245 131 106/.14);--brand-on-subtle:#ffb4a3;--on-brand:#0f1114;
+ --focus:#6ea8ff;--ok-bg:rgb(60 190 120/.16);--ok-fg:#86e0ab;--warn-bg:rgb(240 190 80/.16);--warn-fg:#f2cf72;--crit-bg:rgb(255 110 100/.16);--crit-fg:#ff9f9b;--info-bg:rgb(110 160 255/.16);--info-fg:#a8cbff;
+ color-scheme:dark;}
+#mrp-root{color-scheme:light;}
+#mrp-root *{box-sizing:border-box;}
+.mrp-theme{width:36px;height:36px;border:1px solid var(--border);border-radius:6px;background:var(--subtle);display:grid;place-items:center;}
+#mrp-root button{font:inherit;color:inherit;cursor:pointer;}
+#mrp-root button:focus-visible,#mrp-root input:focus-visible{outline:2px solid var(--focus);outline-offset:2px;}
+#mrp-root .mrp-mono{font-family:var(--mono);font-variant-numeric:tabular-nums;}
+.mrp-bar{display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--surface);border-bottom:1px solid var(--border);}
+.mrp-close{width:36px;height:36px;border:1px solid var(--border);border-radius:6px;background:var(--subtle);font-size:20px;line-height:1;}
+.mrp-title{flex:1;min-width:0;font-weight:600;font-size:15px;}
+.mrp-title small{display:block;font-weight:400;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.mrp-hist-btn{border:1px solid var(--border);background:var(--subtle);border-radius:999px;padding:5px 10px;font-size:12px;font-weight:500;display:flex;gap:6px;align-items:center;}
+.mrp-hist-btn b{background:var(--brand-subtle);color:var(--brand-on-subtle);border-radius:999px;padding:0 6px;font-size:11px;}
+.mrp-body{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:10px;min-height:0;}
+.mrp-label{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:2px 2px 0;}
+.mrp-profile{width:100%;text-align:left;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px;display:grid;gap:8px;}
+.mrp-profile:active{background:var(--hover);}
+.mrp-row1{display:flex;justify-content:space-between;align-items:baseline;gap:8px;}
+.mrp-pname{font-weight:600;font-size:16px;}
+.mrp-pjt{font-size:12px;color:var(--muted);}
+.mrp-ppct{font-family:var(--mono);font-weight:500;font-size:16px;}
+.mrp-barline{height:8px;border-radius:999px;background:var(--sunken);overflow:hidden;}
+.mrp-barline i{display:block;height:100%;background:var(--brand);border-radius:inherit;transition:width .4s;}
+.mrp-meta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);}
+.mrp-meta b{color:var(--text);}
+.mrp-strip{width:100%;text-align:left;border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:8px 10px;display:grid;gap:6px;}
+.mrp-strip .mrp-lbl{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);gap:8px;}
+.mrp-strip .mrp-lbl b{color:var(--text);}
+.mrp-chev{display:inline-block;width:8px;height:8px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg) translateY(-2px);margin-left:6px;}
+.mrp-strip[aria-expanded="true"] .mrp-chev{transform:rotate(-135deg) translateY(-2px);}
+.mrp-hint{font-size:11px;color:var(--muted);}
+.mrp-queue{border:1px solid var(--border);border-radius:6px;background:var(--surface);max-height:260px;overflow-y:auto;overscroll-behavior:contain;}
+.mrp-qrow{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:8px;align-items:center;padding:0 10px;height:52px;}
+.mrp-qrow+.mrp-qrow{border-top:1px solid var(--border);}
+.mrp-qn{width:22px;height:22px;border-radius:50%;background:var(--sunken);color:var(--muted);font-size:11px;font-weight:600;display:grid;place-items:center;}
+.mrp-qmain{min-width:0;}
+.mrp-qmain div{font-family:var(--mono);font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.mrp-qmain small{display:block;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.mrp-qqty{font-family:var(--mono);font-size:13px;font-weight:500;white-space:nowrap;}
+.mrp-job{background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden;box-shadow:0 1px 2px rgb(20 21 63/.06),0 8px 24px -12px rgb(20 21 63/.18);}
+.mrp-leg{padding:10px 12px;display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:2px 10px;align-items:center;}
+.mrp-k{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);grid-row:span 2;}
+.mrp-loc{font-family:var(--mono);font-size:22px;font-weight:500;overflow-wrap:anywhere;}
+.mrp-oh{font-family:var(--mono);font-size:12px;color:var(--muted);text-align:right;grid-row:span 2;}
+.mrp-sub{font-size:12px;color:var(--muted);}
+.mrp-changed{font:600 11px var(--font);color:var(--warn-fg);background:var(--warn-bg);border-radius:999px;padding:1px 6px;margin-left:6px;vertical-align:middle;}
+.mrp-item{padding:12px;background:var(--subtle);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:grid;gap:6px;}
+.mrp-item.mrp-active{background:var(--brand-subtle);border-color:var(--brand);}
+.mrp-code{font-family:var(--mono);font-size:15px;font-weight:500;}
+.mrp-code.mrp-done::after{content:" \\2713";color:var(--ok-fg);}
+.mrp-desc{font-size:13px;color:var(--muted);}
+.mrp-qty{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;}
+.mrp-qty .mrp-big{font-size:28px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;}
+.mrp-qty .mrp-uom{font-weight:600;}
+.mrp-qty .mrp-base{font-family:var(--mono);font-size:12px;color:var(--muted);}
+.mrp-to.mrp-active{background:var(--brand-subtle);}
+.mrp-icon{grid-row:span 2;width:40px;height:40px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);display:grid;place-items:center;}
+.mrp-stock{margin:0 12px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface);overflow:hidden;}
+.mrp-srow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 10px;}
+.mrp-srow+.mrp-srow{border-top:1px solid var(--border);}
+.mrp-srow.mrp-this{background:var(--ok-bg);}
+.mrp-sitem{min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;}
+.mrp-sitem span{font-family:var(--mono);font-size:13px;font-weight:500;}
+.mrp-sitem em{font-style:normal;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ok-fg);}
+.mrp-sitem small{flex-basis:100%;font-size:11px;color:var(--muted);overflow-wrap:anywhere;}
+.mrp-sqty{font-family:var(--mono);font-weight:500;white-space:nowrap;}
+.mrp-sqty small{font-size:11px;color:var(--muted);}
+.mrp-sempty{padding:8px 10px;font-size:12px;color:var(--muted);}
+.mrp-steps{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:6px;}
+.mrp-step{font-size:11px;font-weight:600;text-align:center;padding:6px 4px;border-radius:6px;background:var(--sunken);color:var(--muted);}
+.mrp-step.mrp-on{background:var(--brand);color:var(--on-brand);}
+.mrp-step.mrp-ok{background:var(--ok-bg);color:var(--ok-fg);}
+.mrp-banner{border-radius:6px;padding:10px 12px;font-size:13px;}
+.mrp-banner.err{background:var(--crit-bg);color:var(--crit-fg);}
+.mrp-banner.warn{background:var(--warn-bg);color:var(--warn-fg);}
+.mrp-banner.ok{background:var(--ok-bg);color:var(--ok-fg);}
+.mrp-banner.info{background:var(--info-bg);color:var(--info-fg);}
+.mrp-action{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px;display:grid;gap:8px;}
+.mrp-action label{font-size:13px;font-weight:600;}
+.mrp-scanrow{display:flex;gap:8px;}
+.mrp-input{flex:1;min-width:0;height:44px;border:1px solid var(--border-strong);border-radius:6px;background:var(--subtle);color:var(--text);font:500 16px var(--mono);padding:0 12px;}
+.mrp-input:focus{border-color:var(--focus);outline:none;box-shadow:0 0 0 3px rgb(79 124 255/.2);}
+.mrp-btn{height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);font-weight:600;}
+.mrp-btn.mrp-primary{background:var(--brand);border-color:var(--brand);color:var(--on-brand);}
+.mrp-btn.mrp-ghost{border-color:transparent;background:none;color:var(--muted);font-weight:500;}
+.mrp-stepper{display:grid;grid-template-columns:52px minmax(0,1fr) 52px;gap:8px;}
+.mrp-stepper button{height:52px;font-size:22px;font-weight:600;border-radius:6px;border:1px solid var(--border-strong);background:var(--subtle);}
+.mrp-stepper input{height:52px;text-align:center;font:700 24px var(--mono);border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);color:var(--text);min-width:0;}
+.mrp-foot{display:flex;justify-content:space-between;gap:8px;padding:8px 10px 10px;border-top:1px solid var(--border);background:var(--bg);}
+.mrp-foot .mrp-btn{min-width:120px;}
+.mrp-scrim{position:absolute;inset:0;background:rgb(20 21 63/.35);z-index:5;}
+.mrp-sheet{position:absolute;left:0;right:0;bottom:0;background:var(--surface);border-radius:14px 14px 0 0;padding:14px;display:flex;flex-direction:column;gap:8px;z-index:6;max-height:85%;box-shadow:0 -8px 30px rgb(20 21 63/.25);}
+.mrp-sheet h2{font-size:15px;margin:0;}
+.mrp-list{overflow-y:auto;display:grid;gap:6px;min-height:0;}
+.mrp-opt{text-align:left;border:1px solid var(--border);background:var(--subtle);border-radius:6px;padding:10px 12px;display:grid;gap:2px;}
+.mrp-opt b{font-size:14px;}
+.mrp-opt span{font-size:12px;color:var(--muted);}
+.mrp-hist{position:absolute;top:54px;left:8px;right:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 16px 40px -16px rgb(20 21 63/.35);z-index:4;max-height:70%;display:flex;flex-direction:column;}
+.mrp-hist header{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px;}
+.mrp-hist .mrp-hlist{overflow-y:auto;}
+.mrp-hrow{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:2px 10px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12px;align-items:center;}
+.mrp-hrow .mrp-t{font-family:var(--mono);color:var(--muted);grid-row:span 2;}
+.mrp-hrow .mrp-hm{font-family:var(--mono);font-weight:500;overflow-wrap:anywhere;}
+.mrp-pill{font-size:11px;font-weight:600;border-radius:999px;padding:2px 8px;grid-row:span 2;white-space:nowrap;}
+.mrp-pill.saving{background:var(--info-bg);color:var(--info-fg);}
+.mrp-pill.saved{background:var(--ok-bg);color:var(--ok-fg);}
+.mrp-pill.failed,.mrp-pill.unknown{background:var(--crit-bg);color:var(--crit-fg);}
+.mrp-pill.skipped{background:var(--warn-bg);color:var(--warn-fg);}
+.mrp-retry{grid-column:2/-1;justify-self:start;font-size:12px;padding:4px 10px;border-radius:6px;border:1px solid var(--crit-fg);background:none;color:var(--crit-fg);font-weight:600;}
+.mrp-empty{padding:18px 12px;text-align:center;color:var(--muted);font-size:13px;}
+.mrp-center{text-align:center;padding:36px 16px;display:grid;gap:12px;justify-items:center;}
+.mrp-center .mrp-bignum{font-size:40px;font-weight:700;}
+.mrp-toast{position:absolute;left:12px;right:12px;bottom:70px;background:var(--text);color:var(--surface);border-radius:6px;padding:10px 12px;font-size:13px;z-index:8;transition:opacity .18s;}
+.mrp-toast[data-show="0"]{opacity:0;pointer-events:none;}
+.mrp-crash{background:var(--crit-bg);color:var(--crit-fg);padding:12px;border-radius:6px;font:12px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;}
+#mrp-nav-li{order:-1;}
+.mrp-nav-icon{display:inline-block;width:20px;margin-right:8px;text-align:center;color:#f26247;font-weight:700;}
+@media (min-width:768px){#mrp-root .mrp-body,#mrp-root .mrp-foot{width:100%;max-width:520px;margin:0 auto;}}
+`;
+    document.head.appendChild(st);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. SIDEBAR NAV  (document-level capture click - Angular eats direct ones)
+  // ---------------------------------------------------------------------------
+  let _navClick = false;
+  function attachNavClick() {
+    if (_navClick) return;
+    _navClick = true;
+    document.addEventListener('click', (e) => {
+      const nav = document.getElementById('mrp-nav');
+      if (!nav) return;
+      if (nav === e.target || nav.contains(e.target)) { e.preventDefault(); e.stopPropagation(); open(); }
+    }, true);
+  }
+  function injectNav() {
+    attachNavClick();
+    if (document.getElementById('mrp-nav')) return;
+    const ul = document.querySelector('div.sidebar nav ul.nav');
+    if (!ul) return;
+    const li = document.createElement('li');
+    li.id = 'mrp-nav-li'; li.className = 'nav-item ng-star-inserted';
+    const a = document.createElement('a');
+    a.id = 'mrp-nav'; a.className = 'nav-link ng-star-inserted'; a.setAttribute('href', 'javascript:void(0)');
+    a.innerHTML = '<span class="mrp-nav-icon">&#8645;</span><span class="mrp-nav-label">Malpa Replen</span>';
+    li.appendChild(a);
+    ul.insertBefore(li, ul.firstChild);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. SHELL  (own fixed root on <body>; never reparents or restyles C7)
+  // ---------------------------------------------------------------------------
+  const PENCIL = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+
+  function buildShell() {
+    let root = document.getElementById('mrp-root');
+    if (root) return root;
+    root = document.createElement('div');
+    root.id = 'mrp-root';
+    root.innerHTML =
+      '<div class="mrp-bar"><button class="mrp-close" data-act="hide" aria-label="Back to Canary7">&times;</button>' +
+      '<div class="mrp-title" id="mrp-title">Malpa Replen</div>' +
+      '<button class="mrp-theme" data-act="theme" id="mrp-theme-btn"></button>' +
+      '<button class="mrp-hist-btn" data-act="hist" id="mrp-hist-btn" aria-expanded="false">History <b id="mrp-hist-count">0</b></button></div>' +
+      '<div class="mrp-body" id="mrp-body"></div>' +
+      '<div class="mrp-foot" id="mrp-foot" hidden></div>' +
+      '<div class="mrp-hist" id="mrp-hist" hidden></div>' +
+      '<div id="mrp-overlay"></div>' +
+      '<div class="mrp-toast" id="mrp-toast" data-show="0" role="status" aria-live="polite"></div>';
+    document.body.appendChild(root);
+    root.addEventListener('click', onClick);
+    root.addEventListener('keydown', onKey);
+    root.addEventListener('input', onInput);
+    return root;
+  }
+
+  // Light / dark. The operator's choice is remembered on this handheld; until
+  // they choose, the device's own setting decides.
+  const SUN = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+  const MOON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>';
+  function currentTheme() {
+    try { const t = localStorage.getItem('mrp_theme'); if (t === 'light' || t === 'dark') return t; } catch (_) {}
+    try { if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark'; } catch (_) {}
+    return 'light';
+  }
+  function applyTheme() {
+    const root = document.getElementById('mrp-root');
+    if (!root) return;
+    const t = currentTheme();
+    root.dataset.theme = t;
+    const b = document.getElementById('mrp-theme-btn');
+    if (b) {
+      // Show what tapping will switch TO.
+      b.innerHTML = t === 'dark' ? SUN : MOON;
+      b.setAttribute('aria-label', t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
+      b.setAttribute('title', t === 'dark' ? 'Light mode' : 'Dark mode');
+    }
+  }
+  function toggleTheme() {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('mrp_theme', next); } catch (_) {}
+    applyTheme();
+  }
+
+  let _toastT = null;
+  function toast(text) {
+    const t = document.getElementById('mrp-toast');
+    if (!t) return;
+    t.textContent = text; t.dataset.show = '1';
+    clearTimeout(_toastT); _toastT = setTimeout(() => { t.dataset.show = '0'; }, 2600);
+  }
+
+  let _expiredShown = false;
+  function showSessionExpired() {
+    const root = document.getElementById('mrp-root');
+    if (!root || _expiredShown) return;
+    S.msg = { kind: 'err', text: 'Your Canary7 session has expired. Close Malpa Replen, sign in to Canary7 again, then reopen it.' };
+    _expiredShown = true;
+    render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. DATA
+  // ---------------------------------------------------------------------------
+  async function loadProfiles() {
+    if (S.profiles) return S.profiles;
+    try {
+      const rows = await apiGet('configuration/replenishment-profile', { expand: 'replenishmentProfileJobTypes,replenishmentProfileVerifications', 'per-page': 50 });
+      S.profiles = (Array.isArray(rows) ? rows : []).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      S.profilesError = null;
+    } catch (e) { S.profilesError = e.message; S.profiles = null; }
+    return S.profiles;
+  }
+
+  function lastLocKey() { return 'mrp_lastloc_' + warehouseId(); }
+  function startLocationId() { try { const v = localStorage.getItem(lastLocKey()); if (v && /^\d+$/.test(v)) return v; } catch (_) {} return 'null'; }
+
+  /** The operator's job list for a profile. Cached so tapping a profile is instant. */
+  async function fetchJobs(profileId, force) {
+    const c = R.jobCache[profileId];
+    if (!force && c && c.rows && Date.now() - c.at < JOBS_TTL) return c.rows;
+    if (!force && c && c.promise) return c.promise;
+    const p = apiGet('inventory/replenishment-detail/get-replenishment-jobs', {
+      profile_id: profileId, location_id: startLocationId(), expand: JOB_EXPAND, 'per-page': 400, page: 1
+    }).then(rows => (Array.isArray(rows) ? rows : []))
+      .catch(err => { if (Number(err.c7code) === 1150) return []; throw err; })
+      .then(rows => { R.jobCache[profileId] = { at: Date.now(), rows }; return rows; })
+      .finally(() => { if (R.jobCache[profileId]) delete R.jobCache[profileId].promise; });
+    R.jobCache[profileId] = Object.assign({}, c || {}, { promise: p });
+    return p;
+  }
+
+  function prefetchAllJobs() {
+    (S.profiles || []).forEach(p => { fetchJobs(p.id).then(() => { if (S.screen === 'profiles') render(); }).catch(() => {}); });
+  }
+
+  async function loadTeamProgress() {
+    const j = await proxyGet('/replen-progress?warehouse_id=' + warehouseId());
+    if (j && j.profiles) { S.teamProgress = j.profiles; render(); }
+  }
+
+  /** Bin contents (base units), cached briefly; staleness-checked by the caller. */
+  function fetchStock(loc) {
+    if (!loc || !loc.code) return Promise.resolve([]);
+    const c = R.stock[loc.code];
+    if (c && c.rows && Date.now() - c.at < STOCK_TTL) return Promise.resolve(c.rows);
+    if (c && c.promise) return c.promise;
+    const p = apiGet('inventory/inventory', { location_code: loc.code, 'per-page': 100, expand: 'item' })
+      .then(rows => { R.stock[loc.code] = { at: Date.now(), rows: rows || [] }; return rows || []; })
+      .catch(() => { delete R.stock[loc.code]; return null; });
+    R.stock[loc.code] = { promise: p };
+    return p;
+  }
+
+  function loadUsers() {
+    if (R.users) return Promise.resolve(R.users);
+    if (R.usersPromise) return R.usersPromise;
+    R.usersPromise = apiGet('configuration/user', { status: 1, 'per-page': 400, expand: 'roles', fields: 'id,name,username,status,roles' })
+      .then(rows => { R.users = receiversFrom(rows, myUsername()); R.usersError = null; return R.users; })
+      .catch(e => { R.usersError = e.message; return null; })
+      .finally(() => { R.usersPromise = null; });
+    return R.usersPromise;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10. FLOW
+  // ---------------------------------------------------------------------------
+  async function selectProfile(p) {
+    S.profile = p; S.flags = verifFlags(p); S.doneThisRun = 0; S.queueOpen = false; S.msg = null;
+    S.screen = 'loading'; S.loadingText = 'Loading your ' + p.name + ' jobs...'; render();
+    try {
+      const rows = await fetchJobs(p.id);
+      S.jobs = rows.map(normJob).filter(j => j.statusId !== 3);
+      S.idx = 0;
+      startJob();
+      fetchJobs(p.id, true).catch(() => {});   // refresh quietly; next list read is fresh
+    } catch (e) {
+      if (e.code === 'SESSION_EXPIRED') return;
+      S.screen = 'profiles'; S.msg = { kind: 'err', text: 'Could not load jobs: ' + e.message }; sound.err(); render();
+    }
+  }
+
+  function startJob() {
+    const j = S.jobs[S.idx];
+    S.sheet = null;
+    if (!j) { S.screen = 'done'; S.cur = null; render(); return; }
+    S.cur = j; S.screen = 'job';
+    S.to = Object.assign({}, j.to); S.toChanged = false;
+    S.units = String(j.qty); S.shortOk = false; S.container = ''; S.msg = null;
+    S.stage = S.flags.item ? 'item' : 'units';
+    render();
+    if (!j.assignedTo) {
+      apiGet('inventory/replenishment-detail/assign-replenishment-job', { job_id: j.jobId })
+        .then(() => { j.assignedTo = 'me'; })
+        .catch(err => {
+          if (err.code === 'SESSION_EXPIRED' || S.cur !== j) return;
+          S.msg = { kind: 'warn', text: 'Could not assign this job to you (' + err.message + '). Someone may have taken it. Skip it if so.' };
+          render();
+        });
+    }
+    refreshLive(j);
+    loadToStock();
+    const nxt = S.jobs[S.idx + 1];
+    if (nxt) fetchStock(nxt.to);
+  }
+
+  function refreshLive(j) {
+    apiGet('inventory/inventory', { item_code: j.itemCode, location_code: j.from.code, 'per-page': 50 })
+      .then(rows => {
+        const list = Array.isArray(rows) ? rows : [];
+        const rec = list.find(r => String(r.id) === String(j.invId));
+        const here = list.filter(r => String(r.location_id) === String(j.from.id));
+        // No matching record is "unknown", not 0: fail open rather than block a move on a lookup miss.
+        const total = rec ? Number(rec.on_hand_quantity) : here.length ? here.reduce((a, r) => a + (Number(r.on_hand_quantity) || 0), 0) : null;
+        R.live[j.jiId] = total != null && isFinite(total) ? total : null;
+        if (S.cur === j) render();
+      }).catch(() => {});
+  }
+
+  function loadToStock() {
+    const to = S.to, j = S.cur;
+    fetchStock(to).then(rows => {
+      if (S.cur !== j || S.to.code !== to.code) return;   // stale
+      to.stock = rows ? binContents(rows, to.id) : null;
+      to.stockFailed = !rows;
+      render();
+    });
+  }
+
+  function onHandFor(j) { return R.live[j.jiId] != null ? R.live[j.jiId] : j.listOnHand; }
+
+  function handleScan(raw) {
+    const v = String(raw || '').trim();
+    if (!v || S.screen !== 'job' || !S.cur) return;
+    const j = S.cur;
+    if (S.stage === 'item') {
+      if (itemMatches(j, v)) { S.stage = 'units'; S.msg = null; sound.scan(); }
+      else { S.msg = { kind: 'err', text: 'Wrong item. You scanned ' + v + '. This job needs ' + j.itemCode + '.' }; sound.err(); }
+      render(); return;
+    }
+    if (S.stage === 'lp') {
+      S.container = v; S.msg = null; sound.scan();
+      if (S.flags.toCd) { S.stage = 'cd'; render(); } else execute();
+      return;
+    }
+    if (S.stage === 'cd') {
+      if (cdMatches(S.to, v)) execute();
+      else { S.msg = { kind: 'err', text: 'Wrong check digit for ' + S.to.code + '. Scan the label on that bin, or tap the pencil to change location.' }; sound.err(); render(); }
+    }
+  }
+
+  function confirmUnits() {
+    const j = S.cur;
+    const d = unitsDecision(j, S.units, S.profile, onHandFor(j));
+    if (!d.ok) { S.msg = { kind: 'err', text: d.error }; sound.err(); render(); return; }
+    const n = Number(S.units);
+    if (d.kind === 'short' && !S.shortOk) {
+      S.shortOk = true;
+      S.msg = { kind: 'warn', text: 'Short by ' + (j.qty - n) + ' ' + j.uom + '. A cycle count will be raised on ' + j.from.code + '. Press Confirm again to accept.' };
+      sound.warn(); render(); return;
+    }
+    S.msg = d.kind === 'over' ? { kind: 'info', text: 'Moving ' + (n - j.qty) + ' ' + j.uom + ' extra. Canary7 checks the extra is free stock when it saves.' } : null;
+    sound.scan();
+    if (S.to.lp) { S.stage = 'lp'; render(); return; }
+    if (S.flags.toCd) { S.stage = 'cd'; render(); return; }
+    execute();
+  }
+
+  /** Commit in the background (serialised), move to the next job now. */
+  function execute() {
+    const j = S.cur, n = Number(S.units);
+    const params = executeParams(j, S.to, n, S.profile.id, S.container);
+    const entry = {
+      id: Date.now() + '-' + j.jiId, at: Date.now(), status: 'saving', profileId: S.profile.id, profileName: S.profile.name,
+      jiId: j.jiId, jobId: j.jobId, item: j.itemCode, from: j.from.code, fromId: j.from.id, to: S.to.code, changed: S.toChanged,
+      units: n, uom: j.uom, base: params.quantity, short: n < j.qty && !!Number(S.profile.shortpick), params
+    };
+    addHistory(entry);
+    try { localStorage.setItem(lastLocKey(), String(S.to.id)); } catch (_) {}
+    sound.ok();
+    toast('Saving ' + entry.base + ' EA to ' + entry.to + '. Next job ready.');
+    S.doneThisRun += 1;
+    S.idx += 1;
+    startJob();
+    R.chain = R.chain.then(() => commit(entry));
+  }
+
+  async function commit(entry) {
+    entry.status = 'saving'; saveHistory(); renderHistoryIfOpen();
+    try {
+      console.log(TAG, 'execute', JSON.stringify(entry.params));
+      await apiGet('inventory/replenishment-detail/execute-replenishment-job', entry.params);
+      entry.status = 'saved'; entry.error = null;
+      if (S.teamProgress && S.teamProgress[entry.profileId]) { const t = S.teamProgress[entry.profileId]; t.done += 1; t.open = Math.max(0, t.open - 1); }
+      if (entry.short) apiGet('cycle-count/cc-plan/create-plan-after-picking-last', { location_id: entry.fromId }).catch(() => {});
+    } catch (err) {
+      if (err.code === 'SESSION_EXPIRED') { entry.status = 'unknown'; entry.error = 'Session expired before the save was confirmed.'; }
+      else if (isBusinessError(err)) { entry.status = 'failed'; entry.error = err.message; sound.err(); toast('Canary7 refused ' + entry.item + ': ' + err.message); }
+      else { entry.status = 'unknown'; entry.error = err.message; sound.err(); toast('Save not confirmed for ' + entry.item + '. Open History to check it.'); }
+    }
+    saveHistory(); render();
+  }
+
+  /**
+   * Retry: first ask Canary7 whether the move already happened (the instruction
+   * is gone from my list or closed), and only re-send if it did not. Execute is
+   * not idempotent - never re-send blind.
+   */
+  async function retry(id) {
+    const e = R.history.find(h => h.id === id);
+    if (!e || e.status === 'saving') return;
+    e.status = 'saving'; saveHistory(); render();
+    try {
+      const rows = await fetchJobs(e.profileId, true);
+      const still = rows.find(r => String(r.id) === String(e.jiId));
+      if (!still || Number(still.status_id) === 3) { e.status = 'saved'; e.error = null; toast('Checked Canary7: ' + e.item + ' was already saved.'); saveHistory(); render(); return; }
+    } catch (err) { if (err.code === 'SESSION_EXPIRED') { e.status = 'unknown'; saveHistory(); render(); return; } }
+    R.chain = R.chain.then(() => commit(e));
+  }
+
+  /** Skip: unassign from me, optionally assign to someone, then the next job. */
+  function skipTo(user) {
+    const j = S.cur;
+    S.sheet = null; R.userQuery = '';
+    const entry = { id: Date.now() + '-s' + j.jiId, at: Date.now(), status: 'skipped', profileId: S.profile.id, profileName: S.profile.name,
+      jiId: j.jiId, item: j.itemCode, from: j.from.code, to: S.to.code, note: user ? 'Skipped, given to ' + user.name : 'Skipped, left unassigned' };
+    addHistory(entry);
+    toast(user ? 'Skipped. ' + user.name + ' now has this job.' : 'Skipped. The job is unassigned.');
+    S.idx += 1; startJob();
+    R.chain = R.chain.then(async () => {
+      try {
+        await apiGet('job/job/unassign-job', { job_id: j.jobId });
+        if (user) await apiGet('job/job/assign-job', { job_id: j.jobId, user_id: user.id });
+      } catch (err) {
+        entry.status = 'failed'; entry.error = (user ? 'Could not give it to ' + user.name + ': ' : 'Could not unassign: ') + err.message;
+        entry.skip = true; saveHistory(); render();
+      }
+    });
+  }
+
+  async function exitProfile() {
+    const j = S.cur;
+    if (j && S.screen === 'job') apiGet('job/job/unassign-job', { job_id: j.jobId }).catch(() => {});
+    S.screen = 'profiles'; S.profile = null; S.cur = null; S.sheet = null; S.msg = null;
+    R.jobCache = {};
+    render(); prefetchAllJobs(); loadTeamProgress();
+  }
+
+  async function searchLocations(q) {
+    const v = String(q || '').trim();
+    if (!v) { R.locResults = null; render(); return; }
+    R.locBusy = true; render();
+    try {
+      const rows = await apiGet('configuration/location', { location_code: v, 'per-page': 20 });
+      if (R.locQuery.trim() !== v) { R.locBusy = false; return; }   // typed on; the newer search renders
+      const list = (Array.isArray(rows) ? rows : []).filter(l => Number(l.warehouse_id) === Number(warehouseId()) || l.warehouse_id == null);
+      const exact = list.find(l => String(l.location_code).toUpperCase() === v.toUpperCase());
+      R.locResults = list;
+      R.locBusy = false;
+      if (exact && R.locSubmitted) { chooseLocation(exact); return; }
+    } catch (e) { R.locResults = []; R.locError = e.message; }
+    R.locBusy = false; render();
+  }
+
+  function chooseLocation(l) {
+    S.to = { id: l.id, code: l.location_code, cd: l.check_digit, lp: !!Number(l.enable_license_plate) };
+    S.toChanged = true; S.sheet = null; R.locQuery = ''; R.locResults = null; R.locSubmitted = false;
+    S.msg = { kind: 'warn', text: 'To-location changed to ' + S.to.code + '. Scan its check digit when you get there.' };
+    if (S.stage === 'lp' && !S.to.lp) S.stage = S.flags.toCd ? 'cd' : 'units';
+    render(); loadToStock();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 11. RENDER
+  // ---------------------------------------------------------------------------
+  function profileCounts(p) {
+    const t = S.teamProgress && S.teamProgress[String(p.id)];
+    const c = R.jobCache[p.id];
+    const mine = c && c.rows ? c.rows.filter(r => Number(r.status_id) !== 3).length : null;
+    return { team: t || null, mine };
+  }
+
+  function render() {
+    const root = document.getElementById('mrp-root');
+    if (!root || root.hidden) return;
+    const title = document.getElementById('mrp-title');
+    title.innerHTML = 'Malpa Replen<small>' + esc(S.profile ? S.profile.name : 'Pick a profile') + '</small>';
+    document.getElementById('mrp-hist-count').textContent = R.history.filter(h => h.status === 'saved').length;
+    document.getElementById('mrp-hist-btn').setAttribute('aria-expanded', String(S.histOpen));
+    renderBody(); renderFoot(); renderHistory(); renderOverlay();
+    focusLater();
+  }
+
+  function banner() { return S.msg ? '<div class="mrp-banner ' + S.msg.kind + '" role="alert">' + esc(S.msg.text) + '</div>' : ''; }
+
+  function renderBody() {
+    const b = document.getElementById('mrp-body');
+    if (S.screen === 'profiles') {
+      if (!S.profiles) {
+        b.innerHTML = banner() + (S.profilesError ? '<div class="mrp-banner err">Could not load profiles: ' + esc(S.profilesError) + '</div><button class="mrp-btn" data-act="reload">Try again</button>' : '<div class="mrp-empty">Loading profiles...</div>');
+        return;
+      }
+      b.innerHTML = banner() + '<div class="mrp-label">Profiles</div>' + S.profiles.map(p => {
+        const c = profileCounts(p);
+        const v = c.team ? pct(c.team.done, c.team.open) : null;
+        return '<button class="mrp-profile" data-act="profile" data-id="' + esc(p.id) + '">' +
+          '<div class="mrp-row1"><div><div class="mrp-pname">' + esc(p.name) + '</div><div class="mrp-pjt">' +
+          (c.mine == null ? 'Checking your jobs...' : c.mine ? c.mine + ' ' + (c.mine === 1 ? 'job' : 'jobs') + ' for you' : 'No jobs for you') + '</div></div>' +
+          (v != null ? '<div class="mrp-ppct">' + v + '%</div>' : '') + '</div>' +
+          (v != null ? '<div class="mrp-barline" role="progressbar" aria-valuenow="' + v + '" aria-valuemin="0" aria-valuemax="100"><i style="width:' + v + '%"></i></div>' +
+            '<div class="mrp-meta"><span><b>' + c.team.done + '</b> done today</span><span><b>' + c.team.open + '</b> open</span></div>' : '') +
+          '</button>';
+      }).join('') + '<div class="mrp-hint">Tap a profile to start its first job straight away.</div>';
+      return;
+    }
+    if (S.screen === 'loading') { b.innerHTML = '<div class="mrp-empty">' + esc(S.loadingText) + '</div>'; return; }
+    if (S.screen === 'done') {
+      b.innerHTML = '<div class="mrp-center"><div class="mrp-bignum">' + S.doneThisRun + '</div><div><b>No more jobs for you in ' + esc(S.profile.name) + '.</b></div>' +
+        '<div class="mrp-hint">' + (S.doneThisRun ? S.doneThisRun + ' moved this run.' : 'Nothing is assigned to you or open on this profile.') + '</div>' +
+        '<button class="mrp-btn mrp-primary" data-act="reloadJobs">Check again</button><button class="mrp-btn" data-act="exit">Back to profiles</button></div>';
+      return;
+    }
+    renderJob(b);
+  }
+
+  function renderJob(b) {
+    const j = S.cur, p = S.profile;
+    const stages = ['item', 'units', 'lp', 'cd'].filter(s => (s === 'item' && S.flags.item) || s === 'units' || (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd));
+    const si = stages.indexOf(S.stage);
+    const names = { item: 'Item', units: 'Units', lp: 'Container', cd: 'Check digit' };
+    const left = S.jobs.length - S.idx - 1;
+    const t = S.teamProgress && S.teamProgress[String(p.id)];
+    const v = t ? pct(t.done, t.open) : pct(S.doneThisRun, S.jobs.length - S.idx);
+    const label = t ? '<span>' + esc(p.name) + ' &middot; <b>' + t.done + '</b> of <b>' + (t.done + t.open) + '</b> done today</span>'
+                    : '<span>Your list &middot; <b>' + S.doneThisRun + '</b> done, <b>' + (S.jobs.length - S.idx) + '</b> to go</span>';
+    const oh = onHandFor(j);
+    const stock = S.to.stock;
+    const stockHtml = stock === undefined ? '<div class="mrp-stock"><div class="mrp-sempty">Loading bin contents...</div></div>'
+      : stock === null ? '<div class="mrp-stock"><div class="mrp-sempty">Could not load bin contents.</div></div>'
+      : !stock.length ? '<div class="mrp-stock"><div class="mrp-sempty">Empty bin</div></div>'
+      : '<div class="mrp-stock">' + stock.map(s => '<div class="mrp-srow' + (s.itemCode === j.itemCode ? ' mrp-this' : '') + '"><div class="mrp-sitem"><span>' + esc(s.itemCode) + '</span>' +
+          (s.itemCode === j.itemCode ? '<em>This item</em>' : '') + '<small>' + esc(s.desc) + '</small></div><div class="mrp-sqty">' + s.qty + ' <small>EA</small></div></div>').join('') + '</div>';
+    const stockSum = Array.isArray(stock) ? (stock.length ? stock.length + (stock.length === 1 ? ' SKU, ' : ' SKUs, ') + stock.reduce((a, s) => a + s.qty, 0) + ' EA' : 'empty') : '...';
+
+    let action = '';
+    if (S.stage === 'item') action = '<label for="mrp-scan">Scan the item</label><div class="mrp-scanrow"><input id="mrp-scan" class="mrp-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Item barcode"><button class="mrp-btn" data-act="enter">Enter</button></div>';
+    else if (S.stage === 'units') action = '<label for="mrp-units">Units to move (' + esc(j.uom) + ')</label><div class="mrp-stepper"><button data-act="minus" aria-label="One less">&minus;</button>' +
+      '<input id="mrp-units" inputmode="numeric" autocomplete="off" value="' + esc(S.units) + '"><button data-act="plus" aria-label="One more">+</button></div>' +
+      '<button class="mrp-btn mrp-primary" data-act="confirm" id="mrp-confirm">Confirm ' + esc(S.units) + ' ' + esc(j.uom) + '</button>';
+    else if (S.stage === 'lp') action = '<label for="mrp-scan">Scan the container for ' + esc(S.to.code) + '</label><div class="mrp-scanrow"><input id="mrp-scan" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Container number"><button class="mrp-btn" data-act="enter">Enter</button></div>';
+    else action = '<label for="mrp-scan">Scan the check digit at <span class="mrp-mono">' + esc(S.to.code) + '</span></label><div class="mrp-scanrow"><input id="mrp-scan" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Check digit"><button class="mrp-btn" data-act="enter">Enter</button></div>' +
+      '<div class="mrp-hint">A correct scan saves the move and opens the next job.</div>';
+
+    const oldQ = document.getElementById('mrp-queue');
+    const qScroll = oldQ && b.dataset.ji === String(j.jiId) ? oldQ.scrollTop : 0;
+    b.dataset.ji = String(j.jiId);
+
+    b.innerHTML =
+      '<button class="mrp-strip" data-act="queue" aria-expanded="' + S.queueOpen + '"><div class="mrp-lbl">' + label + '<span><b>' + v + '%</b><span class="mrp-chev"></span></span></div>' +
+        '<div class="mrp-barline"><i style="width:' + v + '%"></i></div><div class="mrp-hint">' + (S.queueOpen ? 'Hide' : 'Show') + ' your next jobs (' + left + ')</div></button>' +
+      (S.queueOpen ? queueHtml() : '') +
+      '<div class="mrp-job">' +
+        '<div class="mrp-leg"><div class="mrp-k">From</div><div class="mrp-loc">' + esc(j.from.code) + '</div><div class="mrp-oh">' + (oh != null ? '(' + oh + ' EA)' : '') + '</div>' +
+          '<div class="mrp-sub">Job ' + (S.idx + 1) + ' of ' + S.jobs.length + ' for you</div></div>' +
+        '<div class="mrp-item' + (S.stage === 'item' || S.stage === 'units' ? ' mrp-active' : '') + '"><div class="mrp-code' + (si > stages.indexOf('item') && S.flags.item ? ' mrp-done' : '') + '">' + esc(j.itemCode) + '</div>' +
+          '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-big">' + esc(j.qty) + '</span><span class="mrp-uom">' + esc(j.uom) + '</span>' +
+          (j.factor > 1 ? '<span class="mrp-base">= ' + j.baseQty + ' EA (' + j.factor + ' per ' + esc(j.uom) + ')</span>' : '') + '</div></div>' +
+        '<div class="mrp-to' + (S.stage === 'cd' || S.stage === 'lp' ? ' mrp-active' : '') + '"><div class="mrp-leg"><div class="mrp-k">To</div><div class="mrp-loc">' + esc(S.to.code) +
+          (S.toChanged ? '<span class="mrp-changed">Changed</span>' : '') + '</div><button class="mrp-icon" data-act="changeLoc" aria-label="Change to-location">' + PENCIL + '</button>' +
+          '<div class="mrp-sub">In this bin now: ' + esc(stockSum) + '</div></div>' + stockHtml + '</div>' +
+      '</div>' +
+      '<div class="mrp-steps">' + stages.map((s, i) => '<div class="mrp-step' + (i < si ? ' mrp-ok' : i === si ? ' mrp-on' : '') + '">' + (i + 1) + ' ' + names[s] + '</div>').join('') + '</div>' +
+      banner() +
+      '<div class="mrp-action">' + action + '</div>';
+    const q = document.getElementById('mrp-queue');
+    if (q && qScroll) q.scrollTop = qScroll;
+  }
+
+  function queueHtml() {
+    const next = S.jobs.slice(S.idx + 1);
+    if (!next.length) return '<div class="mrp-queue" id="mrp-queue"><div class="mrp-sempty">This is your last job on ' + esc(S.profile.name) + '.</div></div>';
+    return '<div class="mrp-queue" id="mrp-queue">' + next.map((q, i) => '<div class="mrp-qrow"><span class="mrp-qn">' + (i + 1) + '</span>' +
+      '<div class="mrp-qmain"><div>' + esc(q.from.code) + ' &rarr; ' + esc(q.to.code) + '</div><small>' + esc(q.itemCode) + ' &middot; ' + esc(q.desc) + '</small></div>' +
+      '<div class="mrp-qqty">' + esc(q.qty) + ' ' + esc(q.uom) + '</div></div>').join('') + '</div>';
+  }
+
+  function renderFoot() {
+    const f = document.getElementById('mrp-foot');
+    if (S.screen !== 'job') { f.hidden = true; f.innerHTML = ''; return; }
+    f.hidden = false;
+    f.innerHTML = '<button class="mrp-btn mrp-ghost" data-act="exit">Exit</button><button class="mrp-btn" data-act="skip">Skip job &rsaquo;</button>';
+  }
+
+  function renderHistoryIfOpen() { if (S.histOpen) renderHistory(); }
+  function renderHistory() {
+    const h = document.getElementById('mrp-hist');
+    h.hidden = !S.histOpen;
+    if (!S.histOpen) { h.innerHTML = ''; return; }
+    const label = { saving: 'Saving', saved: 'Saved', failed: 'Failed', unknown: 'Check', skipped: 'Skipped' };
+    const rows = R.history.map(x => '<div class="mrp-hrow"><div class="mrp-t">' + hhmm(x.at) + '</div><div class="mrp-hm">' + esc(x.item) + ' ' + esc(x.from) + ' &rarr; ' + esc(x.to) + '</div>' +
+      '<span class="mrp-pill ' + esc(x.status) + '">' + label[x.status] + '</span><div class="mrp-sub">' + esc(x.profileName) + ' &middot; ' +
+      esc(x.note || (x.units + ' ' + x.uom + ' (' + x.base + ' EA)' + (x.short ? ', short' : '') + (x.changed ? ', to changed' : ''))) +
+      (x.error ? '<br>' + esc(x.error) : '') + '</div>' +
+      ((x.status === 'failed' || x.status === 'unknown') && !x.skip ? '<button class="mrp-retry" data-act="retry" data-id="' + esc(x.id) + '">Check and retry</button>' : '') + '</div>').join('');
+    h.innerHTML = '<header><span><b>Your replens today</b> &middot; ' + R.history.filter(x => x.status === 'saved').length + ' saved</span><button class="mrp-btn mrp-ghost" data-act="hist" style="height:30px;padding:0 8px">Close</button></header>' +
+      '<div class="mrp-hlist">' + (rows || '<div class="mrp-empty">Nothing yet today. Each job you finish shows here straight away.</div>') + '</div>';
+  }
+
+  function renderOverlay() {
+    const o = document.getElementById('mrp-overlay');
+    if (!S.sheet) { o.innerHTML = ''; return; }
+    if (S.sheet === 'skip') {
+      const keepFocus = document.activeElement && document.activeElement.id === 'mrp-usearch';
+      const list = R.users ? filterUsers(R.users, R.userQuery) : null;
+      const body = !R.users ? (R.usersError ? '<div class="mrp-banner err">Could not load people: ' + esc(R.usersError) + '</div>' : '<div class="mrp-empty">Loading people...</div>')
+        : list.length ? list.map(u => '<button class="mrp-opt" data-act="skipTo" data-uid="' + esc(u.id) + '"><b>' + esc(u.name) + '</b><span>' + esc(u.username) + '</span></button>').join('')
+        : '<div class="mrp-empty">Nobody matches "' + esc(R.userQuery) + '".</div>';
+      o.innerHTML = '<div class="mrp-scrim" data-act="closeSheet"></div><div class="mrp-sheet" role="dialog" aria-label="Skip job"><h2>Skip job: who should get it?</h2>' +
+        '<input id="mrp-usearch" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Type a name" value="' + esc(R.userQuery) + '" style="font-family:inherit">' +
+        '<div class="mrp-list" id="mrp-ulist">' + body + '</div>' +
+        '<div style="display:flex;justify-content:space-between;gap:8px"><button class="mrp-btn mrp-ghost" data-act="closeSheet">Cancel</button><button class="mrp-btn mrp-ghost" data-act="skipNobody">Leave unassigned</button></div></div>';
+      if (keepFocus) { const s = document.getElementById('mrp-usearch'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }
+      return;
+    }
+    if (S.sheet === 'changeLoc') {
+      const keepFocus = document.activeElement && document.activeElement.id === 'mrp-lsearch';
+      const res = R.locResults;
+      const body = R.locBusy ? '<div class="mrp-empty">Searching...</div>'
+        : res == null ? '<div class="mrp-hint">Scan the new bin, or type part of its code. % works as a wildcard.</div>'
+        : res.length ? res.map((l, i) => '<button class="mrp-opt" data-act="pickLoc" data-i="' + i + '"><b class="mrp-mono">' + esc(l.location_code) + '</b><span>' + (l.check_digit ? 'Check digit on label' : 'No check digit - scan the location code') + '</span></button>').join('')
+        : '<div class="mrp-empty">No location matches that.</div>';
+      o.innerHTML = '<div class="mrp-scrim" data-act="closeSheet"></div><div class="mrp-sheet" role="dialog" aria-label="Change to-location"><h2>Change to-location</h2>' +
+        '<div class="mrp-scanrow"><input id="mrp-lsearch" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Location code" value="' + esc(R.locQuery) + '"><button class="mrp-btn" data-act="locGo">Search</button></div>' +
+        '<div class="mrp-list">' + body + '</div><button class="mrp-btn mrp-ghost" data-act="closeSheet">Cancel</button></div>';
+      if (keepFocus) { const s = document.getElementById('mrp-lsearch'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 12. EVENTS  (one delegated handler per event type on our root)
+  // ---------------------------------------------------------------------------
+  function onClick(e) {
+    const el = e.target.closest ? e.target.closest('[data-act]') : null;
+    if (!el) return;
+    const act = el.dataset.act;
+    try {
+      if (act === 'hide') return hide();
+      if (act === 'theme') return toggleTheme();
+      if (act === 'hist') { S.histOpen = !S.histOpen; return render(); }
+      if (act === 'reload') { S.profilesError = null; render(); return loadProfiles().then(() => { render(); prefetchAllJobs(); }); }
+      if (act === 'profile') { const p = (S.profiles || []).find(x => String(x.id) === el.dataset.id); if (p) selectProfile(p); return; }
+      if (act === 'queue') { S.queueOpen = !S.queueOpen; return render(); }
+      if (act === 'enter') { const i = document.getElementById('mrp-scan'); const v = i ? i.value : ''; if (i) i.value = ''; return handleScan(v); }
+      if (act === 'minus' || act === 'plus') { const n = Math.max(0, (parseInt(S.units, 10) || 0) + (act === 'plus' ? 1 : -1)); S.units = String(n); S.shortOk = false; return render(); }
+      if (act === 'confirm') return confirmUnits();
+      if (act === 'changeLoc') { S.sheet = 'changeLoc'; R.locQuery = ''; R.locResults = null; return render(); }
+      if (act === 'locGo') { R.locSubmitted = true; return searchLocations(R.locQuery); }
+      if (act === 'pickLoc') { const l = R.locResults && R.locResults[Number(el.dataset.i)]; if (l) chooseLocation(l); return; }
+      if (act === 'skip') { S.sheet = 'skip'; R.userQuery = ''; render(); loadUsers().then(() => { if (S.sheet === 'skip') render(); }); return; }
+      if (act === 'skipTo') { const u = (R.users || []).find(x => String(x.id) === el.dataset.uid); if (u) skipTo(u); return; }
+      if (act === 'skipNobody') return skipTo(null);
+      if (act === 'closeSheet') { S.sheet = null; return render(); }
+      if (act === 'exit') return exitProfile();
+      if (act === 'reloadJobs') { R.jobCache = {}; return selectProfile(S.profile); }
+      if (act === 'retry') return retry(el.dataset.id);
+    } catch (err) { crash(err); }
+  }
+
+  function onKey(e) {
+    if (e.key === 'Escape') {
+      if (S.sheet) { S.sheet = null; render(); } else if (S.histOpen) { S.histOpen = false; render(); } else hide();
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    const id = e.target && e.target.id;
+    if (id === 'mrp-scan') { e.preventDefault(); const v = e.target.value; e.target.value = ''; handleScan(v); }
+    else if (id === 'mrp-units') {
+      e.preventDefault();
+      // The item barcode scanned into the units field is not a quantity.
+      const raw = String(R.unitsRaw || '');
+      if (S.cur && raw && (itemMatches(S.cur, raw) || S.cur.refs.some(r => r.length >= 6 && raw.endsWith(r)))) {
+        S.units = String(S.cur.qty); R.unitsRaw = '';
+        S.msg = { kind: 'info', text: 'That was the item barcode, so units were left at ' + S.cur.qty + '. Press Confirm to carry on.' };
+        sound.warn(); render(); return;
+      }
+      confirmUnits();
+    }
+    else if (id === 'mrp-lsearch') { e.preventDefault(); R.locSubmitted = true; searchLocations(R.locQuery); }
+    else if (id === 'mrp-usearch') {
+      e.preventDefault();
+      const list = R.users ? filterUsers(R.users, R.userQuery) : [];
+      if (list.length === 1) skipTo(list[0]);
+    }
+  }
+
+  let _locTimer = null;
+  function onInput(e) {
+    const id = e.target && e.target.id;
+    if (id === 'mrp-units') {
+      R.unitsRaw = e.target.value;
+      S.units = e.target.value.replace(/[^0-9]/g, ''); S.shortOk = false;
+      const c = document.getElementById('mrp-confirm'); if (c && S.cur) c.textContent = 'Confirm ' + S.units + ' ' + S.cur.uom;
+    } else if (id === 'mrp-usearch') {
+      // Partial match as you type - re-render only the list so the field keeps focus and caret.
+      R.userQuery = e.target.value;
+      const ul = document.getElementById('mrp-ulist');
+      if (ul && R.users) {
+        const list = filterUsers(R.users, R.userQuery);
+        ul.innerHTML = list.length ? list.map(u => '<button class="mrp-opt" data-act="skipTo" data-uid="' + esc(u.id) + '"><b>' + esc(u.name) + '</b><span>' + esc(u.username) + '</span></button>').join('')
+          : '<div class="mrp-empty">Nobody matches "' + esc(R.userQuery) + '".</div>';
+      }
+    } else if (id === 'mrp-lsearch') {
+      R.locQuery = e.target.value; R.locSubmitted = false;
+      clearTimeout(_locTimer);
+      if (R.locQuery.trim().length >= 3) _locTimer = setTimeout(() => searchLocations(R.locQuery), 350);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 13. FOCUS  (keep the scanner landing in the right field)
+  // ---------------------------------------------------------------------------
+  function focusTarget() {
+    if (S.sheet === 'skip') return document.getElementById('mrp-usearch');
+    if (S.sheet === 'changeLoc') return document.getElementById('mrp-lsearch');
+    if (S.histOpen || S.screen !== 'job') return null;
+    return document.getElementById(S.stage === 'units' ? 'mrp-units' : 'mrp-scan');
+  }
+  function focusLater() {
+    setTimeout(() => {
+      const root = document.getElementById('mrp-root');
+      if (!root || root.hidden) return;
+      const el = focusTarget();
+      if (!el || document.activeElement === el) return;
+      const a = document.activeElement;
+      if (a && a !== document.body && root.contains(a) && /INPUT|TEXTAREA/.test(a.tagName)) return;
+      el.focus({ preventScroll: true });
+      if (el.id === 'mrp-units' && el.select) el.select();
+    }, 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 14. OPEN / HIDE / CRASH
+  // ---------------------------------------------------------------------------
+  function open() {
+    try {
+      injectCSS();
+      captureSessionId();
+      const root = buildShell();
+      root.hidden = false; R.open = true;
+      applyTheme();
+      if (!R.history.length) loadHistory();
+      render();
+      if (!S.profiles) loadProfiles().then(() => { render(); prefetchAllJobs(); });
+      else if (S.screen === 'profiles') prefetchAllJobs();
+      loadTeamProgress();
+    } catch (err) { crash(err); }
+  }
+
+  /** Back to Canary7 without losing anything: the job stays assigned and on screen. */
+  function hide() {
+    const root = document.getElementById('mrp-root');
+    if (root) root.hidden = true;
+    R.open = false;
+  }
+
+  function crash(err) {
+    console.error(TAG, err);
+    const b = document.getElementById('mrp-body');
+    if (b) b.innerHTML = '<div class="mrp-crash">Malpa Replen ' + VERSION + ' hit an error. Screenshot this for support.\n\n' + esc(err && err.message) + '\n' + esc(err && err.stack) + '</div>' +
+      '<button class="mrp-btn" data-act="exit">Back to profiles</button>';
+  }
+
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(focusLater, 300); });
+  window.addEventListener('focus', () => setTimeout(focusLater, 200));
+  setInterval(() => { if (R.open) focusLater(); }, 2500);
+
+  // ---------------------------------------------------------------------------
+  // 15. DEBUG HANDLE + BOOT
+  // ---------------------------------------------------------------------------
+  window.__malpaReplenMenu = {
+    VERSION, S, R, open, hide, toggleTheme, currentTheme,
+    verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
+    handleScan, confirmUnits, selectProfile, skipTo, retry
+  };
+
+  let _tries = 0;
+  function tryInject() {
+    if (document.querySelector('div.sidebar nav li.nav-item')) { injectCSS(); injectNav(); return; }
+    if (++_tries < 80) setTimeout(tryInject, 500);
+  }
+  new MutationObserver(() => {
+    if (!document.getElementById('mrp-nav') && document.querySelector('div.sidebar nav li.nav-item')) injectNav();
+  }).observe(document.body, { childList: true, subtree: true });
+  captureSessionId();
+  tryInject();
+  console.log(TAG, 'loaded v' + VERSION);
+})();

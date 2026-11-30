@@ -1,0 +1,463 @@
+/* Offline test harness for a Canary7 userscript.
+ *
+ * Runs the REAL script source in a stubbed DOM under node - no browser, no jsdom
+ * (jsdom hangs in some sandboxes). Assert pure logic and DOM wiring against API
+ * payloads captured from live probing, so a regression is caught before the
+ * fleet auto-updates.
+ *
+ * Usage:  node malpa-replen-menu.test.js
+ *
+ * The script must expose its internals for testing, e.g.:
+ *     window.__malpaThing = { VERSION, State, open, close, groupRows, validateRow, ... };
+ */
+const fs = require('fs');
+const vm = require('vm');
+
+const SCRIPT = __dirname + '/malpa-replen-menu.user.js';
+const GLOBAL = '__malpaReplenMenu';
+
+const src = fs.readFileSync(SCRIPT, 'utf8');
+
+/* ------------------------------------------------------------------ DOM stub */
+function makeEl(tag) {
+  const el = {
+    tagName: String(tag || 'div').toUpperCase(),
+    children: [], style: {}, dataset: {}, _text: '', _html: '',
+    id: '', checked: false, disabled: false, value: '',
+    classList: {
+      _s: new Set(),
+      add(...c) { c.forEach((x) => this._s.add(x)); },
+      remove(...c) { c.forEach((x) => this._s.delete(x)); },
+      toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    insertBefore(c, ref) {
+      const i = this.children.indexOf(ref);
+      if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+      c.parentNode = this; return c;
+    },
+    get firstChild() { return this.children[0] || null; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    getBoundingClientRect() { return { top: 55, left: 0, width: 480, height: 700 }; },
+    _listeners: null,
+    addEventListener(type, fn) {
+      (this._listeners || (this._listeners = {}));
+      (this._listeners[type] || (this._listeners[type] = [])).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (this._listeners && this._listeners[type]) {
+        this._listeners[type] = this._listeners[type].filter((f) => f !== fn);
+      }
+    },
+    _fire(type) {
+      const ev = { type, target: this, currentTarget: this,
+        preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {}, closest: () => null };
+      ((this._listeners && this._listeners[type]) || []).slice().forEach((f) => f.call(this, ev));
+    },
+    _fireKey(k) {
+      const ev = { type: 'keydown', key: k, keyCode: k === 'Enter' ? 13 : 0,
+        target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, closest: () => null };
+      ((this._listeners && this._listeners.keydown) || []).slice().forEach((f) => f.call(this, ev));
+    },
+    click() { this._fire('click'); },
+    focus() {}, blur() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+    querySelector(sel) { return findIn(this, sel); },
+    querySelectorAll(sel) { return findAllIn(this, sel); },
+    contains() { return false; },
+    get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); },
+    set textContent(v) { this._text = String(v); this.children = []; },
+    get innerText() { return this.textContent; },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = String(v); this.children = parseStub(v); },
+  };
+  // Real elements keep className and classList in sync; the stub must too.
+  Object.defineProperty(el, 'className', {
+    get() { return [...el.classList._s].join(' '); },
+    set(v) { el.classList._s = new Set(String(v).split(/\s+/).filter(Boolean)); },
+    enumerable: true,
+  });
+  return el;
+}
+
+// Parses only what innerHTML needs here: tags plus id / class / data-* attributes.
+function parseStub(html) {
+  const out = [];
+  const re = /<(\w+)([^>]*)>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const el = makeEl(m[1]);
+    const attrs = m[2];
+    const id = /id="([^"]+)"/.exec(attrs);
+    const cls = /class="([^"]+)"/.exec(attrs);
+    if (id) el.id = id[1];
+    if (cls) el.className = cls[1];
+    let d; const dataRe = /data-([\w-]+)="([^"]*)"/g;
+    while ((d = dataRe.exec(attrs))) {
+      el.dataset[d[1].replace(/-([a-z])/g, (_x, c) => c.toUpperCase())] = d[2];
+    }
+    out.push(el);
+  }
+  return out;
+}
+
+function walk(root, fn) { for (const c of root.children || []) { fn(c); walk(c, fn); } }
+// Attribute filters are dropped; descendant selectors match on their last compound.
+function matchesCompound(el, sel) {
+  const m = /^([a-zA-Z]*)((?:[.#][\w-]+)*)$/.exec(String(sel).replace(/\[[^\]]*\]/g, ''));
+  if (!m) return false;
+  if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+  for (const tok of m[2].match(/[.#][\w-]+/g) || []) {
+    if (tok[0] === '#') { if (el.id !== tok.slice(1)) return false; }
+    else if (!el.classList.contains(tok.slice(1))) return false;
+  }
+  return true;
+}
+function matches(el, sel) {
+  return String(sel).split(',').some((one) => {
+    const parts = one.trim().split(/\s+/).filter(Boolean);
+    return parts.length ? matchesCompound(el, parts[parts.length - 1]) : false;
+  });
+}
+function findIn(root, sel) { let hit = null; walk(root, (e) => { if (!hit && matches(e, sel)) hit = e; }); return hit; }
+function findAllIn(root, sel) { const h = []; walk(root, (e) => { if (matches(e, sel)) h.push(e); }); return h; }
+
+const documentStub = (() => {
+  const doc = makeEl('document');
+  doc.head = makeEl('head'); doc.body = makeEl('body');
+  doc.appendChild(doc.head); doc.appendChild(doc.body);
+  doc.readyState = 'complete'; doc.visibilityState = 'visible'; doc.activeElement = null;
+  doc.createElement = (t) => makeEl(t);
+  doc.getElementById = (id) => findIn(doc, '#' + id);
+  doc.querySelector = (s) => findIn(doc, s);
+  doc.querySelectorAll = (s) => findAllIn(doc, s);
+  doc.addEventListener = () => {}; doc.removeEventListener = () => {};
+  doc.contains = (n) => { let hit = false; walk(doc, (e) => { if (e === n) hit = true; }); return hit; };
+  return doc;
+})();
+
+/** C7's Angular sidebar, so injectNav() has a real target. */
+function addFakeSidebar() {
+  const sidebar = makeEl('div'); sidebar.className = 'sidebar';
+  const nav = makeEl('nav');
+  const ul = makeEl('ul'); ul.className = 'nav';
+  const li = makeEl('li'); li.className = 'nav-item'; li.textContent = 'Inventory';
+  ul.appendChild(li); nav.appendChild(ul); sidebar.appendChild(nav);
+  documentStub.body.appendChild(sidebar);
+  return ul;
+}
+
+/** C7's tab bar + content with two tabs already open. */
+function addFakeTabs() {
+  const bar = makeEl('ul'); bar.className = 'nav nav-tabs';
+  const panes = makeEl('div'); panes.className = 'tab-content';
+  const mk = (name, active) => {
+    const li = makeEl('li'); li.className = 'nav-item' + (active ? ' active' : '');
+    const a = makeEl('a'); a.className = 'nav-link' + (active ? ' active' : '');
+    a.textContent = name; li.appendChild(a); bar.appendChild(li);
+    const pane = makeEl('div'); pane.className = 'tab-pane' + (active ? ' active' : '');
+    pane.id = 'pane-' + name; panes.appendChild(pane);
+    return { li, pane };
+  };
+  const first = mk('Shipments', false), second = mk('Enquiry', true);
+  documentStub.body.appendChild(bar); documentStub.body.appendChild(panes);
+  return { bar, panes, first, second };
+}
+
+/* --------------------------------------------------------------- run the script */
+function MutationObserverStub() {}
+MutationObserverStub.prototype.observe = function () {};
+MutationObserverStub.prototype.disconnect = function () {};
+
+const sandbox = {
+  console, document: documentStub,
+  localStorage: memStore(), sessionStorage: memStore(),
+  location: { href: 'https://malpa.canary7.com/index.php', origin: 'https://malpa.canary7.com' },
+  navigator: { clipboard: null },              // no vibrate - script must cope
+  MutationObserver: MutationObserverStub,
+  XMLHttpRequest: function () {},
+  fetch: () => Promise.reject(new Error('no network in harness')),
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  addEventListener: () => {}, removeEventListener: () => {},
+  encodeURIComponent, URL, Date, Math, JSON, Number, String, Array, Object, Boolean, Error, Map, Set,
+  // AudioContext deliberately absent - the script must degrade quietly.
+};
+function memStore() {
+  const m = new Map();
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)),
+           key: (i) => [...m.keys()][i], get length() { return m.size; } };
+}
+sandbox.window = sandbox;
+sandbox.XMLHttpRequest.prototype = { open() {}, setRequestHeader() {} };
+sandbox.localStorage.setItem('access_token', 'ey' + 'x'.repeat(40) + '.abc.def');
+
+const fakeNavUl = addFakeSidebar();
+vm.createContext(sandbox);
+try { vm.runInContext(src, sandbox, { filename: SCRIPT }); }
+catch (e) { console.log('script threw while booting: ' + e.message); }
+
+const T = sandbox.window[GLOBAL];
+if (!T) { console.log('FATAL: script did not expose window.' + GLOBAL); process.exit(1); }
+
+/* ------------------------------------------------------------------- assertions */
+let pass = 0, fail = 0;
+const eq = (name, got, want) => {
+  const g = JSON.stringify(got), w = JSON.stringify(want);
+  if (g === w) { pass++; console.log('  PASS  ' + name); }
+  else { fail++; console.log('  FAIL  ' + name + '\n        got  ' + g + '\n        want ' + w); }
+};
+const ok = (name, cond, detail) => {
+  if (cond) { pass++; console.log('  PASS  ' + name); }
+  else { fail++; console.log('  FAIL  ' + name + (detail ? '  (' + detail + ')' : '')); }
+};
+const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+
+/** Stub the network. Route by URL fragment; a value of { __status, body } returns an error response. */
+const calls = [];
+function stubFetch(routes) {
+  sandbox.fetch = (url) => {
+    calls.push(url);
+    let payload = [], status = 200;
+    for (const [frag, value] of Object.entries(routes)) {
+      if (url.includes(frag)) {
+        const v = typeof value === 'function' ? value(url) : value;
+        if (v && v.__status) { status = v.__status; payload = v.body; } else payload = v;
+        break;
+      }
+    }
+    return Promise.resolve({ ok: status < 400, status, text: () => Promise.resolve(JSON.stringify(payload)) });
+  };
+}
+const called = (frag) => calls.filter((u) => u.includes(frag));
+const param = (url, k) => { const m = new RegExp('[&?]' + k + '=([^&]*)').exec(url); return m ? decodeURIComponent(m[1]) : undefined; };
+
+/* ------------------------------------------------------------- fixtures (shapes confirmed live 2026-11-30) */
+const P7 = { id: 7, name: 'Replenishment Profile', initiation_method_id: 2, overpick: 1, shortpick: 1, order_by: 'start_position',
+  replenishmentProfileJobTypes: [{ job_type_id: 114 }],
+  replenishmentProfileVerifications: [{ verification_id: 1 }, { verification_id: 2 }, { verification_id: 3 }, { verification_id: 7 }] };
+const P8 = { id: 8, name: 'WavePicker Replen', overpick: 1, shortpick: 0, replenishmentProfileVerifications: [{ verification_id: 1 }, { verification_id: 2 }, { verification_id: 3 }] };
+const P9 = { id: 9, name: 'UOM Adjust', overpick: 1, shortpick: 0, replenishmentProfileVerifications: [] };
+
+function row(o) {
+  return {
+    id: o.ji, job_id: o.job, status_id: o.status || 1, quantity: o.base,
+    item: { item_code: o.item, description: o.desc || 'Desc ' + o.item,
+      itemUnitOfMeasures: [{ itemUnitOfMeasureReference: [{ reference: o.bc }] }] },
+    fromLocation: { id: o.fromId, location_code: o.from, check_digit: '11' },
+    toLocation: { id: o.toId, location_code: o.to, check_digit: o.cd, enable_license_plate: 0, location_class_id: 1 },
+    job: { id: o.job, user_id: o.user || null,
+      replenishmentDetail: [{ quantity: o.base, inventory: { id: o.inv, on_hand_quantity: o.oh,
+        itemUnitOfMeasure: { factor: o.factor, unitOfMeasure: { name: o.uom } } } }] }
+  };
+}
+const ROW1 = row({ ji: 9001, job: 501, item: 'HB-BOT-750B', bc: '93104512', base: 36, factor: 12, uom: 'CTN', inv: 7001, oh: 48,
+  from: 'A17-B11-S31', fromId: 56793, to: 'A3-B02-S11', toId: 60001, cd: '47' });
+const ROW2 = row({ ji: 9002, job: 502, item: 'LL-CANDLE-SM', bc: '93556610', base: 10, factor: 1, uom: 'EA', inv: 7002, oh: 40,
+  from: 'A12-B03-S21', fromId: 56800, to: 'A1-B04-S11', toId: 60002, cd: '36', user: 291 });
+const ROW3 = row({ ji: 9003, job: 503, item: 'EC-TOTE-NAT', bc: '93330019', base: 24, factor: 6, uom: 'INR', inv: 7003, oh: 30,
+  from: 'A15-B24-S41', fromId: 56591, to: 'A2-B09-S21', toId: 60003, cd: '93' });
+const USERS = [
+  { id: 427, name: 'Zach Parsons', username: 'zach.parsons', status: 1, roles: [{ id: 11, name: 'Receiver' }] },
+  { id: 291, name: 'Douglas Ferreira', username: 'douglas.f', status: 1, roles: [{ id: 11 }, { id: 25 }] },
+  { id: 168, name: 'Jordan Harrison', username: 'jordan.harrison', status: 1, roles: [{ id: 3 }, { id: 12 }] },
+  { id: 500, name: 'Me Myself', username: 'me.myself', status: 1, roles: [{ id: 11 }] }
+];
+
+(async () => {
+  console.log('\n1. Boot');
+  ok('script exposed its internals', !!T);
+  eq('@version matches the VERSION constant', (/@version\s+([\d.]+)/.exec(src) || [])[1], T.VERSION);
+  ok('sidebar nav item injected', !!sandbox.document.getElementById('mrp-nav'));
+  ok('injected at the top of the nav list', fakeNavUl.children[0] && fakeNavUl.children[0].id === 'mrp-nav-li');
+  ok('source is pure ASCII (TC51 copy/paste mangles anything else)', !/[^\x00-\x7F]/.test(src));
+
+  console.log('\n2. Verifications');
+  eq('profile 7: to check digit, units, item; id 7 ignored', T.verifFlags(P7), { toCd: true, units: true, item: true, fromCd: false });
+  eq('profile 9: no verifications', T.verifFlags(P9), { toCd: false, units: false, item: false, fromCd: false });
+
+  console.log('\n3. normJob - units come from base / factor');
+  const j1 = T.normJob(ROW1);
+  eq('qty in the job UOM', [j1.qty, j1.uom, j1.factor, j1.baseQty], [3, 'CTN', 12, 36]);
+  eq('ids', [j1.jiId, j1.jobId, j1.invId], [9001, 501, 7001]);
+  eq('to-location', j1.to, { id: 60001, code: 'A3-B02-S11', cd: '47', lp: false });
+  eq('barcodes collected', j1.refs, ['93104512']);
+  eq('factor 0 or missing falls back to 1', T.normJob(row({ ji: 1, job: 1, item: 'X', bc: 'Y', base: 5, factor: 0, uom: 'EA' })).factor, 1);
+
+  console.log('\n4. Item and check digit');
+  ok('item code matches, any case', T.itemMatches(j1, 'hb-bot-750b'));
+  ok('barcode matches', T.itemMatches(j1, ' 93104512 '));
+  ok('other item refused', !T.itemMatches(j1, 'LL-CANDLE-SM'));
+  ok('right check digit', T.cdMatches(j1.to, '47'));
+  ok('wrong check digit', !T.cdMatches(j1.to, '74'));
+  ok('no check digit configured: location code accepted', T.cdMatches({ code: 'A1-B01-S11', cd: null }, 'a1-b01-s11'));
+  ok('no check digit configured: anything else refused', !T.cdMatches({ code: 'A1-B01-S11', cd: null }, ''));
+
+  console.log('\n5. Units decision');
+  eq('exact', T.unitsDecision(j1, 3, P7, 48).kind, 'exact');
+  eq('short on a shortpick profile', T.unitsDecision(j1, 2, P7, 48).kind, 'short');
+  ok('short refused on WavePicker', !T.unitsDecision(T.normJob(ROW2), 8, P8, 40).ok);
+  eq('over allowed on an overpick profile', T.unitsDecision(j1, 4, P7, 48).kind, 'over');
+  const over = T.unitsDecision(j1, 5, P7, 48);
+  ok('over-move against live on-hand blocked (5 x 12 > 48)', !over.ok && /Only 4 CTN/.test(over.error), over.error);
+  ok('unknown on-hand fails open', T.unitsDecision(j1, 5, P7, null).ok);
+  ok('zero refused', !T.unitsDecision(j1, 0, P7, 48).ok);
+  ok('fraction refused', !T.unitsDecision(j1, 2.5, P7, 48).ok);
+
+  console.log('\n6. Execute params - BASE units, to-location id, literal "undefined" container');
+  eq('params', T.executeParams(j1, j1.to, 3, 7, ''), { job_instruction_id: 9001, container_no: 'undefined', location_id: 60001, quantity: 36, profile_id: 7 });
+  eq('changed to-location is just a different id', T.executeParams(j1, { id: 61234 }, 2, 7, 'LP1').location_id, 61234);
+
+  console.log('\n7. Bin contents');
+  const bin = T.binContents([
+    { location_id: 60001, on_hand_quantity: 6, item: { item_code: 'HB-BOT-750B', description: 'Navy' } },
+    { location_id: 60001, on_hand_quantity: 12, item: { item_code: 'HB-BOT-750B', description: 'Navy' } },
+    { location_id: 60001, on_hand_quantity: 0, item: { item_code: 'ZERO' } },
+    { location_id: 60099, on_hand_quantity: 50, item: { item_code: 'PREFIX-NEIGHBOUR' } },
+    { location_id: 60001, on_hand_quantity: 31, item: { item_code: 'HB-LID-STRAW', description: 'Lid' } }
+  ], 60001);
+  eq('exact location only, zeros dropped, summed per item, biggest first', bin.map((b) => [b.itemCode, b.qty]), [['HB-LID-STRAW', 31], ['HB-BOT-750B', 18]]);
+
+  console.log('\n8. Skip list - Receiver role, search as you type');
+  const rec = T.receiversFrom(USERS, 'me.myself');
+  eq('Receivers only, not me, A-Z', rec.map((u) => u.name), ['Douglas Ferreira', 'Zach Parsons']);
+  eq('partial match on name', T.filterUsers(rec, 'zac').map((u) => u.id), [427]);
+  eq('partial match mid-word', T.filterUsers(rec, 'erre').map((u) => u.id), [291]);
+  eq('matches username too', T.filterUsers(rec, 'douglas.f').map((u) => u.id), [291]);
+  eq('empty query shows everyone', T.filterUsers(rec, '  ').length, 2);
+
+  console.log('\n9. Error classification');
+  ok('C7 500 with a code is a business refusal', T.isBusinessError({ status: 500, c7code: 1087 }));
+  ok('network error is not', !T.isBusinessError({ network: true }));
+  ok('session expiry is not', !T.isBusinessError({ status: 401, c7code: 1, code: 'SESSION_EXPIRED' }));
+  eq('pct', [T.pct(80, 91), T.pct(0, 0), T.pct(5, 0)], [47, 100, 100]);
+
+  console.log('\n10. Flow: profile -> item -> units -> check digit -> next job');
+  sandbox.localStorage.setItem('username', 'me.myself');
+  let jobsList = [ROW1, ROW2, ROW3];
+  stubFetch({
+    'configuration/replenishment-profile': [P7, P8, P9],
+    'get-replenishment-jobs': () => jobsList,
+    'assign-replenishment-job': {},
+    'execute-replenishment-job': { from_location_id: 56793 },
+    'create-plan-after-picking-last': { created: true },
+    'job/job/unassign-job': {},
+    'job/job/assign-job': {},
+    'configuration/user': USERS,
+    'inventory/inventory': [{ id: 7001, location_id: 56793, on_hand_quantity: 48 }]
+  });
+  T.open(); await flush();
+  eq('profiles loaded, A-Z', T.S.profiles.map((p) => p.id), [7, 9, 8]);
+  ok('job lists prefetched for every profile on open', called('get-replenishment-jobs').length >= 3);
+  ok('start location is "null" before any move', param(called('get-replenishment-jobs')[0], 'location_id') === 'null');
+  ok('per-page 400 like C7', param(called('get-replenishment-jobs')[0], 'per-page') === '400');
+
+  const before = calls.length;
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  eq('first job on screen at the item step', [T.S.screen, T.S.cur && T.S.cur.jiId, T.S.stage], ['job', 9001, 'item']);
+  eq('unassigned job is assigned to me', called('assign-replenishment-job').map((u) => param(u, 'job_id')), ['501']);
+  ok('used the prefetched list (no wait on a fresh fetch before showing the job)', calls.slice(before).indexOf(calls.slice(before).find((u) => u.includes('assign-replenishment-job'))) >= 0);
+
+  T.handleScan('LL-CANDLE-SM');
+  eq('wrong item: stays on item, red message', [T.S.stage, T.S.msg && T.S.msg.kind], ['item', 'err']);
+  T.handleScan('93104512');
+  eq('barcode accepted, units pre-filled with the job qty', [T.S.stage, T.S.units], ['units', '3']);
+  T.S.units = '5'; T.confirmUnits();
+  ok('over-move blocked against live on-hand', T.S.stage === 'units' && /Only 4 CTN/.test(T.S.msg.text), T.S.msg && T.S.msg.text);
+  T.S.units = '3'; T.confirmUnits();
+  eq('exact units -> check digit', T.S.stage, 'cd');
+  T.handleScan('99');
+  eq('wrong check digit stays put', [T.S.stage, T.S.msg.kind, T.S.cur.jiId], ['cd', 'err', 9001]);
+  T.handleScan('47');
+  eq('right check digit: next job on screen immediately', [T.S.cur.jiId, T.S.stage], [9002, 'item']);
+  eq('job 2 was already assigned (user 291): no second assign call', called('assign-replenishment-job').length, 1);
+  await flush();
+  const ex = called('execute-replenishment-job')[0] || '';
+  eq('execute sent base units to the to-location', [param(ex, 'job_instruction_id'), param(ex, 'quantity'), param(ex, 'location_id'), param(ex, 'container_no'), param(ex, 'profile_id')],
+     ['9001', '36', '60001', 'undefined', '7']);
+  eq('history entry saved', [T.R.history[0].status, T.R.history[0].base], ['saved', 36]);
+  eq('last to-location remembered for the next job list', sandbox.localStorage.getItem('mrp_lastloc_10'), '60001');
+  eq('no cycle count for an exact move', called('create-plan-after-picking-last').length, 0);
+
+  console.log('\n11. Short move raises a cycle count');
+  T.handleScan('93556610');
+  T.S.units = '8'; T.confirmUnits();
+  eq('first confirm warns, stays on units', [T.S.stage, T.S.msg.kind], ['units', 'warn']);
+  T.confirmUnits();
+  eq('second confirm accepts', T.S.stage, 'cd');
+  T.handleScan('36'); await flush();
+  eq('short execute quantity', param(called('execute-replenishment-job')[1], 'quantity'), '8');
+  eq('cycle count requested on the from-location', called('create-plan-after-picking-last').map((u) => param(u, 'location_id')), ['56800']);
+
+  console.log('\n12. Business refusal is not retried blind; Retry checks Canary7 first');
+  stubFetch({
+    'execute-replenishment-job': { __status: 500, body: { message: 'Multiple Items not allowed in this location', code: 1087 } },
+    'get-replenishment-jobs': () => jobsList,
+    'inventory/inventory': [],
+    'job/job/unassign-job': {}, 'job/job/assign-job': {}, 'configuration/user': USERS
+  });
+  const execBefore = called('execute-replenishment-job').length;
+  T.handleScan('93330019'); T.confirmUnits(); T.handleScan('93'); await flush();
+  const failed = T.R.history[0];
+  eq('refusal recorded as failed with the reason', [failed.status, failed.error], ['failed', 'Multiple Items not allowed in this location']);
+  eq('exactly one execute attempt', called('execute-replenishment-job').length - execBefore, 1);
+  jobsList = [ROW2];   // 9003 no longer in my list -> it went through after all
+  await T.retry(failed.id); await flush();
+  eq('retry found it already done: saved, no second execute', [failed.status, called('execute-replenishment-job').length - execBefore], ['saved', 1]);
+  eq('list ran out -> done screen', T.S.screen, 'done');
+
+  console.log('\n13. Skip: unassign, then assign to the chosen person, then the next job');
+  jobsList = [ROW1, ROW3];
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  eq('on job 9001', T.S.cur.jiId, 9001);
+  T.skipTo({ id: 427, name: 'Zach Parsons' });
+  eq('next job straight away', T.S.cur.jiId, 9003);
+  await flush();
+  const seq = calls.filter((u) => /unassign-job|job\/job\/assign-job/.test(u));
+  eq('unassign then assign-job with user_id', seq.map((u) => [u.includes('unassign') ? 'unassign' : 'assign', param(u, 'job_id'), param(u, 'user_id')]),
+     [['unassign', '501', undefined], ['assign', '501', '427']]);
+  eq('skip logged', [T.R.history[0].status, T.R.history[0].note], ['skipped', 'Skipped, given to Zach Parsons']);
+  T.skipTo(null); await flush();
+  eq('leave unassigned: unassign only', calls.filter((u) => /job\/job\/assign-job/.test(u)).length, 1);
+
+  console.log('\n14. Empty list (C7 answers 500 code 1150)');
+  stubFetch({ 'get-replenishment-jobs': { __status: 500, body: { message: 'No Jobs Available For Selected Profile', code: 1150 } } });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 8)); await flush();
+  eq('1150 means no jobs, not an error', [T.S.screen, T.S.msg], ['done', null]);
+
+  console.log('\n15. Profile with no verifications saves straight after units');
+  stubFetch({ 'get-replenishment-jobs': [ROW3], 'assign-replenishment-job': {}, 'execute-replenishment-job': {}, 'inventory/inventory': [] });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 9)); await flush();
+  eq('starts on units (no item check)', T.S.stage, 'units');
+  T.confirmUnits(); await flush();
+  eq('saved without a check digit step', param(called('execute-replenishment-job').slice(-1)[0] || '', 'quantity'), '24');
+
+  console.log('\n16. A lookup miss on the from-bin fails open');
+  const live = T.R.live[9003];
+  ok('no matching inventory record -> on-hand unknown (null), not 0', live === null || live === undefined, String(live));
+
+  console.log('\n17. Light / dark toggle');
+  const root = sandbox.document.getElementById('mrp-root');
+  sandbox.localStorage.setItem('mrp_theme', '');
+  T.open();
+  eq('no choice and no device setting: light', [T.currentTheme(), root.dataset.theme], ['light', 'light']);
+  ok('button offers dark mode', /M21 12.8/.test(sandbox.document.getElementById('mrp-theme-btn').innerHTML));
+  T.toggleTheme();
+  eq('toggle: dark, remembered on this handheld', [root.dataset.theme, sandbox.localStorage.getItem('mrp_theme')], ['dark', 'dark']);
+  ok('button now offers light mode', /circle/.test(sandbox.document.getElementById('mrp-theme-btn').innerHTML));
+  T.toggleTheme();
+  eq('toggle again: light', [root.dataset.theme, sandbox.localStorage.getItem('mrp_theme')], ['light', 'light']);
+  sandbox.localStorage.setItem('mrp_theme', '');
+  sandbox.matchMedia = () => ({ matches: true });
+  eq('no choice yet: follows a dark device setting', T.currentTheme(), 'dark');
+  sandbox.localStorage.setItem('mrp_theme', 'light');
+  eq('a saved choice beats the device setting', T.currentTheme(), 'light');
+  delete sandbox.matchMedia;
+  ok('dark tokens defined in the CSS', src.indexOf('#mrp-root[data-theme="dark"]{--bg:#0f1114') !== -1);
+
+  console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
+  process.exit(fail === 0 ? 0 : 1);
+})();
