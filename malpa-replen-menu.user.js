@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.6.2
+// @version      1.7.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.6.2';
+  const VERSION = '1.7.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -289,6 +289,45 @@
       .sort((a, b) => String(a.name).localeCompare(String(b.name)));
   }
 
+  /**
+   * Jobs this handheld has already dealt with today, which a job list read while
+   * a save is landing (or before Canary7 catches up) can still show as open.
+   * Failed saves are not here: Canary7 refused them, so the job is still open.
+   * A skipped job comes back only if someone assigns it back to me.
+   */
+  function handledIds(history) {
+    const done = {}, skipped = {};
+    (Array.isArray(history) ? history : []).forEach(h => {
+      if (!h || h.jiId == null) return;
+      if (h.status === 'saved' || h.status === 'saving' || h.status === 'unknown') done[String(h.jiId)] = true;
+      else if (h.status === 'skipped') skipped[String(h.jiId)] = true;
+    });
+    return { done, skipped };
+  }
+
+  /** A job-list read -> my queue: open, not handled here, not someone else's. */
+  function queueFrom(rows, history, myUserId) {
+    const h = handledIds(history);
+    return (Array.isArray(rows) ? rows : []).map(normJob).filter(j => {
+      const id = String(j.jiId);
+      if (j.statusId === 3 || h.done[id]) return false;
+      const mine = myUserId != null && j.assignedTo != null && String(j.assignedTo) === String(myUserId);
+      if (myUserId != null && j.assignedTo != null && !mine) return false;   // someone else's now
+      if (h.skipped[id] && !mine) return false;
+      return true;
+    });
+  }
+
+  /** Is the job on screen still mine to do? 'ok' | 'done' | 'gone' (not in my list) | 'taken'. */
+  function jobVerdict(j, rows, myUserId) {
+    const row = (Array.isArray(rows) ? rows : []).find(r => r && String(r.id) === String(j.jiId));
+    if (!row) return 'gone';
+    const n = normJob(row);
+    if (n.statusId === 3) return 'done';
+    if (myUserId != null && n.assignedTo != null && String(n.assignedTo) !== String(myUserId)) return 'taken';
+    return 'ok';
+  }
+
   /** Partial, case-insensitive match on any word of name or username. */
   function filterUsers(list, q) {
     const s = String(q || '').trim().toLowerCase();
@@ -330,6 +369,8 @@
     users: null, usersPromise: null, usersError: null,
     userQuery: '', locQuery: '', locResults: null, locBusy: false,
     chain: Promise.resolve(),
+    syncChain: Promise.resolve(),   // job-list re-reads, one at a time
+    myUserId: null, userNames: {},  // from configuration/user: who 'me' is, and names for 'now assigned to X'
     history: [],
     open: false, hidden: false
   };
@@ -891,9 +932,11 @@
     const c = R.jobCache[profileId];
     if (!force && c && c.rows && Date.now() - c.at < JOBS_TTL) return c.rows;
     if (!force && c && c.promise) return c.promise;
-    const p = apiGet('inventory/replenishment-detail/get-replenishment-jobs', {
+    // Wait for saves and skips still on their way to Canary7: a list read before they
+    // land still shows those jobs open (1 Dec 2026: a just-saved job came back with 0 on hand).
+    const p = Promise.resolve(R.chain).catch(() => {}).then(() => apiGet('inventory/replenishment-detail/get-replenishment-jobs', {
       profile_id: profileId, location_id: startLocationId(), expand: JOB_EXPAND, 'per-page': 400, page: 1
-    }).then(rows => (Array.isArray(rows) ? rows : []))
+    })).then(rows => (Array.isArray(rows) ? rows : []))
       .catch(err => { if (Number(err.c7code) === 1150) return []; throw err; })
       .then(rows => { R.jobCache[profileId] = { at: Date.now(), rows }; return rows; })
       .finally(() => { if (R.jobCache[profileId]) delete R.jobCache[profileId].promise; });
@@ -910,7 +953,7 @@
   let _progTimer = null, _progSoon = null;
   function startProgressPolling() {
     if (_progTimer) return;
-    _progTimer = setInterval(() => { if (R.open) { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); } }, 30000);
+    _progTimer = setInterval(() => { if (R.open) { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); if (ourTabActive()) syncQueue(); } }, 30000);
   }
   function scheduleProgressRefresh() {
     clearTimeout(_progSoon);
@@ -939,7 +982,15 @@
     if (R.users) return Promise.resolve(R.users);
     if (R.usersPromise) return R.usersPromise;
     R.usersPromise = apiGet('configuration/user', { status: 1, 'per-page': 400, expand: 'roles', fields: 'id,name,username,status,roles' })
-      .then(rows => { R.users = receiversFrom(rows, myUsername()); R.usersError = null; return R.users; })
+      .then(rows => {
+        const me = String(myUsername() || '').toLowerCase();
+        (Array.isArray(rows) ? rows : []).forEach(u => {
+          if (!u || u.id == null) return;
+          R.userNames[String(u.id)] = u.name || u.username || ('user ' + u.id);
+          if (me && String(u.username || '').toLowerCase() === me) R.myUserId = u.id;
+        });
+        R.users = receiversFrom(rows, myUsername()); R.usersError = null; return R.users;
+      })
       .catch(e => { R.usersError = e.message; return null; })
       .finally(() => { R.usersPromise = null; });
     return R.usersPromise;
@@ -953,10 +1004,9 @@
     S.screen = 'loading'; S.loadingText = 'Loading your ' + p.name + ' jobs...'; render();
     try {
       const rows = await fetchJobs(p.id);
-      S.jobs = rows.map(normJob).filter(j => j.statusId !== 3);
+      S.jobs = queueFrom(rows, R.history, R.myUserId);
       S.idx = 0;
-      startJob();
-      fetchJobs(p.id, true).catch(() => {});   // refresh quietly; next list read is fresh
+      startJob();   // starts a fresh list read too, so a prefetched list is checked straight away
     } catch (e) {
       if (e.code === 'SESSION_EXPIRED') return;
       S.screen = 'profiles'; S.msg = { kind: 'err', text: 'Could not load jobs: ' + e.message }; sound.err(); render();
@@ -974,19 +1024,83 @@
     S.units = String(j.qty); S.shortOk = false; S.container = ''; S.msg = null;
     S.stage = S.flags.item ? 'item' : 'units';
     render();
-    if (!j.assignedTo) {
-      apiGet('inventory/replenishment-detail/assign-replenishment-job', { job_id: j.jobId })
-        .then(() => { j.assignedTo = 'me'; })
-        .catch(err => {
-          if (err.code === 'SESSION_EXPIRED' || S.cur !== j) return;
-          S.msg = { kind: 'warn', text: 'Could not assign this job to you (' + err.message + '). Someone may have taken it. Skip it if so.' };
-          render();
-        });
-    }
+    syncQueue();   // re-read the list (after any save in flight), then claim this job if it is still free
     refreshLive(j);
     if (S.to.id) loadToStock();
     const nxt = S.jobs[S.idx + 1];
     if (nxt && !nxt.to.isNew) fetchStock(nxt.to);
+  }
+
+  /**
+   * Keep the queue live. The list taken when the profile opened goes stale: jobs get
+   * done, reassigned by a supervisor, or newly assigned to me. Each re-read (when
+   * every job starts, and every 30s) merges into the queue, moves on if the job on
+   * screen is no longer mine, and only then claims it. Serialised: one read at a time.
+   */
+  function syncQueue() {
+    R.syncChain = R.syncChain.then(doSync).catch(err => console.warn(TAG, 'queue sync', err && err.message));
+    return R.syncChain;
+  }
+
+  async function doSync() {
+    const p = S.profile;
+    if (!p || (S.screen !== 'job' && S.screen !== 'done')) return;
+    let rows;
+    try { rows = await fetchJobs(p.id, true); } catch (_) { return; }   // offline: keep the queue we have
+    if (S.profile !== p) return;
+    if (S.screen === 'job' && S.cur && jobVerdict(S.cur, rows, R.myUserId) === 'gone') {
+      // Not in my list at all: read once more before taking a job off the operator.
+      try { rows = await fetchJobs(p.id, true); } catch (_) { return; }
+      if (S.profile !== p) return;
+    }
+    applyFresh(rows);
+  }
+
+  function queueSig(list) { return list.map(j => j.jiId).join(','); }
+
+  function applyFresh(rows) {
+    const fresh = queueFrom(rows, R.history, R.myUserId);
+    if (S.screen === 'done') {
+      if (fresh.length) { S.jobs = fresh; S.idx = 0; startJob(); toast(fresh.length + ' new job' + (fresh.length === 1 ? '' : 's') + ' for you.'); }
+      return;
+    }
+    const j = S.cur;
+    if (S.screen !== 'job' || !j) return;
+    const verdict = jobVerdict(j, rows, R.myUserId);
+    if (verdict !== 'ok') {
+      let who = null;
+      if (verdict === 'taken') { const r = rows.find(x => String(x.id) === String(j.jiId)); who = R.userNames[String(normJob(r).assignedTo)]; }
+      const what = j.itemCode + ' from ' + j.from.code;
+      const text = verdict === 'done' ? what + ' has already been done. Next job.'
+        : verdict === 'taken' ? what + ' is now assigned to ' + (who || 'someone else') + '. Next job.'
+        : what + ' is no longer yours (done, or given to someone else). Next job.';
+      S.jobs = fresh.filter(x => String(x.jiId) !== String(j.jiId)); S.idx = 0;
+      startJob();
+      S.msg = { kind: 'warn', text }; sound.warn(); render();
+      return;
+    }
+    const row = fresh.find(x => String(x.jiId) === String(j.jiId));
+    if (row) j.assignedTo = row.assignedTo;
+    const next = [j].concat(fresh.filter(x => String(x.jiId) !== String(j.jiId)));
+    const changed = queueSig(next) !== queueSig(S.jobs.slice(S.idx));
+    S.jobs = next; S.idx = 0;
+    if (changed) softRender();
+    claimCurrent();
+  }
+
+  /** Claim the job on screen if nobody holds it (checked against a fresh read first). */
+  function claimCurrent() {
+    const j = S.cur;
+    if (S.screen !== 'job' || !j || j.assignedTo != null || j.claiming) return;
+    j.claiming = true;
+    apiGet('inventory/replenishment-detail/assign-replenishment-job', { job_id: j.jobId })
+      .then(() => { j.assignedTo = R.myUserId != null ? R.myUserId : 'me'; })
+      .catch(err => {
+        if (err.code === 'SESSION_EXPIRED' || S.cur !== j) return;
+        S.msg = { kind: 'warn', text: 'Could not assign this job to you (' + err.message + '). Someone may have taken it. Skip it if so.' };
+        render();
+      })
+      .finally(() => { j.claiming = false; });
   }
 
   function refreshLive(j) {
@@ -1631,7 +1745,9 @@
       else if (S.screen === 'profiles') prefetchAllJobs();
       loadTeamProgress();
       loadTeamHistory();
+      loadUsers();   // who 'me' is, so a job reassigned to someone else is spotted
       startProgressPolling();
+      if (S.screen === 'job' || S.screen === 'done') syncQueue();
       // Moves saved while the proxy was unreachable: send them now (upsert, so re-sending is harmless).
       R.history.filter(x => !x.shared && x.status !== 'saving').forEach(shareHistory);
     } catch (err) { crash(err); }
@@ -1654,7 +1770,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, searchLocations,
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
     historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 

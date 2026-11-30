@@ -256,7 +256,7 @@ function row(o) {
 const ROW1 = row({ ji: 9001, job: 501, item: 'HB-BOT-750B', bc: '93104512', base: 36, factor: 12, uom: 'CTN', inv: 7001, oh: 48,
   from: 'A17-B11-S31', fromId: 56793, to: 'A3-B02-S11', toId: 60001, cd: '47' });
 const ROW2 = row({ ji: 9002, job: 502, item: 'LL-CANDLE-SM', bc: '93556610', base: 10, factor: 1, uom: 'EA', inv: 7002, oh: 40,
-  from: 'A12-B03-S21', fromId: 56800, to: 'A1-B04-S11', toId: 60002, cd: '36', user: 291 });
+  from: 'A12-B03-S21', fromId: 56800, to: 'A1-B04-S11', toId: 60002, cd: '36', user: 500 });
 const ROW3 = row({ ji: 9003, job: 503, item: 'EC-TOTE-NAT', bc: '93330019', base: 24, factor: 6, uom: 'INR', inv: 7003, oh: 30,
   from: 'A15-B24-S41', fromId: 56591, to: 'A2-B09-S21', toId: 60003, cd: '93' });
 const USERS = [
@@ -372,7 +372,7 @@ const USERS = [
   eq('wrong check digit stays put', [T.S.stage, T.S.msg.kind, T.S.cur.jiId], ['cd', 'err', 9001]);
   T.handleScan('47');
   eq('right check digit: next job on screen immediately', [T.S.cur.jiId, T.S.stage], [9002, 'item']);
-  eq('job 2 was already assigned (user 291): no second assign call', called('assign-replenishment-job').length, 1);
+  eq('job 2 was already assigned to me (user 500): no second assign call', called('assign-replenishment-job').length, 1);
   await flush();
   const ex = called('execute-replenishment-job')[0] || '';
   eq('execute sent base units to the to-location', [param(ex, 'job_instruction_id'), param(ex, 'quantity'), param(ex, 'location_id'), param(ex, 'container_no'), param(ex, 'profile_id')],
@@ -410,7 +410,7 @@ const USERS = [
 
   console.log('\n13. Skip: unassign, then assign to the chosen person, then the next job');
   jobsList = [ROW1, ROW3];
-  T.R.jobCache = {};
+  T.R.jobCache = {}; T.R.history = [];   // earlier sections saved these ids today
   T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
   eq('on job 9001', T.S.cur.jiId, 9001);
   T.skipTo({ id: 427, name: 'Zach Parsons' });
@@ -431,7 +431,7 @@ const USERS = [
 
   console.log('\n15. Profile with no verifications saves straight after units');
   stubFetch({ 'get-replenishment-jobs': [ROW3], 'assign-replenishment-job': {}, 'execute-replenishment-job': {}, 'inventory/inventory': [] });
-  T.R.jobCache = {};
+  T.R.jobCache = {}; T.R.history = [];
   T.selectProfile(T.S.profiles.find((p) => p.id === 9)); await flush();
   eq('starts on units (no item check)', T.S.stage, 'units');
   T.confirmUnits(); await flush();
@@ -691,6 +691,102 @@ const USERS = [
   eq('no selection: softRender runs straight away', ran, 1);
   sandbox._sel = undefined;
   eq('no getSelection support: treated as no selection', T.hasSelection(), false);
+
+  console.log('\n28. Live job queue: saves land first, reassignments and new jobs show up');
+  const R1 = { ji: 9001, job: 501, item: 'HB-BOT-750B', bc: '93104512', base: 36, factor: 12, uom: 'CTN', inv: 7001, oh: 48,
+    from: 'A17-B11-S31', fromId: 56793, to: 'A3-B02-S11', toId: 60001, cd: '47' };
+  const R3 = { ji: 9003, job: 503, item: 'EC-TOTE-NAT', bc: '93330019', base: 24, factor: 6, uom: 'INR', inv: 7003, oh: 30,
+    from: 'A15-B24-S41', fromId: 56591, to: 'A2-B09-S21', toId: 60003, cd: '93' };
+  const NEWJOB = row({ ji: 9010, job: 510, item: 'LL-CANDLE-LG', bc: '93556699', base: 4, factor: 1, uom: 'EA', inv: 7010, oh: 20,
+    from: 'A12-B04-S21', fromId: 56810, to: 'A1-B05-S11', toId: 60010, cd: '12', user: 500 });
+  const ids = (list) => list.map((j) => j.jiId);
+
+  // pure rules
+  const mixed = [ROW1, ROW2, row(Object.assign({}, R3, { status: 3 })), row(Object.assign({}, R3, { ji: 9004, job: 504, user: 291 }))];
+  eq('queue: drops closed, saved-here and someone else\'s', ids(T.queueFrom(mixed, [{ jiId: 9001, status: 'saved' }], 500)), [9002]);
+  eq('queue: my id unknown -> cannot tell whose, keeps assigned jobs', ids(T.queueFrom(mixed, [], null)), [9001, 9002, 9004]);
+  eq('queue: saving and unknown count as handled, failed does not',
+    ids(T.queueFrom([ROW1, ROW2], [{ jiId: 9001, status: 'unknown' }, { jiId: 9002, status: 'failed' }], 500)), [9002]);
+  eq('queue: skipped job stays out while unassigned', ids(T.queueFrom([ROW1], [{ jiId: 9001, status: 'skipped' }], 500)), []);
+  eq('queue: skipped job comes back if assigned back to me', ids(T.queueFrom([row(Object.assign({}, R1, { user: 500 }))], [{ jiId: 9001, status: 'skipped' }], 500)), [9001]);
+  const jv = T.normJob(ROW1);
+  eq('verdict ok', T.jobVerdict(jv, [ROW1], 500), 'ok');
+  eq('verdict done', T.jobVerdict(jv, [row(Object.assign({}, R1, { status: 3 }))], 500), 'done');
+  eq('verdict gone', T.jobVerdict(jv, [ROW3], 500), 'gone');
+  eq('verdict taken', T.jobVerdict(jv, [row(Object.assign({}, R1, { user: 291 }))], 500), 'taken');
+  eq('verdict: my id unknown -> not called taken', T.jobVerdict(jv, [row(Object.assign({}, R1, { user: 291 }))], null), 'ok');
+
+  // a list read waits for saves in flight
+  let liveList = [ROW1];
+  stubFetch({ 'get-replenishment-jobs': () => liveList, 'assign-replenishment-job': {}, 'execute-replenishment-job': {},
+    'configuration/user': USERS, 'inventory/inventory': [{ id: 7001, location_id: 56793, on_hand_quantity: 48 }],
+    'job/job/unassign-job': {}, 'job/job/assign-job': {} });
+  T.R.users = null; await T.loadUsers();
+  eq('my user id and names come from the user list', [T.R.myUserId, T.R.userNames['291']], [500, 'Douglas Ferreira']);
+  let release; T.R.chain = new Promise((r) => { release = r; });
+  const n0 = called('get-replenishment-jobs').length;
+  const fp = T.fetchJobs(7, true); await flush();
+  eq('list read waits while a save is in flight', called('get-replenishment-jobs').length - n0, 0);
+  release(); await fp; await flush();
+  ok('then reads once the save has landed', called('get-replenishment-jobs').length - n0 >= 1);
+  T.R.chain = Promise.resolve();
+
+  // Douglas, ARSBOHT: last job saved, Canary7's list still shows it open -> must not come back
+  T.R.history = []; T.R.jobCache = {}; liveList = [ROW1];
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  eq('on the only job', [T.S.screen, T.S.cur && T.S.cur.jiId], ['job', 9001]);
+  T.handleScan('93104512'); T.S.units = '3'; T.confirmUnits(); T.handleScan('47'); await flush();
+  eq('saved, list empty -> done screen', [T.R.history[0].status, T.S.screen], ['saved', 'done']);
+  const exIdx = calls.lastIndexOf(called('execute-replenishment-job').slice(-1)[0]);
+  T.R.jobCache = {}; T.selectProfile(T.S.profile); await flush();   // "Check again"
+  eq('Check again with a stale list: the saved job does not come back', T.S.screen, 'done');
+
+  // reassigned mid-queue, and a new job for me appears
+  T.R.history = []; T.R.jobCache = {}; liveList = [ROW1, ROW3, ROW2];
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.handleScan('93104512');
+  eq('working 9001, queue as loaded', [T.S.cur.jiId, T.S.stage, ids(T.S.jobs.slice(T.S.idx))], [9001, 'units', [9001, 9003, 9002]]);
+  liveList = [ROW1, row(Object.assign({}, R3, { user: 291 })), NEWJOB];   // 9003 given to Douglas, 9002 done elsewhere, 9010 new for me
+  await T.syncQueue(); await flush();
+  eq('queue follows Canary7, current job and step untouched', [T.S.cur.jiId, T.S.stage, ids(T.S.jobs.slice(T.S.idx))], [9001, 'units', [9001, 9010]]);
+
+  // the job on screen is given to someone else
+  liveList = [row(Object.assign({}, R1, { user: 291 })), NEWJOB];
+  await T.syncQueue(); await flush();
+  ok('current job taken: told who has it, moved to the next job',
+    T.S.cur.jiId === 9010 && T.S.stage === 'item' && /now assigned to Douglas Ferreira/.test(T.S.msg && T.S.msg.text), T.S.msg && T.S.msg.text);
+
+  // the job on screen vanishes from my list: confirmed with a second read before moving on
+  liveList = [ROW3];
+  const g0 = called('get-replenishment-jobs').length;
+  await T.syncQueue(); await flush();
+  ok('current job gone: two reads, then the next job', called('get-replenishment-jobs').length - g0 >= 2 && T.S.cur.jiId === 9003 && /no longer yours/.test(T.S.msg.text),
+    (called('get-replenishment-jobs').length - g0) + ' ' + (T.S.msg && T.S.msg.text));
+
+  // done screen picks up new work by itself
+  liveList = [];
+  T.R.jobCache = {}; T.selectProfile(T.S.profile); await flush();
+  eq('nothing left: done screen', T.S.screen, 'done');
+  liveList = [ROW3];
+  const a0 = called('assign-replenishment-job').length;
+  await T.syncQueue(); await flush();
+  eq('new job arrives: starts it and claims it', [T.S.screen, T.S.cur && T.S.cur.jiId, called('assign-replenishment-job').length - a0], ['job', 9003, 1]);
+
+  // never claim a job someone else took after my list was read
+  T.R.history = []; liveList = [row(Object.assign({}, R1, { user: 291 })), ROW3];
+  T.R.jobCache = { 7: { at: Date.now(), rows: [ROW1, ROW3] } };   // prefetched before Douglas took 9001
+  const c0 = called('assign-replenishment-job').slice();
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  const newAssigns = called('assign-replenishment-job').filter((u) => c0.indexOf(u) === -1 || true).slice(c0.length).map((u) => param(u, 'job_id'));
+  eq('stale prefetched job: not claimed, moved on to the next free one', [T.S.cur.jiId, newAssigns], [9003, ['503']]);
+
+  // one blank read (a blip) is not enough to take the job off the operator
+  await T.syncQueue(); await flush();
+  let reads = 0;
+  stubFetch({ 'get-replenishment-jobs': () => (reads++ === 0 ? [] : [ROW3]), 'assign-replenishment-job': {}, 'inventory/inventory': [], 'configuration/user': USERS });
+  T.S.msg = null;
+  await T.syncQueue(); await flush();
+  eq('one empty read then the job is back: stays on it, no warning', [T.S.cur.jiId, T.S.msg], [9003, null]);
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
