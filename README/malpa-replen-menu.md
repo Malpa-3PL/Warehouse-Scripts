@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.4.1.
+Version 1.5.0.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -28,12 +28,13 @@ On the job screen:
 | **% bar** (top bar) | Progress for the **selected profile only**: done today / (done today + open), e.g. "90/191 today · Replenishment Profile 47%". Tap it to open your next jobs, five rows tall with its own scroll. |
 | **Scan row** (bottom) | One slim field docked above Exit / Skip, always on screen. It never opens the keyboard by itself, so the job stays visible; tap the field if you need to type. |
 | **Pencil** beside the to-location | Change the to-location. The bin field opens in the bottom dock (not over the screen), so the job stays visible; scan the bin or type part of its code (`%` is a wildcard) and pick from the list. |
-| **NEW to-location** | When Canary7's locating rule says `NEW` (the item has no home), the to-location starts empty and, after units, the dock asks for a bin. Scan the bin's label (or pick it from the typed list), then **scan its check digit** as usual: choosing a bin never replaces the check digit. |
+| **NEW to-location** | When Canary7's locating rule says `NEW` (the item has no home), the to-location shows **NEW** and the job runs as normal: item, units, then the dock asks for the location you put it in. Scan the bin's label (or pick it from the typed list), then **scan its check digit** as usual: choosing a bin never replaces the check digit. |
 | **To-location contents** | Every SKU already in that bin and its quantity in EA. The job's item is marked "This item". |
 | **Skip job** | Takes the job off you, asks who should get it (everyone with the Receiver role, search as you type), then starts your next job. **Leave unassigned** puts it back in the pool. |
 | **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
 | **Malpa Replen tab** | Tap another Canary7 tab to switch away and the job waits. Tap the Malpa Replen tab (or the sidebar item) to come back to the same job. The **x** on the tab (or Esc) closes it; nothing is unassigned, and reopening resumes the same job. |
-| **History** | Today's moves on this handheld: Saving, Saved, Failed, Check, Skipped. |
+| **History** | Today's moves, with **Mine** and **Everyone** tabs: Saving, Saved, Failed, Check, Skipped. Every finished move is sent to Supabase (`replen.moves`) through canary7-proxy `POST /replen-history`, so history survives a cleared browser and operators see each other's moves. This handheld keeps its own copy too, and resends anything the proxy missed. |
+| **Orange units** | When the units entered differ from the job (e.g. 12 against a job of 11), the entered amount shows in orange beside the job quantity. |
 | **Sun / moon** (top bar) | Switches between light and dark mode. The choice is remembered on that handheld; until someone chooses, it follows the device's own setting. Dark uses the Malpa Portal's dark palette. |
 
 ---
@@ -90,7 +91,7 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED` (127 at 1.4.1). The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (139 at 1.5.0). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
 reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab
@@ -110,9 +111,9 @@ or Tampermonkey will not update the handhelds.
   to go". The route should return `{ ok: true, profiles: { "7": { done, open }, ... } }`. Source:
   Metabase db 3, `replenishment_detail` (status 1/2 open, 3 closed) joined to `job.job_type_id`
   and `replenishment_profile_job_type`, for jobs created today in that warehouse.
-- **History is per handheld.** It is kept in `localStorage` for the signed-in user and today's
-  date. A Metabase-backed history (instructions with status 3, `updated_by` = the operator) would
-  follow the operator across devices; it belongs on the same proxy.
+- **Shared history needs the Supabase setup.** Run `canary7-proxy/sql/replen-history.sql` (Virtual-Machine
+  repo) and put the `replen_writer` DSN on the VM. Until then the proxy spools moves to disk and the
+  Everyone tab says shared history is unavailable; each handheld still keeps its own.
 - **Labour tracking.** Canary7's screen calls `startInstructionActivity` for shift users. This
   screen doesn't yet.
 - **Exit and Skip unassign the job.** Jobs are often pre-assigned to an operator when the replen
