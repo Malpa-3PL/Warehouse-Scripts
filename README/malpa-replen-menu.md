@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.2.0.
+Version 1.3.0.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -25,7 +25,8 @@ On the job screen:
 
 | Control | What it does |
 |---|---|
-| **% bar** (top) | Progress. Tap it to open your next jobs, five rows tall with its own scroll. |
+| **% bar** (top bar) | Progress for the **selected profile only**: done today / (done today + open), e.g. "90/191 today · Replenishment Profile 47%". Tap it to open your next jobs, five rows tall with its own scroll. |
+| **Scan row** (bottom) | One slim field docked above Exit / Skip, always on screen. It never opens the keyboard by itself, so the job stays visible; tap the field if you need to type. |
 | **Pencil** beside the to-location | Change the to-location: scan or type a bin (`%` is a wildcard). |
 | **To-location contents** | Every SKU already in that bin and its quantity in EA. The job's item is marked "This item". |
 | **Skip job** | Takes the job off you, asks who should get it (everyone with the Receiver role, search as you type), then starts your next job. **Leave unassigned** puts it back in the pool. |
@@ -88,7 +89,7 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED` (104 at 1.2.0). The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (112 at 1.3.0). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
 reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab

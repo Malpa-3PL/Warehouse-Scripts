@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.2.1
+// @version      1.3.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.2.1';
+  const VERSION = '1.3.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -376,13 +376,17 @@
 #mrp-root button{font:inherit;color:inherit;cursor:pointer;}
 #mrp-root button:focus-visible,#mrp-root input:focus-visible{outline:2px solid var(--focus);outline-offset:2px;}
 #mrp-root .mrp-mono{font-family:var(--mono);font-variant-numeric:tabular-nums;}
-.mrp-bar{display:flex;align-items:center;gap:10px;padding:8px 10px;background:var(--surface);border-bottom:1px solid var(--border);}
+.mrp-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--surface);border-bottom:1px solid var(--border);flex-shrink:0;}
+.mrp-head{flex:1;min-width:0;}
 .mrp-close{width:36px;height:36px;border:1px solid var(--border);border-radius:6px;background:var(--subtle);font-size:20px;line-height:1;}
-.mrp-title{flex:1;min-width:0;font-weight:600;font-size:15px;}
+.mrp-title{min-width:0;font-weight:600;font-size:15px;}
 .mrp-title small{display:block;font-weight:400;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.mrp-hist-btn{border:1px solid var(--border);background:var(--subtle);border-radius:999px;padding:5px 10px;font-size:12px;font-weight:500;display:flex;gap:6px;align-items:center;}
+.mrp-hist-btn{flex-shrink:0;border:1px solid var(--border);background:var(--subtle);border-radius:999px;padding:4px 8px;font-size:12px;font-weight:500;display:flex;gap:6px;align-items:center;}
 .mrp-hist-btn b{background:var(--brand-subtle);color:var(--brand-on-subtle);border-radius:999px;padding:0 6px;font-size:11px;}
-.mrp-body{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:10px;min-height:0;}
+.mrp-body{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px;min-height:0;overscroll-behavior:contain;}
+/* A fixed-height flex column shrinks its children to fit - the job card (overflow:hidden) was squashed
+   until the to-location vanished. Children keep their size; the body scrolls instead. */
+.mrp-body>*{flex-shrink:0;}
 .mrp-label{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:2px 2px 0;}
 .mrp-profile{width:100%;text-align:left;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px;display:grid;gap:8px;}
 .mrp-profile:active{background:var(--hover);}
@@ -394,8 +398,11 @@
 .mrp-barline i{display:block;height:100%;background:var(--brand);border-radius:inherit;transition:width .4s;}
 .mrp-meta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);}
 .mrp-meta b{color:var(--text);}
-.mrp-strip{width:100%;text-align:left;border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:8px 10px;display:grid;gap:6px;}
-.mrp-strip .mrp-lbl{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);gap:8px;}
+.mrp-strip{width:100%;min-width:0;text-align:left;border:0;background:none;padding:2px 0;display:grid;grid-template-columns:minmax(0,1fr);gap:4px;}
+.mrp-strip .mrp-lbl{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);gap:6px;min-width:0;}
+.mrp-lbl-t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.mrp-lbl-r{flex-shrink:0;white-space:nowrap;}
+.mrp-strip .mrp-barline{height:6px;}
 .mrp-strip .mrp-lbl b{color:var(--text);}
 .mrp-chev{display:inline-block;width:8px;height:8px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg) translateY(-2px);margin-left:6px;}
 .mrp-strip[aria-expanded="true"] .mrp-chev{transform:rotate(-135deg) translateY(-2px);}
@@ -409,25 +416,25 @@
 .mrp-qmain small{display:block;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .mrp-qqty{font-family:var(--mono);font-size:13px;font-weight:500;white-space:nowrap;}
 .mrp-job{background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden;box-shadow:0 1px 2px rgb(20 21 63/.06),0 8px 24px -12px rgb(20 21 63/.18);}
-.mrp-leg{padding:10px 12px;display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:2px 10px;align-items:center;}
+.mrp-leg{padding:6px 10px;display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:2px 10px;align-items:center;}
 .mrp-k{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);grid-row:span 2;}
-.mrp-loc{font-family:var(--mono);font-size:22px;font-weight:500;overflow-wrap:anywhere;}
+.mrp-loc{font-family:var(--mono);font-size:20px;font-weight:500;overflow-wrap:anywhere;}
 .mrp-oh{font-family:var(--mono);font-size:12px;color:var(--muted);text-align:right;grid-row:span 2;}
 .mrp-sub{font-size:12px;color:var(--muted);}
 .mrp-changed{font:600 11px var(--font);color:var(--warn-fg);background:var(--warn-bg);border-radius:999px;padding:1px 6px;margin-left:6px;vertical-align:middle;}
-.mrp-item{padding:12px;background:var(--subtle);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:grid;gap:6px;}
+.mrp-item{padding:8px 10px;background:var(--subtle);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:grid;gap:3px;}
 .mrp-item.mrp-active{background:var(--brand-subtle);border-color:var(--brand);}
 .mrp-code{font-family:var(--mono);font-size:15px;font-weight:500;}
 .mrp-code.mrp-done::after{content:" \\2713";color:var(--ok-fg);}
 .mrp-desc{font-size:13px;color:var(--muted);}
 .mrp-qty{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;}
-.mrp-qty .mrp-big{font-size:28px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;}
+.mrp-qty .mrp-big{font-size:24px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;}
 .mrp-qty .mrp-uom{font-weight:600;}
 .mrp-qty .mrp-base{font-family:var(--mono);font-size:12px;color:var(--muted);}
 .mrp-to.mrp-active{background:var(--brand-subtle);}
 .mrp-icon{grid-row:span 2;width:40px;height:40px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);display:grid;place-items:center;}
-.mrp-stock{margin:0 12px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface);overflow:hidden;}
-.mrp-srow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 10px;}
+.mrp-stock{margin:0 10px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);max-height:118px;overflow-y:auto;overscroll-behavior:contain;}
+.mrp-srow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 10px;}
 .mrp-srow+.mrp-srow{border-top:1px solid var(--border);}
 .mrp-srow.mrp-this{background:var(--ok-bg);}
 .mrp-sitem{min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;}
@@ -437,28 +444,28 @@
 .mrp-sqty{font-family:var(--mono);font-weight:500;white-space:nowrap;}
 .mrp-sqty small{font-size:11px;color:var(--muted);}
 .mrp-sempty{padding:8px 10px;font-size:12px;color:var(--muted);}
-.mrp-steps{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:6px;}
-.mrp-step{font-size:11px;font-weight:600;text-align:center;padding:6px 4px;border-radius:6px;background:var(--sunken);color:var(--muted);}
-.mrp-step.mrp-on{background:var(--brand);color:var(--on-brand);}
-.mrp-step.mrp-ok{background:var(--ok-bg);color:var(--ok-fg);}
-.mrp-banner{border-radius:6px;padding:10px 12px;font-size:13px;}
+.mrp-banner{border-radius:6px;padding:8px 10px;font-size:13px;}
+.mrp-dock{flex-shrink:0;display:grid;gap:6px;padding:6px 8px;background:var(--surface);border-top:1px solid var(--border);}
+.mrp-dlabel{font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.mrp-slim .mrp-input{height:36px;font-size:14px;padding:0 10px;}
+.mrp-slim .mrp-btn{height:36px;padding:0 12px;font-size:13px;}
+.mrp-slim .mrp-input::placeholder{font-family:var(--font);color:var(--muted);}
 .mrp-banner.err{background:var(--crit-bg);color:var(--crit-fg);}
 .mrp-banner.warn{background:var(--warn-bg);color:var(--warn-fg);}
 .mrp-banner.ok{background:var(--ok-bg);color:var(--ok-fg);}
 .mrp-banner.info{background:var(--info-bg);color:var(--info-fg);}
-.mrp-action{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px;display:grid;gap:8px;}
-.mrp-action label{font-size:13px;font-weight:600;}
 .mrp-scanrow{display:flex;gap:8px;}
 .mrp-input{flex:1;min-width:0;height:44px;border:1px solid var(--border-strong);border-radius:6px;background:var(--subtle);color:var(--text);font:500 16px var(--mono);padding:0 12px;}
 .mrp-input:focus{border-color:var(--focus);outline:none;box-shadow:0 0 0 3px rgb(79 124 255/.2);}
 .mrp-btn{height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);font-weight:600;}
 .mrp-btn.mrp-primary{background:var(--brand);border-color:var(--brand);color:var(--on-brand);}
 .mrp-btn.mrp-ghost{border-color:transparent;background:none;color:var(--muted);font-weight:500;}
-.mrp-stepper{display:grid;grid-template-columns:52px minmax(0,1fr) 52px;gap:8px;}
-.mrp-stepper button{height:52px;font-size:22px;font-weight:600;border-radius:6px;border:1px solid var(--border-strong);background:var(--subtle);}
-.mrp-stepper input{height:52px;text-align:center;font:700 24px var(--mono);border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);color:var(--text);min-width:0;}
-.mrp-foot{display:flex;justify-content:space-between;gap:8px;padding:8px 10px 10px;border-top:1px solid var(--border);background:var(--bg);}
-.mrp-foot .mrp-btn{min-width:120px;}
+.mrp-stepper{display:grid;grid-template-columns:44px minmax(0,1fr) 44px auto;gap:6px;}
+.mrp-stepper button{height:44px;font-size:22px;font-weight:600;border-radius:6px;border:1px solid var(--border-strong);background:var(--subtle);}
+.mrp-stepper input{height:44px;text-align:center;font:700 22px var(--mono);border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);color:var(--text);min-width:0;}
+.mrp-stepper .mrp-btn{font-size:15px;padding:0 12px;border-color:var(--brand);}
+.mrp-foot{display:flex;justify-content:space-between;gap:8px;padding:6px 8px 8px;background:var(--surface);flex-shrink:0;}
+.mrp-foot .mrp-btn{min-width:110px;height:40px;}
 .mrp-scrim{position:absolute;inset:0;background:rgb(20 21 63/.35);z-index:5;}
 .mrp-sheet{position:absolute;left:0;right:0;bottom:0;background:var(--surface);border-radius:14px 14px 0 0;padding:14px;display:flex;flex-direction:column;gap:8px;z-index:6;max-height:85%;box-shadow:0 -8px 30px rgb(20 21 63/.25);}
 .mrp-sheet h2{font-size:15px;margin:0;}
@@ -466,7 +473,7 @@
 .mrp-opt{text-align:left;border:1px solid var(--border);background:var(--subtle);border-radius:6px;padding:10px 12px;display:grid;gap:2px;}
 .mrp-opt b{font-size:14px;}
 .mrp-opt span{font-size:12px;color:var(--muted);}
-.mrp-hist{position:absolute;top:54px;left:8px;right:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 16px 40px -16px rgb(20 21 63/.35);z-index:4;max-height:70%;display:flex;flex-direction:column;}
+.mrp-hist{position:absolute;top:48px;left:8px;right:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 16px 40px -16px rgb(20 21 63/.35);z-index:4;max-height:70%;display:flex;flex-direction:column;}
 .mrp-hist header{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px;}
 .mrp-hist .mrp-hlist{overflow-y:auto;}
 .mrp-hrow{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:2px 10px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12px;align-items:center;}
@@ -636,10 +643,11 @@
     root.id = 'mrp-root';
     root.innerHTML =
       '<div class="mrp-bar">' +
-      '<div class="mrp-title" id="mrp-title">Malpa Replen</div>' +
-      '<button class="mrp-theme" data-act="theme" id="mrp-theme-btn"></button>' +
-      '<button class="mrp-hist-btn" data-act="hist" id="mrp-hist-btn" aria-expanded="false">History <b id="mrp-hist-count">0</b></button></div>' +
+      '<div class="mrp-head" id="mrp-title">Malpa Replen</div>' +
+      '<button class="mrp-hist-btn" data-act="hist" id="mrp-hist-btn" aria-expanded="false">History <b id="mrp-hist-count">0</b></button>' +
+      '<button class="mrp-theme" data-act="theme" id="mrp-theme-btn"></button></div>' +
       '<div class="mrp-body" id="mrp-body"></div>' +
+      '<div class="mrp-dock" id="mrp-dock" hidden></div>' +
       '<div class="mrp-foot" id="mrp-foot" hidden></div>' +
       '<div class="mrp-hist" id="mrp-hist" hidden></div>' +
       '<div id="mrp-overlay"></div>' +
@@ -648,8 +656,9 @@
     root.addEventListener('click', onClick);
     root.addEventListener('keydown', onKey);
     root.addEventListener('input', onInput);
+    root.addEventListener('pointerdown', onFieldTap);
 
-    const bar = document.querySelector('ul.nav.nav-tabs[role="tablist"]');
+    const bar =document.querySelector('ul.nav.nav-tabs[role="tablist"]');
     const content = document.querySelector('div.tab-content');
     if (bar && content) {
       T7.mode = 'tab'; T7.bar = bar; T7.content = content;
@@ -1051,10 +1060,10 @@
     const root = document.getElementById('mrp-root');
     if (!root || root.hidden) return;
     const title = document.getElementById('mrp-title');
-    title.innerHTML = 'Malpa Replen<small>' + esc(S.profile ? S.profile.name : 'Pick a profile') + '</small>';
+    title.innerHTML = headHtml();
     document.getElementById('mrp-hist-count').textContent = R.history.filter(h => h.status === 'saved').length;
     document.getElementById('mrp-hist-btn').setAttribute('aria-expanded', String(S.histOpen));
-    renderBody(); renderFoot(); renderHistory(); renderOverlay();
+    renderBody(); renderDock(); renderFoot(); renderHistory(); renderOverlay();
     focusLater();
   }
 
@@ -1090,16 +1099,69 @@
     renderJob(b);
   }
 
-  function renderJob(b) {
-    const j = S.cur, p = S.profile;
-    const stages = ['item', 'units', 'lp', 'cd'].filter(s => (s === 'item' && S.flags.item) || s === 'units' || (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd));
-    const si = stages.indexOf(S.stage);
-    const names = { item: 'Item', units: 'Units', lp: 'Container', cd: 'Check digit' };
-    const left = S.jobs.length - S.idx - 1;
+  function jobStages() {
+    return ['item', 'units', 'lp', 'cd'].filter(s => (s === 'item' && S.flags.item) || s === 'units' || (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd));
+  }
+
+  /** Progress lives in the top bar on the job screen (no separate strip: the TC51 has ~480px for us). */
+  function headHtml() {
+    if (S.screen !== 'job' || !S.cur) {
+      return '<div class="mrp-title">Malpa Replen<small>' + esc(S.profile ? S.profile.name : 'Pick a profile') + '</small></div>';
+    }
+    const p = S.profile, left = S.jobs.length - S.idx - 1;
     const t = S.teamProgress && S.teamProgress[String(p.id)];
     const v = t ? pct(t.done, t.open) : pct(S.doneThisRun, S.jobs.length - S.idx);
-    const label = t ? '<span>' + esc(p.name) + ' &middot; <b>' + t.done + '</b> of <b>' + (t.done + t.open) + '</b> done today</span>'
-                    : '<span>Your list &middot; <b>' + S.doneThisRun + '</b> done, <b>' + (S.jobs.length - S.idx) + '</b> to go</span>';
+    // Always this profile only: the team figure is per profile (canary7-proxy /replen-progress,
+    // keyed by profile id); the fallback is this operator's list on this profile.
+    // Count first, so on a narrow screen it is the profile name that gets an ellipsis, never the numbers.
+    const label = t ? '<b>' + t.done + '</b>/<b>' + (t.done + t.open) + '</b> today &middot; ' + esc(p.name)
+                    : '<b>' + S.doneThisRun + '</b> done, <b>' + (S.jobs.length - S.idx) + '</b> left &middot; ' + esc(p.name);
+    return '<button class="mrp-strip" data-act="queue" aria-expanded="' + S.queueOpen + '" aria-label="' + (S.queueOpen ? 'Hide' : 'Show') + ' your next ' + left + ' jobs">' +
+      '<div class="mrp-lbl"><span class="mrp-lbl-t">' + label + '</span><span class="mrp-lbl-r"><b>' + v + '%</b><span class="mrp-chev"></span></span></div>' +
+      '<div class="mrp-barline"><i style="width:' + v + '%"></i></div></button>';
+  }
+
+  /** The scan / units field, docked above Exit and Skip so it is always on screen. */
+  function renderDock() {
+    const d = document.getElementById('mrp-dock');
+    if (!d) return;
+    if (S.screen !== 'job' || !S.cur) { d.hidden = true; d.innerHTML = ''; return; }
+    d.hidden = false;
+    const j = S.cur, stages = jobStages(), si = stages.indexOf(S.stage);
+    const step = stages.length > 1 ? 'Step ' + (si + 1) + ' of ' + stages.length + ' &middot; ' : '';
+    // inputmode="none": a scan or programmatic focus never opens the keyboard.
+    // Tapping the field switches it to data-kb (onFieldTap) so typing still works.
+    // A scan is one slim row: the field only has to catch the scanner, so there is no label line.
+    const scanField = (ph, aria) => '<div class="mrp-scanrow mrp-slim"><input id="mrp-scan" class="mrp-input" inputmode="none" data-kb="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="' + ph + '" aria-label="' + aria + '">' +
+      '<button class="mrp-btn" data-act="enter">Enter</button></div>';
+    let html;
+    if (S.stage === 'item') html = scanField(step + 'Scan item', 'Scan the item');
+    else if (S.stage === 'units') {
+      html = '<div class="mrp-dlabel">' + step + 'Units to move (' + esc(j.uom) + ')</div>' +
+        '<div class="mrp-stepper"><button data-act="minus" aria-label="One less">&minus;</button>' +
+        '<input id="mrp-units" inputmode="none" data-kb="numeric" autocomplete="off" value="' + esc(S.units) + '" aria-label="Units">' +
+        '<button data-act="plus" aria-label="One more">+</button>' +
+        '<button class="mrp-btn mrp-primary" data-act="confirm" id="mrp-confirm">Confirm ' + esc(S.units) + '</button></div>';
+    }
+    else if (S.stage === 'lp') html = scanField(step + 'Scan container', 'Scan the container for ' + esc(S.to.code));
+    else html = scanField(step + 'Scan check digit', 'Scan the check digit at ' + esc(S.to.code));
+    d.innerHTML = banner() + html;
+  }
+
+  // A tap on a docked field is the operator asking to type: allow the keyboard.
+  function onFieldTap(e) {
+    const el = e.target;
+    if (!el || el.tagName !== 'INPUT' || !el.dataset || !el.dataset.kb) return;
+    if (el.getAttribute('inputmode') === el.dataset.kb) return;
+    el.setAttribute('inputmode', el.dataset.kb);
+    // Already focused (we focus it for the scanner): re-focus so Android shows the keyboard now.
+    if (document.activeElement === el) { el.blur(); setTimeout(() => el.focus(), 0); }
+  }
+
+  function renderJob(b) {
+    const j = S.cur;
+    const stages = jobStages();
+    const si = stages.indexOf(S.stage);
     const oh = onHandFor(j);
     const stock = S.to.stock;
     const stockHtml = stock === undefined ? '<div class="mrp-stock"><div class="mrp-sempty">Loading bin contents...</div></div>'
@@ -1109,22 +1171,13 @@
           (s.itemCode === j.itemCode ? '<em>This item</em>' : '') + '<small>' + esc(s.desc) + '</small></div><div class="mrp-sqty">' + s.qty + ' <small>EA</small></div></div>').join('') + '</div>';
     const stockSum = Array.isArray(stock) ? (stock.length ? stock.length + (stock.length === 1 ? ' SKU, ' : ' SKUs, ') + stock.reduce((a, s) => a + s.qty, 0) + ' EA' : 'empty') : '...';
 
-    let action = '';
-    if (S.stage === 'item') action = '<label for="mrp-scan">Scan the item</label><div class="mrp-scanrow"><input id="mrp-scan" class="mrp-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Item barcode"><button class="mrp-btn" data-act="enter">Enter</button></div>';
-    else if (S.stage === 'units') action = '<label for="mrp-units">Units to move (' + esc(j.uom) + ')</label><div class="mrp-stepper"><button data-act="minus" aria-label="One less">&minus;</button>' +
-      '<input id="mrp-units" inputmode="numeric" autocomplete="off" value="' + esc(S.units) + '"><button data-act="plus" aria-label="One more">+</button></div>' +
-      '<button class="mrp-btn mrp-primary" data-act="confirm" id="mrp-confirm">Confirm ' + esc(S.units) + ' ' + esc(j.uom) + '</button>';
-    else if (S.stage === 'lp') action = '<label for="mrp-scan">Scan the container for ' + esc(S.to.code) + '</label><div class="mrp-scanrow"><input id="mrp-scan" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Container number"><button class="mrp-btn" data-act="enter">Enter</button></div>';
-    else action = '<label for="mrp-scan">Scan the check digit at <span class="mrp-mono">' + esc(S.to.code) + '</span></label><div class="mrp-scanrow"><input id="mrp-scan" class="mrp-input" autocomplete="off" spellcheck="false" placeholder="Check digit"><button class="mrp-btn" data-act="enter">Enter</button></div>' +
-      '<div class="mrp-hint">A correct scan saves the move and opens the next job.</div>';
-
     const oldQ = document.getElementById('mrp-queue');
-    const qScroll = oldQ && b.dataset.ji === String(j.jiId) ? oldQ.scrollTop : 0;
+    const sameJob = b.dataset.ji === String(j.jiId);
+    const qScroll = oldQ && sameJob ? oldQ.scrollTop : 0;
+    const bScroll = sameJob ? b.scrollTop : 0;   // a background save must not jump the card back to the top
     b.dataset.ji = String(j.jiId);
 
     b.innerHTML =
-      '<button class="mrp-strip" data-act="queue" aria-expanded="' + S.queueOpen + '"><div class="mrp-lbl">' + label + '<span><b>' + v + '%</b><span class="mrp-chev"></span></span></div>' +
-        '<div class="mrp-barline"><i style="width:' + v + '%"></i></div><div class="mrp-hint">' + (S.queueOpen ? 'Hide' : 'Show') + ' your next jobs (' + left + ')</div></button>' +
       (S.queueOpen ? queueHtml() : '') +
       '<div class="mrp-job">' +
         '<div class="mrp-leg"><div class="mrp-k">From</div><div class="mrp-loc">' + esc(j.from.code) + '</div><div class="mrp-oh">' + (oh != null ? '(' + oh + ' EA)' : '') + '</div>' +
@@ -1135,12 +1188,10 @@
         '<div class="mrp-to' + (S.stage === 'cd' || S.stage === 'lp' ? ' mrp-active' : '') + '"><div class="mrp-leg"><div class="mrp-k">To</div><div class="mrp-loc">' + esc(S.to.code) +
           (S.toChanged ? '<span class="mrp-changed">Changed</span>' : '') + '</div><button class="mrp-icon" data-act="changeLoc" aria-label="Change to-location">' + PENCIL + '</button>' +
           '<div class="mrp-sub">In this bin now: ' + esc(stockSum) + '</div></div>' + stockHtml + '</div>' +
-      '</div>' +
-      '<div class="mrp-steps">' + stages.map((s, i) => '<div class="mrp-step' + (i < si ? ' mrp-ok' : i === si ? ' mrp-on' : '') + '">' + (i + 1) + ' ' + names[s] + '</div>').join('') + '</div>' +
-      banner() +
-      '<div class="mrp-action">' + action + '</div>';
+      '</div>';
     const q = document.getElementById('mrp-queue');
     if (q && qScroll) q.scrollTop = qScroll;
+    if (bScroll) b.scrollTop = bScroll;
   }
 
   function queueHtml() {
@@ -1266,7 +1317,7 @@
     if (id === 'mrp-units') {
       R.unitsRaw = e.target.value;
       S.units = e.target.value.replace(/[^0-9]/g, ''); S.shortOk = false;
-      const c = document.getElementById('mrp-confirm'); if (c && S.cur) c.textContent = 'Confirm ' + S.units + ' ' + S.cur.uom;
+      const c = document.getElementById('mrp-confirm'); if (c && S.cur) c.textContent = 'Confirm ' + S.units;
     } else if (id === 'mrp-usearch') {
       // Partial match as you type - re-render only the list so the field keeps focus and caret.
       R.userQuery = e.target.value;

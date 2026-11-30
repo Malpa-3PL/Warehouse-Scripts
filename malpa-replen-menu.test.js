@@ -507,6 +507,26 @@ const USERS = [
   ok('icon is the forklift PNG and the label reads Malpa Replen', /<img[^>]*src="data:image\/png;base64,/.test(navA.innerHTML) && /mrp-nav-label">Malpa Replen/.test(navA.innerHTML));
   ok('coral 17px semibold, like Malpa Pick', src.indexOf('#mrp-nav{display:flex !important') !== -1 && src.indexOf('color:#f5836a !important') !== -1 && src.indexOf('#mrp-nav .mrp-nav-label{font-size:17px;font-weight:600;}') !== -1);
 
+  console.log('\n20. TC51 layout');
+  stubFetch({ 'get-replenishment-jobs': [ROW1, ROW3], 'assign-replenishment-job': {}, 'inventory/inventory': [] });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.S.teamProgress = { '7': { done: 90, open: 101 } };
+  T.open();
+  const handle = sandbox.document.getElementById('mrp-title');
+  ok('progress names the selected profile only', /<b>90<\/b>\/<b>191<\/b> today &middot; Replenishment Profile/.test(handle.innerHTML), handle.innerHTML.slice(0, 160));
+  ok('no separate progress strip in the job body', !/mrp-strip/.test(sandbox.document.getElementById('mrp-body').innerHTML));
+  const dock = sandbox.document.getElementById('mrp-dock');
+  ok('scan field is docked outside the scrolling body', /id="mrp-scan"/.test(dock.innerHTML) && !/id="mrp-scan"/.test(sandbox.document.getElementById('mrp-body').innerHTML));
+  ok('scan field is one slim row with no label line', /mrp-scanrow mrp-slim/.test(dock.innerHTML) && !/mrp-dlabel/.test(dock.innerHTML));
+  ok('scan field never opens the keyboard by itself (inputmode none, keyboard on tap)', /id="mrp-scan"[^>]*inputmode="none" data-kb="text"/.test(dock.innerHTML));
+  ok('job body children do not shrink (the squashed-card bug)', src.indexOf('.mrp-body>*{flex-shrink:0;}') !== -1);
+  T.handleScan('93104512');
+  ok('units field also keyboard-on-tap only', /id="mrp-units"[^>]*inputmode="none" data-kb="numeric"/.test(dock.innerHTML));
+  T.S.teamProgress = null;
+  T.open();
+  ok('fallback label is still this profile only', /<b>\d+<\/b> done, <b>\d+<\/b> left &middot; Replenishment Profile/.test(handle.innerHTML), handle.innerHTML.slice(0, 160));
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })();
