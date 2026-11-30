@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.5.0.
+Version 1.6.0.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -31,6 +31,7 @@ On the job screen:
 | **NEW to-location** | When Canary7's locating rule says `NEW` (the item has no home), the to-location shows **NEW** and the job runs as normal: item, units, then the dock asks for the location you put it in. Scan the bin's label (or pick it from the typed list), then **scan its check digit** as usual: choosing a bin never replaces the check digit. |
 | **To-location contents** | Every SKU already in that bin and its quantity in EA. The job's item is marked "This item". |
 | **Skip job** | Takes the job off you, asks who should get it (everyone with the Receiver role, search as you type), then starts your next job. **Leave unassigned** puts it back in the pool. |
+| **Back** | Steps back one step on this job: from the check digit to units (to change the quantity) or, on a NEW job, to the location step (the location is emptied so a different one can be scanned); from units to the item. Nothing is saved by going back. With the change-location field open, Back just closes it. |
 | **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
 | **Malpa Replen tab** | Tap another Canary7 tab to switch away and the job waits. Tap the Malpa Replen tab (or the sidebar item) to come back to the same job. The **x** on the tab (or Esc) closes it; nothing is unassigned, and reopening resumes the same job. |
 | **History** | Today's moves, with **Mine** and **Everyone** tabs: Saving, Saved, Failed, Check, Skipped. Every finished move is sent to Supabase (`replen.moves`) through canary7-proxy `POST /replen-history`, so history survives a cleared browser and operators see each other's moves. This handheld keeps its own copy too, and resends anything the proxy missed. |
@@ -91,7 +92,7 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED` (139 at 1.5.0). The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (150 at 1.6.0). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
 reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab

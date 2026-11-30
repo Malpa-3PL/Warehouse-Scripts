@@ -616,6 +616,38 @@ const USERS = [
   eq('proxy down: shared history unavailable, local history kept', [T.R.teamHistory, T.historyRows('mine').length > 0], [null, true]);
   delete sandbox.GM_xmlhttpRequest;
 
+  console.log('\n25. Back button');
+  stubFetch({ 'get-replenishment-jobs': [ROW1], 'assign-replenishment-job': {}, 'inventory/inventory': [], 'execute-replenishment-job': {} });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  eq('no Back on the first step', [T.S.stage, T.prevStage()], ['item', null]);
+  ok('Back button shown disabled on the first step', /data-act="back" disabled/.test(sandbox.document.getElementById('mrp-foot').innerHTML));
+  T.handleScan('93104512'); T.S.units = '2'; T.confirmUnits(); T.confirmUnits();
+  eq('at check digit after a short move', T.S.stage, 'cd');
+  const exB = called('execute-replenishment-job').length;
+  T.goBack();
+  eq('Back from check digit: units, number kept, short warning reset', [T.S.stage, T.S.units, T.S.shortOk], ['units', '2', false]);
+  T.S.units = '3'; T.confirmUnits();
+  eq('changed the quantity and carried on', T.S.stage, 'cd');
+  T.goBack(); T.goBack();
+  eq('Back from units: item', T.S.stage, 'item');
+  eq('going back never saved anything', called('execute-replenishment-job').length - exB, 0);
+  T.S.stage = 'cd'; T.S.locEdit = true;
+  T.goBack();
+  eq('with the change-location field open, Back just closes it', [T.S.locEdit, T.S.stage], [false, 'cd']);
+
+  const ROWNEW2 = row({ ji: 9200, job: 700, item: 'NW-2', bc: '93999002', base: 4, factor: 1, uom: 'EA', inv: 7200, oh: 40, from: 'A21-B01-S11', fromId: 57100, to: 'NEW', toId: 78170, cd: null });
+  stubFetch({ 'get-replenishment-jobs': [ROWNEW2], 'assign-replenishment-job': {}, 'inventory/inventory': [],
+    'configuration/location': [{ id: 63000, location_code: 'A6-B01-S11', check_digit: '55', warehouse_id: 10 }] });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.handleScan('93999002'); T.confirmUnits(); T.handleScan('A6-B01-S11'); await flush();
+  eq('NEW: location chosen, at check digit', [T.S.stage, T.S.to.code], ['cd', 'A6-B01-S11']);
+  T.goBack();
+  eq('Back from check digit on NEW: location emptied to scan again', [T.S.stage, T.S.to.id, T.S.to.isNew], ['bin', null, true]);
+  T.goBack();
+  eq('Back from the location step: units', T.S.stage, 'units');
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })();
