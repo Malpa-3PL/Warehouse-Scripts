@@ -1,8 +1,10 @@
 // ==UserScript==
-// @name         Malpa Pack v5 
-// @namespace    https://malpa.canary7.com/test
-// @version      5.4
-// @description  TEST BUILD, kept apart from GitHub (no update URL). Turn the live Malpa Pack OFF on the station while this one is on. 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
+// @name         Malpa Pack v5
+// @namespace    https://malpa.canary7.com
+// @version      5.1.13
+// @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
+// @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
+// @description  5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
@@ -50,7 +52,7 @@
 // ═════════════════════════════════════════════════════════════════════════════
 const __NL = (function () {
   'use strict';
-  const VERSION = '5.1.0-test.8';
+  const VERSION = '5.1.13';
   const ORIG = {
     fetch: (typeof fetch === 'function') ? fetch : null,
     gm: (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : undefined,
@@ -4422,7 +4424,11 @@ const __NL = (function () {
     const badge = document.getElementById('mp-picker-badge');
     if (!badge) return;
     if (username) {
-      badge.textContent = `\u{1F464} ${username}`;
+      badge.textContent = '';
+      const _pl = document.createElement('span'); _pl.className = 'mp-picker-l'; _pl.textContent = 'Picked by:';
+      const _pn = document.createElement('b'); _pn.textContent = username;
+      badge.append(_pl, ' ', _pn);
+      badge.title = `Picked by ${username}`;
       badge.style.display = '';
     } else {
       badge.style.display = 'none';
@@ -5892,6 +5898,126 @@ color: #b91c1c;
 #mp-tab-view > .mp-popup-overlay.mp-in-view { position: absolute; z-index: 60; }
 #mp-tab-view > .mp-handoff-popup.mp-in-view { position: absolute; z-index: 61; max-height: calc(100% - 24px); overflow: auto; }
 
+/* 5.1.12 — packed-orders list: Reprint label + Update consignment side by side */
+.mp-orders-acts { display: flex; gap: 6px; flex-shrink: 0; }
+
+/* 5.1.10 — item-row tote badge in its tote's colour */
+.mp-icontainer[data-tote="blue"]   { background: #dbeafe; border-color: #2563eb; color: #1e40af; }
+.mp-icontainer[data-tote="green"]  { background: #dcfce7; border-color: #16a34a; color: #166534; }
+.mp-icontainer[data-tote="orange"] { background: #ffedd5; border-color: #ea580c; color: #9a3412; }
+.mp-icontainer[data-tote="purple"] { background: #ede9fe; border-color: #7c3aed; color: #5b21b6; }
+.mp-icontainer[data-tote="red"]    { background: #fee2e2; border-color: #dc2626; color: #b91c1c; }
+.mp-icontainer[data-tote="white"]  { background: #ffffff; border-color: #6b7280; color: #374151; }
+/* 5.1.10 — title bar fits: shorter last-order badge, tighter pack-time labels */
+.mp-titlebar .mp-orders-btn .mp-ship-badge { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
+.mp-titlebar .mp-tb-pt .mp-pt-chip { padding: 0 8px; }
+.mp-titlebar .mp-tb-pt .mp-pt-l { letter-spacing: .01em; margin-right: 4px; }
+
+/* 5.1.9 — tidy title bar: one height, one gap; every clickable control is solid blue */
+.mp-titlebar { gap: 8px; padding-right: 10px; }
+.mp-titlebar .mp-titlebar-tab { margin-right: 4px; }
+.mp-titlebar .mp-tb-pt, .mp-titlebar .mp-ship-mini, .mp-titlebar .mp-tools, .mp-titlebar .mp-orders-btn,
+.mp-titlebar .mp-picker-chip { margin: 0; }
+.mp-titlebar .mp-dc-pill, .mp-titlebar .mp-ship-mini-btn, .mp-titlebar .mp-orders-btn, .mp-titlebar .mp-tools-btn {
+  height: 30px; padding: 0 12px; border-radius: 6px; border: 1px solid #2ea8d6; background: #2ea8d6; color: #fff;
+  font-family: var(--c7-font); font-size: 14px; font-weight: 600; box-shadow: none;
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.mp-titlebar .mp-dc-pill:hover, .mp-titlebar .mp-ship-mini-btn:hover, .mp-titlebar .mp-orders-btn:hover, .mp-titlebar .mp-tools-btn:hover,
+.mp-titlebar .mp-ship-mini.open .mp-ship-mini-btn, .mp-titlebar .mp-orders-btn.open, .mp-titlebar .mp-tools-btn.open {
+  background: #1f8fbc; border-color: #1f8fbc; color: #fff; }
+.mp-titlebar .mp-dc-pill { margin-left: 4px; }
+.mp-titlebar .mp-dc-pill .mp-dc-pill-total, .mp-titlebar .mp-dc-pill .mp-dc-pill-total.zero { color: #fff; font-size: 15px; }
+.mp-titlebar .mp-dc-pill .mp-dc-pill-label { color: #fff; font-size: 13px; font-weight: 600; letter-spacing: .03em; }
+.mp-titlebar .mp-ship-mini-btn .arr, .mp-titlebar .mp-orders-arr { color: #fff; }
+.mp-titlebar .mp-orders-btn .mp-ship-badge { background: transparent; border: 0; padding: 0; height: auto; color: #fff; font-size: 14px; font-weight: 600; }
+.mp-titlebar .mp-orders-btn .mp-ship-badge::before { font-size: 12px; }
+.mp-titlebar .mp-orders-btn .mp-ship-badge.mp-ship-badge--error { background: #dc2626; padding: 1px 6px; border-radius: 4px; }
+.mp-titlebar .mp-orders-count { background: #fff; color: #1f8fbc; }
+.mp-titlebar .mp-tools-btn.alert { background: var(--c7-amber); border-color: var(--c7-amber); color: #fff; }
+.mp-titlebar .mp-ship-mini-body { left: auto; right: 0; }
+/* not clickable: plain text and one grey group */
+.mp-titlebar .mp-picker-chip { border: 0; background: transparent; padding: 0 4px; font-size: 14px; font-weight: 500; color: var(--c7-text); max-width: 260px; }
+.mp-titlebar .mp-picker-l { color: var(--c7-muted2); }
+.mp-titlebar .mp-tb-pt .mp-pt { gap: 0; height: 30px; border: 1px solid var(--c7-border2); border-radius: 6px; background: var(--c7-surf3); }
+.mp-titlebar .mp-tb-pt .mp-pt-chip { height: 28px; border: 0; border-radius: 0; background: transparent; padding: 0 10px; }
+.mp-titlebar .mp-tb-pt .mp-pt-chip + .mp-pt-chip { border-left: 1px solid var(--c7-border2); }
+
+/* 5.1.7 — units-left count and pack times in the title bar */
+.mp-titlebar .mp-tb-cnt { margin-left: 8px; height: 24px; font-size: 13px; flex-shrink: 0; white-space: nowrap; }
+.mp-tb-pt { display: flex; align-items: center; margin-left: 8px; min-width: 0; flex-shrink: 1; overflow: hidden; }
+.mp-tb-pt .mp-pt-team, .mp-tb-pt .mp-pt-chip { height: 28px; }
+.mp-titlebar .mp-orders-btn { margin: 0 8px 0 6px; }
+.mp-tb-pt .mp-pt { gap: 5px; }
+.mp-titlebar .mp-tb-cnt, .mp-titlebar .mp-tb-pt, .mp-titlebar .mp-ship-mini { margin-left: 6px; }
+
+/* 5.1.6 — Shipment Information: small expandable toggle in the title bar */
+.mp-ship-mini { position: relative; margin-left: 8px; flex-shrink: 0; }
+.mp-ship-mini-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+  border: 1px solid var(--c7-border2); border-radius: var(--c7-r); background: var(--c7-surf3);
+  font-family: var(--c7-font); font-size: 14px; font-weight: 600; color: var(--c7-text); cursor: pointer; white-space: nowrap; }
+.mp-ship-mini-btn:hover, .mp-ship-mini.open .mp-ship-mini-btn { border-color: var(--c7-teal); background: #eef9fd; color: var(--c7-teal); }
+.mp-ship-mini-btn .arr { font-size: 11px; transition: transform .15s; }
+.mp-ship-mini.open .mp-ship-mini-btn .arr { transform: rotate(180deg); }
+.mp-ship-mini-body { display: none; position: absolute; left: 0; top: calc(100% + 7px); z-index: 600; min-width: 360px; max-width: 480px;
+  padding: 8px 12px; background: var(--c7-surf); border: 1px solid var(--c7-border); border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+.mp-ship-mini.open .mp-ship-mini-body { display: block; }
+.mp-ship-mini-body .mp-crow { font-size: 14px; }
+.mp-ship-mini-body .mp-cv { white-space: normal; overflow: visible; text-overflow: clip; max-width: none; text-align: right; overflow-wrap: anywhere; }
+.mp-ship-mini-body .mp-ck { flex-shrink: 0; margin-right: 14px; }
+
+/* 5.1.4 — Tools menu, "Picked by:" chip, tote colours */
+.mp-titlebar-sp { flex: 1; min-width: 0; }
+.mp-picker-chip { margin-left: 12px; padding: 3px 10px; border-radius: var(--c7-r); border: 1px solid var(--c7-border2);
+  background: var(--c7-surf3); font-family: var(--c7-font); font-size: 15px; font-weight: 600; color: var(--c7-text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; flex-shrink: 0; }
+.mp-tools { position: relative; flex-shrink: 0; margin-right: 10px; }
+.mp-tools-btn { height: 30px; padding: 0 14px; border-radius: var(--c7-r); border: 1px solid var(--c7-border2);
+  background: var(--c7-surf3); color: var(--c7-text); font-family: var(--c7-font); font-size: 16px; font-weight: 600;
+  cursor: pointer; white-space: nowrap; }
+.mp-tools-btn:hover, .mp-tools-btn.open { border-color: var(--c7-teal); background: #eef9fd; color: var(--c7-teal); }
+.mp-tools-btn.alert { border-color: var(--c7-amber); color: var(--c7-amber); background: var(--c7-amber-bg);
+  animation: mpUnassignPulse 1.5s ease-in-out infinite; }
+.mp-tools-menu { position: absolute; right: 0; top: calc(100% + 7px); z-index: 600; min-width: 270px;
+  flex-direction: column; gap: 4px; padding: 6px; background: var(--c7-surf); border: 1px solid var(--c7-border);
+  border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+.mp-tools-menu > button { display: flex !important; align-items: center; justify-content: flex-start; width: 100%; height: 40px;
+  margin: 0 !important; padding: 0 12px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+  font-family: var(--c7-font); font-size: 16px; font-weight: 600; color: var(--c7-text); cursor: pointer; white-space: nowrap; }
+.mp-tools-menu > button:hover:not(:disabled) { background: #eef9fd; border-color: var(--c7-teal); color: var(--c7-teal); }
+.mp-tools-menu > button:disabled { opacity: .4; cursor: not-allowed; }
+.mp-tools-menu > .mp-unassign-btn.mp-unassign-alert { border-color: var(--c7-amber); color: var(--c7-amber); background: var(--c7-amber-bg); animation: none; }
+.mp-tools-menu > .mp-tool-abort { color: #b91c1c; }
+.mp-tools-menu > .mp-tool-abort:hover:not(:disabled) { background: #fff0f0; border-color: #fca5a5; color: #b91c1c; }
+.mp-ctype[data-tote] { border-left-width: 10px; }
+.mp-ctype[data-tote="blue"]   { background: #dbeafe; border-color: #2563eb; }
+.mp-ctype[data-tote="green"]  { background: #dcfce7; border-color: #16a34a; }
+.mp-ctype[data-tote="orange"] { background: #ffedd5; border-color: #ea580c; }
+.mp-ctype[data-tote="purple"] { background: #ede9fe; border-color: #7c3aed; }
+.mp-ctype[data-tote="red"]    { background: #fee2e2; border-color: #dc2626; }
+.mp-ctype[data-tote="white"]  { background: #ffffff; border-color: #9ca3af; }
+.mp-ctype[data-tote].sel { box-shadow: 0 0 0 3px var(--c7-teal); }
+
+/* 5.1.1 — packed-orders list from Metabase: per-order pack time */
+.mp-orders-time-chip { font-family: var(--c7-mono); font-size: 13px; font-weight: 700; color: var(--c7-text); white-space: nowrap; }
+.mp-orders-note { padding: 6px 14px; font-size: 13px; color: #92400e; background: var(--c7-amber-bg); }
+
+/* 5.1.0 — pack-time strip next to Items to Pack */
+.mp-rh-title { white-space: nowrap; flex-shrink: 0; }
+.mp-rh .sp { min-width: 0; }
+.mp-pt { display: flex; align-items: center; gap: 6px; font-family: var(--c7-font); font-size: 13px; color: var(--c7-text); flex-wrap: nowrap; min-width: 0; flex-shrink: 1; overflow: hidden; }
+.mp-pt.stale { opacity: .6; }
+.mp-pt-l { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--c7-muted2); margin-right: 5px; }
+.mp-pt-team, .mp-pt-chip { display: inline-flex; align-items: center; height: 30px; padding: 0 8px; flex-shrink: 0; border: 1px solid var(--c7-border2);
+  border-radius: var(--c7-r); background: var(--c7-surf); white-space: nowrap; }
+.mp-pt-cat { padding: 2px 6px; margin-left: 1px; border-radius: 10px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--c7-muted); }
+.mp-pt-cat.on { background: var(--c7-teal); color: #fff; }
+.mp-pt-v { font-weight: 800; font-size: 15px; font-variant-numeric: tabular-nums; }
+.mp-pt-pm { margin-left: 5px; padding: 1px 6px; border-radius: 10px; font-weight: 800; font-size: 13px; font-variant-numeric: tabular-nums; }
+.mp-pt-pm.good { background: var(--c7-green-bg); color: #3f7f24; }
+.mp-pt-pm.slow { background: #fff0f0; color: #b91c1c; }
+.mp-pt-chip.brk .mp-pt-v { color: var(--c7-muted2); }
+
 /* test.8 — order badge: its own button, with the list of orders packed here */
 .mp-orders-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px 0 4px; margin: 0 16px 0 10px;
   background: var(--c7-surf); border: 1px solid var(--c7-border2); border-radius: var(--c7-r); cursor: pointer;
@@ -6227,13 +6353,6 @@ color: #b91c1c;
         beep('err');
         return;
       }
-      // 5.1.0-test.6 — Abort order is gone; this button does its job. With an
-      // order open here: reason popup -> error handler + error label -> unassign.
-      if (unassignNeedsHandoff()) {
-        const jobId = _currentJobId;
-        AB.open({ after: () => unassignAfterHandoff(jobId) });
-        return;
-      }
       unassignBtn.disabled = true;
 
       try {
@@ -6374,7 +6493,29 @@ color: #b91c1c;
     const ordersBtn = h('button', { cls: 'mp-orders-btn', id: 'mp-orders-btn', type: 'button', title: 'Last order. Click for every order you packed here' });
     const ordersCount = h('span', { cls: 'mp-orders-count', id: 'mp-orders-count' }, '0');
     ordersBtn.append(shipBadge, ordersCount, h('span', { cls: 'mp-orders-arr' }, '▾'));
-    titlebar.append(tabChip, logPill, ordersBtn, printGrp);
+    // 5.1.4 — the Event Console is gone from the window (EventLog still keeps it,
+    // off-screen, for the error log). Who picked the tote gets its own chip.
+    // Unassign Job, Abort order, Reprint and Update Consignment live in Tools.
+    logPill.style.display = 'none';
+    pickerBadge.className = 'mp-picker-chip';
+    const toolsWrap = h('div', { cls: 'mp-tools' });
+    const toolsBtn = h('button', { cls: 'mp-tools-btn', id: 'mp-tools-btn', type: 'button',
+      title: 'Unassign Job, Abort order, Reprint Last Label, Update Consignment' }, '🛠 Tools ▾');
+    const toolsMenu = h('div', { cls: 'mp-tools-menu', id: 'mp-tools-menu', style: 'display:none' });
+    toolsMenu.append(unassignBtn, reprintBtn, updConsBtn);   // Abort order is added by AB, after Unassign
+    toolsWrap.append(toolsBtn, toolsMenu);
+    const _toolsHide = () => { toolsMenu.style.display = 'none'; toolsBtn.classList.remove('open'); };
+    toolsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (toolsMenu.style.display === 'none') { toolsMenu.style.display = 'flex'; toolsBtn.classList.add('open'); }
+      else _toolsHide();
+    });
+    // Capture phase: some items stop propagation (Update Consignment). Close after their own click runs.
+    toolsMenu.addEventListener('click', (e) => { if (e.target.closest('button') && !e.target.closest('button').disabled) setTimeout(_toolsHide, 0); }, true);
+    document.addEventListener('click', (e) => { if (!toolsWrap.contains(e.target)) _toolsHide(); });
+    // A job blocking a load makes Unassign pulse; show that on Tools, since the menu is closed.
+    setInterval(() => { try { toolsBtn.classList.toggle('alert', unassignBtn.classList.contains('mp-unassign-alert')); } catch (_) {} }, 400);
+    titlebar.append(tabChip, pickerBadge, h('div', { cls: 'mp-titlebar-sp' }), logPill, ordersBtn, toolsWrap);
     view.append(titlebar);
     view.append(dcPopover); // popover sits outside tabChip so it can overflow below titlebar
     view.append(logPopover); // log popover also outside tabChip, right-aligned
@@ -6480,7 +6621,10 @@ color: #b91c1c;
     toteSection.append(toteLbl, toteGrp, retainWrap);
 
     // ── Shipment info card ────────────────────────────────────────────────
-    const shipCard = h('div', { cls: 'mp-section', style: 'display:none' });
+    // 5.1.5 — shipment information sits in the title bar, after "Picked by:".
+    // Same element (R.shipCard), so every show/hide of it still works.
+    const shipCard = h('div', { cls: 'mp-ship-mini', id: 'mp-ship-mini', style: 'display:none' });
+    toolsWrap.before(shipCard);
 
     // ── Container type picker ─────────────────────────────────────────────
     const boxSection = h('div', { cls: 'mp-section', style: 'display:none' });
@@ -6554,7 +6698,7 @@ color: #b91c1c;
 
     left.append(
       locSection, profSection,
-      toteSection, shipCard, boxSection, contNoSection,
+      toteSection, boxSection, contNoSection,
       newContCard, scanSection,
       progWrap, rollbackBanner, actSection,
     );
@@ -6572,6 +6716,16 @@ color: #b91c1c;
     const rhFil = h('input', { cls: 'mp-filter', type: 'text', placeholder: 'Filter items…' });
     rhFil.style.display = 'none';
     rh.append(rhTitleWrap, h('div', { cls: 'sp' }));
+    // 5.1.0 — pack times (team by category, you, last order). PT is defined further down.
+    // 5.1.7 — no "Items to Pack" bar: its units-left count and the pack times
+    // move up into the title bar, after Shipment Information.
+    rh.style.display = 'none';
+    // 5.1.8 — the units/lines-left count is not shown at all.
+    const ptHost = h('span', { cls: 'mp-tb-pt' });
+    // 5.1.11 — centred between "Picked by" and the order-list button: a spacer each side.
+    pickerBadge.after(h('div', { cls: 'mp-titlebar-sp' }), ptHost);
+    const _ptAttach = () => { try { if (typeof PT !== 'undefined' && PT) PT.attach(ptHost); else setTimeout(_ptAttach, 200); } catch (_) {} };
+    _ptAttach();
 
     const list = h('div', { cls: 'mp-list' });
     const emptyEl = h('div', { cls: 'mp-empty' });
@@ -6589,7 +6743,7 @@ color: #b91c1c;
       <span class="mp-fi">Container <strong id="mp-f-cont">—</strong></span>
       <span class="mp-fi-sep">|</span>
       <span class="mp-fi">Shipment <strong id="mp-f-ship">—</strong></span>
-      <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack 5.1.0-test.8</span>`;
+      <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack 5.1.13</span>`;
 
     layout.append(left, right);
     const finaliseOverlay = h('div', { cls: 'mp-finalise-overlay' });
@@ -6716,12 +6870,12 @@ color: #b91c1c;
       if (_closeInFlight || ph === 'CLOSING') return 'a box is closing. Unassigning now can leave it without a label.';
       if (EP.loading) return 'a tote is still loading. Wait for it, then try again.';
       if (Session.sibpProcessing) return 'an item is still being processed. Wait a moment.';
-      if (typeof AB !== 'undefined' && AB.busy) return 'this order is already being handed to the error handler.';
-      const orderOpen = ['CHOOSE_BOX', 'PACKING'].includes(ph);
-      if (orderOpen && Workflow.usesItemInitiatedFlow()) return 'an order is open here. Finish it first (this pack flow has no error hand-off).';
-      if (!orderOpen && Session.outboundContainer) return 'a box is still open here. Unassigning would strand it. Close it first.';
-      // With an order open, queued moves are sent before the hand-off (AB.run drains them).
-      if (!orderOpen && Q._running + Q._queue.length > 0) return 'item moves are still going to Canary7. Unassigning now loses them.';
+      if (typeof AB !== 'undefined' && AB.busy) return 'this order is being sent to the error handler.';
+      // 5.1.3 — Unassign only unassigns. An open order is finished, or stopped
+      // with ⛔ Abort order… (which sends it to the error handler).
+      if (['CHOOSE_BOX', 'PACKING'].includes(ph)) return 'an order is open here. Unassigning would strand its half-packed box. Finish it, or use ⛔ Abort order… to stop it.';
+      if (Session.outboundContainer) return 'a box is still open here. Unassigning would strand it. Close it first.';
+      if (Q._running + Q._queue.length > 0) return 'item moves are still going to Canary7. Unassigning now loses them.';
       if (_consignActive > 0) return 'a label is still being made. Unassigning now can stop it printing.';
       if (typeof PF !== 'undefined' && PF.pending() > 0) return 'a label is still being made. Unassigning now can stop it printing.';
       if (R.win && R.win.classList.contains('finalising')) return 'the last box is still finalising. Wait for its label.';
@@ -6729,41 +6883,6 @@ color: #b91c1c;
       if (j && !j.done && Date.now() - (Number(j.stepT0 || j.t0) || 0) < 90000) return 'the last order is still finishing. Wait for its label.';
     } catch (_) {}
     return null;
-  }
-
-  /** 5.1.0-test.6 — an order is open here, so Unassign must hand it off first. */
-  function unassignNeedsHandoff() {
-    return ['CHOOSE_BOX', 'PACKING'].includes(Session.phase) && !!ShipmentCache.shipmentHeader;
-  }
-
-  /** 5.1.0-test.6 — second half of Unassign on an open order, after AB.run handed it off. */
-  async function unassignAfterHandoff(jobId) {
-    const b = R.unassignBtn;
-    if (!jobId) {
-      flashNote('Order sent to the error handler. The job number was not known, so the job is still assigned: scan the tote and press Unassign Job.', 'warn', 12000);
-      EventLog.err('Unassign after hand-off skipped: no job id.');
-      return;
-    }
-    try {
-      if (b) { b.disabled = true; b.textContent = '⛔ Unassigning…'; }
-      try {
-        await unassignJob(jobId);
-      } catch (e) {
-        if (!/already unassigned/i.test(String(e.message))) throw e;
-      }
-      try { JR.release(jobId); } catch (_) {}
-      if (_currentJobId === jobId) _currentJobId = null;
-      setStatus(`Order sent to the error handler and job ${jobId} unassigned.`, 'ok');
-      EventLog.ok(`Job ${jobId} unassigned after its order went to the error handler.`);
-      flashNote(`✓ Order sent to the error handler. Job ${jobId} unassigned.`, 'warn', 6000);
-      beep('ok');
-    } catch (err) {
-      EventLog.err(`Order is with the error handler, but unassigning job ${jobId} failed: ${err.message}`);
-      flashNote(`Order is with the error handler, but job ${jobId} is still assigned (${err.message}). Press Unassign Job again.`, 'crit', 12000);
-      beep('err');
-    } finally {
-      if (b) { b.textContent = '⛔ Unassign Job'; b.disabled = false; }
-    }
   }
 
   function syncUnassignBusy() {
@@ -6785,10 +6904,6 @@ color: #b91c1c;
       b.disabled = !(hasTote || _currentJobId || b.classList.contains('mp-unassign-alert'));
       b.title = b.disabled ? 'Enter a tote number above, then click to unassign its job'
                            : 'Click to unassign the job for this tote';
-    }
-    if (!b.classList.contains('mp-unassign-busy') && unassignNeedsHandoff()) {
-      b.disabled = false;
-      b.title = 'Stop this order: it goes to the error handler, an error label prints, and the job is unassigned';
     }
   }
 
@@ -7678,6 +7793,9 @@ color: #b91c1c;
     const arr = Session.containerTypes || [];
     for (const ct of arr) {
       const btn = h('div', { cls: 'mp-ctype', onclick: () => _onTypeSelected(ct, btn) });
+      // 5.1.4 — a tote type block takes its tote's colour ("Tote Blue" -> blue).
+      const _tc = /\btote\s+(blue|green|orange|purple|red|white)\b/i.exec(ct.name || '');
+      if (_tc) btn.dataset.tote = _tc[1].toLowerCase();
       const icon = ct.name.toLowerCase().includes('satchel') ? '📮'
         : ct.name.toLowerCase().includes('box') ? '📦' : '🗃️';
       const info = h('div', {});
@@ -9039,12 +9157,6 @@ color: #b91c1c;
     if (!sh || !R.shipCard) return;
     R.shipCard.innerHTML = '';
     R.shipCard.style.display = '';
-    R.shipCard.classList.add('mp-ship-card');
-
-    const toggle = h('button', { cls: 'mp-ship-toggle', type: 'button' });
-    toggle.append(h('span', {}, 'Shipment Information'), h('span', { cls: 'arr' }, '▼'));
-    const body = h('div', { cls: 'mp-ship-body' });
-    toggle.addEventListener('click', () => R.shipCard.classList.toggle('open'));
 
     const rows = [
       ['Order #',   sh.shipment_number, 'hi order'],
@@ -9054,11 +9166,23 @@ color: #b91c1c;
       ['Service',   sh.carrierService?.name || '—', ''],
       ['Total Qty', String(sh.total_quantity || ShipmentCache.allItems.length), 'green'],
     ];
+    // 5.1.6 — still the expandable Shipment Information, now a small toggle in the
+    // title bar with its rows dropping down underneath.
+    const toggle = h('button', { cls: 'mp-ship-mini-btn', type: 'button', title: 'Shipment information' });
+    toggle.append(h('span', {}, 'Shipment Information'), h('span', { cls: 'arr' }, '▾'));
+    const body = h('div', { cls: 'mp-ship-mini-body' });
     for (const [k, v, cls] of rows) {
       const r = h('div', { cls: 'mp-crow' });
       r.append(h('span', { cls: 'mp-ck' }, k), h('span', { cls: `mp-cv${cls ? ' ' + cls : ''}` }, String(v)));
       body.append(r);
     }
+    toggle.addEventListener('click', (e) => { e.stopPropagation(); R.shipCard.classList.toggle('open'); });
+    body.addEventListener('click', (e) => e.stopPropagation());
+    if (!R.shipCard._outside) {
+      R.shipCard._outside = true;
+      document.addEventListener('click', () => { try { R.shipCard.classList.remove('open'); } catch (_) {} });
+    }
+    R.shipCard.classList.remove('open');
     R.shipCard.append(toggle, body);
     updateFooter();
   }
@@ -9165,7 +9289,12 @@ color: #b91c1c;
         h('div', { cls: 'mp-isku'  }, sku),
       );
       if (track.sourceContainerNo) {
-        infoCol.append(h('div', { cls: 'mp-icontainer', title: 'Source container / tote' }, `Tote ${track.sourceContainerNo}`));
+        const _tb = h('div', { cls: 'mp-icontainer', title: 'Source container / tote' }, `Tote ${track.sourceContainerNo}`);
+        // 5.1.10 — tote numbers start with their colour: B blue, G green, O orange,
+        // P purple, R red, W white (R988 is a red tote, W988 a white one).
+        const _tcol = { B: 'blue', G: 'green', O: 'orange', P: 'purple', R: 'red', W: 'white' }[String(track.sourceContainerNo || '').trim().charAt(0).toUpperCase()];
+        if (_tcol && /^[A-Z][0-9]+$/i.test(String(track.sourceContainerNo || '').trim())) _tb.dataset.tote = _tcol;
+        infoCol.append(_tb);
       }
 
       // ── Quantity column ────────────────────────────────────────────────
@@ -9203,7 +9332,7 @@ color: #b91c1c;
     if (R.rhCnt) {
       const totU = ShipmentCache.total, leftU = EP.unitsLeft(tracks);
       const leftL = tracks.filter(t => !t.done).length;
-      R.rhCnt.textContent = fl ? `${shown} shown` : `${leftU} of ${totU} unit${totU === 1 ? '' : 's'} left · ${leftL} line${leftL === 1 ? '' : 's'}`;
+      R.rhCnt.textContent = fl ? `${shown} shown` : `${leftU}/${totU} unit${totU === 1 ? '' : 's'} left · ${leftL} line${leftL === 1 ? '' : 's'}`;
       R.rhCnt.title = `${tracks.length} line(s), ${totU} unit(s) in this shipment`;
     }
     LV.decorate(tracks); // NETLOG nl.7
@@ -10932,25 +11061,34 @@ color: #b91c1c;
     let busy = false;
 
     function ensureButton() {
-      if (!R.actSection) return;
-      if (btn && btn.isConnected && R.actSection.contains(btn)) return;
+      // 5.1.4 — in the Tools menu, right after Unassign Job.
+      const menu = document.getElementById('mp-tools-menu');
+      if (!menu) return;
+      if (btn && btn.isConnected && menu.contains(btn)) return;
       btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'mp-btn mp-nl8-abort';
+      btn.className = 'mp-nl8-abort mp-tool-abort';
       btn.textContent = '⛔ Abort order…';
-      S(btn, { width: '100%', 'font-size': '15px', padding: '8px', 'margin-top': '18px', background: '#fff',
-        color: '#b91c1c', border: '2px solid #fca5a5', 'border-radius': '6px', cursor: 'pointer' });
-      btn.addEventListener('click', open);
-      R.actSection.appendChild(btn);
+      btn.title = 'Stop the open order: say why, it goes to the error handler and an error label prints';
+      btn.addEventListener('click', () => open());
+      const after = R.unassignBtn && menu.contains(R.unassignBtn) ? R.unassignBtn.nextSibling : menu.firstChild;
+      menu.insertBefore(btn, after);
     }
-    // 5.1.0-test.6 — no separate Abort button: Unassign Job opens this popup.
-    void ensureButton;
+    // 5.1.0 — Abort order is back as its own button (the packer's comment goes
+    // to the error handler). Unassign Job opens the same popup with after().
+    setInterval(() => {
+      try {
+        ensureButton();
+        if (btn) btn.disabled = busy || !['PACKING', 'CHOOSE_BOX'].includes(Session.phase) || !ShipmentCache.shipmentHeader || Workflow.usesItemInitiatedFlow();
+      } catch (_) {}
+    }, 400);
 
-    let _after = null;
+    let _after = null, _mode = 'abort';
     function open(opts = {}) {
       if (busy || !['PACKING', 'CHOOSE_BOX'].includes(Session.phase) || !ShipmentCache.shipmentHeader) return;
       if (document.querySelector('.mp-nl8-abort-overlay')) return;
-      _after = typeof opts.after === 'function' ? opts.after : null;
+      _after = opts && typeof opts.after === 'function' ? opts.after : null;
+      _mode = _after ? 'unassign' : 'abort';
       const shipNo = ShipmentCache.shipmentHeader?.shipment_number || '—';
       const ov = document.createElement('div');
       ov.className = 'mp-nl8-abort-overlay';
@@ -10960,10 +11098,12 @@ color: #b91c1c;
       S(box, { background: '#fff', color: '#111', 'max-width': '720px', width: '92vw', 'border-radius': '8px',
         padding: '22px 26px', border: '8px solid #b91c1c', 'box-shadow': '0 6px 30px rgba(0,0,0,.5)' });
       const h1 = document.createElement('div');
-      h1.textContent = `⛔ Unassign Job: stop order ${shipNo}?`;
+      h1.textContent = _mode === 'unassign' ? `⛔ Unassign Job: stop order ${shipNo}?` : `⛔ Abort order ${shipNo}?`;
       S(h1, { 'font-size': '26px', 'font-weight': '800', color: '#b91c1c', 'margin-bottom': '8px' });
       const p = document.createElement('div');
-      p.textContent = 'The order goes to the error handler, an error label prints at your desk, and the job is unassigned. Type why you are stopping it:';
+      p.textContent = _mode === 'unassign'
+        ? 'The order goes to the error handler, an error label prints at your desk, and the job is unassigned. Type why you are stopping it:'
+        : 'The order goes to the error handler and an error label prints at your desk. Type why you are aborting:';
       S(p, { 'margin-bottom': '10px' });
       const ta = document.createElement('textarea');
       ta.className = 'mp-nl8-abort-reason';
@@ -10981,7 +11121,7 @@ color: #b91c1c;
         b.addEventListener('keydown', ev => { ev.preventDefault(); ev.stopPropagation(); }, true);   // mouse only
         return b;
       };
-      const go = mk('⛔ Unassign and print error label', '#b91c1c', '#fff', '#b91c1c');
+      const go = mk(_mode === 'unassign' ? '⛔ Unassign and print error label' : '⛔ Abort and print error label', '#b91c1c', '#fff', '#b91c1c');
       const cancel = mk('← Keep packing', '#fff', '#166534', '#16a34a');
       go.disabled = true;
       S(go, { opacity: '.5' });
@@ -11038,9 +11178,9 @@ color: #b91c1c;
           }
         }
         Session.outboundContainer = null;   // never auto-delete a box holding stock
-        const reason = `UNASSIGNED by packer: ${why} · ${boxNote}`;
+        const reason = `${_mode === 'unassign' ? 'UNASSIGNED' : 'ABORTED'} by packer: ${why} · ${boxNote}`;
         log('nl8_abort', { shipmentNo: shipNo, reason: why, moved_units: moved, container: contNo, box_deleted: !!(box && box.id && moved === 0) });
-        EventLog.err(`⛔ ${shipNo} stopped (Unassign Job): ${why} (${boxNote}).`);
+        EventLog.err(`⛔ ${shipNo} ${_mode === 'unassign' ? 'stopped (Unassign Job)' : 'aborted'}: ${why} (${boxNote}).`);
 
         const row = await handOffErroredShipment({
           reason, stage: 'aborted',
@@ -11403,19 +11543,18 @@ color: #b91c1c;
     };
 
     function ensureCard() {
-      const host = R.list && R.list.parentElement;
-      if (!host) return null;
-      if (card && card.isConnected && card.parentElement === host) return card;
+      // 5.1.0 — never shown: kept off the page, only the overlay text uses it.
+      if (card) return card;
       card = document.createElement('div');
       card.className = 'mp-nl9-fin';
       card.addEventListener('click', (e) => { if (e.target && e.target.closest && e.target.closest('.mp-nl9-fin-x')) dismiss(); });
       S(card, { margin: '8px 10px 6px', padding: '12px 16px', 'border-radius': '8px', border: '3px solid #d97706',
         background: '#fffbeb', color: '#111', font: '17px/1.4 system-ui,sans-serif', display: 'none' });
-      host.insertBefore(card, host.firstChild);
       return card;
     }
 
     function begin(source) {
+      try { if (typeof PT !== 'undefined') PT.packed(ShipmentCache.shipmentHeader?.shipment_number || null); } catch (_) {}
       try {
         if (Workflow.isSIBP()) return;
         const sh = ShipmentCache.shipmentHeader || {};
@@ -11482,6 +11621,7 @@ color: #b91c1c;
       job.done = true;
       job.ms = job.ms || Date.now() - job.t0;
       log('nl9_fin_fail', { shipmentNo: job.shipNo, step: k, msg: job.err, ms: Date.now() - job.t0 });
+      try { EventLog.err(`✗ ${job.shipNo}: ${STEP_TXT[k] ? STEP_TXT[k][0].replace('…', '') : k} failed: ${job.err}`); } catch (_) {}
       try { if (typeof PK !== 'undefined') PK.note(job, 'error'); } catch (_) {}
       render();
     }
@@ -11692,7 +11832,7 @@ color: #b91c1c;
         `<div style="font-size:26px;font-weight:800;color:#b91c1c;margin-bottom:10px">⛔ Can't ${verb} yet</div>` +
         `<div style="font-size:19px;line-height:1.45"><b>${n} unit${n === 1 ? ' is' : 's are'}</b> already packed in <b>${esc5(box)}</b>` +
         (shipNo ? ` for <b>${esc5(shipNo)}</b>` : '') + `, and the box is not closed yet.<br><br>` +
-        `Finish it first: scan the carton / press <b>Close</b>.<br>To stop this order, use <b>⛔ Unassign Job</b></div>`;
+        `Finish it first: scan the carton / press <b>Close</b>.<br>To stop this order, use <b>⛔ Abort order…</b></div>`;
       const btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'mp-v5-guard-ok';
       btn.textContent = 'OK, go back to the order';
@@ -12112,7 +12252,7 @@ color: #b91c1c;
         if (!ov) return;
         st.before = res.items || [];
         st.rows = st.before.map(it => ({
-          length: it.length, width: it.width, height: it.height, weight: it.weight, article: it.article_id, isNew: false }));
+          item_id: it.item_id, length: it.length, width: it.width, height: it.height, weight: it.weight, article: it.article_id, isNew: false }));
         renderTable();
         msg('', '');   // §11: no instruction sentence; the table and the one primary button say it
         log('uc_loaded', { consignment: c.consignment_no, parcels: st.rows.length, c7_pieces: c7n });
@@ -12217,7 +12357,11 @@ color: #b91c1c;
         title: `Update ${st.cons.consignment_no} at AusPost?`,
         lines: [
           before === after ? `${after} box${after === 1 ? '' : 'es'}, new sizes / weights.` : `Boxes: ${before} → ${after}.`,
-          `All ${after} label${after === 1 ? '' : 's'} will be reprinted${desk ? ` at ${desk}` : ''}. Replace EVERY old label on these boxes.`,
+          (() => {
+            const kept = st.rows.filter(r => r.item_id && !r.isNew).length, added = st.rows.filter(r => r.isNew || !r.item_id).length;
+            return `${kept} box${kept === 1 ? ' keeps its' : 'es keep their'} tracking number${added ? `; ${added} new box${added === 1 ? '' : 'es'} get${added === 1 ? 's' : ''} a new one` : ''}.`;
+          })(),
+          `All ${after} label${after === 1 ? '' : 's'} will be reprinted${desk ? ` at ${desk}` : ''}. Put the new labels on the boxes.`,
           'Canary7 will still show the old boxes. AusPost (what is billed and delivered) will be right.',
         ],
         yes: 'Yes, update and reprint', no: '← No, go back',
@@ -12229,7 +12373,11 @@ color: #b91c1c;
       const save = ov.querySelector('.mp-uc-save');
       save.disabled = true; save.textContent = 'Updating…';
       msg('Updating AusPost and making the labels… this can take up to 30 seconds.', 'info');
-      const pieces = st.rows.map(r => ({ length: Number(r.length), width: Number(r.width), height: Number(r.height), weight: Number(r.weight) }));
+      // 5.1.13 — a box that was already on the shipment goes back with its AusPost
+      // item_id, so AusPost updates it and it KEEPS its tracking number. Only new
+      // boxes get new tracking numbers; removed boxes are deleted.
+      const pieces = st.rows.map(r => Object.assign({ length: Number(r.length), width: Number(r.width), height: Number(r.height), weight: Number(r.weight) },
+        r.item_id && !r.isNew ? { item_id: r.item_id } : {}));
       try {
         const res = await vm('POST', '/auspost/shipment/update', {
           shipment_id: st.shipmentId, consignment_no: st.cons.consignment_no, desk,
@@ -12238,16 +12386,16 @@ color: #b91c1c;
         st.busy = false;
         if (!ov) return;
         st.before = res.items || [];
-        st.rows = st.before.map(it => ({ length: it.length, width: it.width, height: it.height, weight: it.weight, article: it.article_id, isNew: false }));
+        st.rows = st.before.map(it => ({ item_id: it.item_id, length: it.length, width: it.width, height: it.height, weight: it.weight, article: it.article_id, isNew: false }));
         renderTable();
         save.textContent = 'Update & reprint labels';
         EventLog.ok(`Consignment ${st.cons.consignment_no} updated at AusPost: ${before} → ${after} box(es).${res.printed ? ` Labels sent to ${desk}.` : ''}`);
         log('uc_updated', { consignment: st.cons.consignment_no, before, after, printed: !!res.printed });
         try { beep('ok'); } catch (_) {}
         if (res.printed) {
-          msg(`✓ Updated. ${after} new label${after === 1 ? '' : 's'} sent to the printer at ${desk}. Replace every old label.`, 'ok');
+          msg(`✓ Updated. ${after} label${after === 1 ? '' : 's'} sent to the printer at ${desk}. Put them on the boxes.`, 'ok');
         } else {
-          msg(`✓ Updated at AusPost. Open the labels and print them, then replace every old label.`, 'ok');
+          msg(`✓ Updated at AusPost. Open the labels and print them, then put them on the boxes.`, 'ok');
           const m = ov.querySelector('.mp-uc-msg');
           const a = el('button', 'mp-uc-btn primary', '🖨 Open labels'); a.type = 'button';
           a.style.marginLeft = '12px';
@@ -12270,23 +12418,28 @@ color: #b91c1c;
 
 
   // ═════════════════════════════════════════════════════════════════════════════
-  //  PK — orders packed at this station, per packer (5.1.0-test.8)
+  //  PK — orders packed by this packer (5.1.1)
   //
-  //  The title-bar order badge opens this list. It is filled from the pack
-  //  screen's own outcomes, so it needs no extra Canary7 calls:
-  //    FIN.begin -> finishing, FIN finish -> label printed, FIN fail -> error,
-  //    set-carrier-piece-no -> tracking, handOffErroredShipment -> exceptions.
-  //  Stored in this browser (localStorage), newest first, last 7 days, max 400.
-  //  It is what THIS station saw: an order packed on another desk is not here.
+  //  The title-bar order badge opens this list. Two sources, merged by shipment:
+  //    Metabase card 1157 via the VM (GET /packed-orders?user_id=): every order
+  //      this packer finished in the last 7 days at ANY desk, one row per order,
+  //      with its pack time, status, units, boxes, client and tracking.
+  //    This station's own outcomes (localStorage): the order that is finishing
+  //      now, and errors / Exceptions hand-offs, which Canary7 does not show as
+  //      such. A local error or Exceptions row wins over the Metabase row.
+  //  Pack time ± is against today's team average for the order's category (PT).
   // ═════════════════════════════════════════════════════════════════════════════
   var PK = (() => {
     const KEY = 'mp_packed_orders';
-    const MAX = 400, KEEP_MS = 7 * 24 * 3600 * 1000;
+    const MAX = 400, KEEP_MS = 7 * 24 * 3600 * 1000, POLL_MS = 60000;
+    const VM_URL = 'http://192.168.1.27:8790/packed-orders';
     const NL = (typeof __NL !== 'undefined') ? __NL : null;
     const log = (e, d) => { try { if (NL) NL.event(e, d); } catch (_) {} };
     let pop = null;
+    let remote = null, remoteErr = null, inflight = false, lastFetch = 0;
 
     const me = () => { try { return currentOperatorName() || 'this station'; } catch (_) { return 'this station'; } };
+    const uid = () => { try { return currentOperatorWmsId(); } catch (_) { return null; } };
     function load() {
       try {
         const a = JSON.parse(localStorage.getItem(KEY) || '[]');
@@ -12297,7 +12450,7 @@ color: #b91c1c;
     function save(a) { try { localStorage.setItem(KEY, JSON.stringify(a.slice(0, MAX))); } catch (_) {} }
     const keyOf = r => String(r.shipId || r.shipNo || '');
 
-    /** Add or update this packer's row for an order. */
+    /** Add or update this packer's local row for an order. */
     function upsert(fields) {
       try {
         if (!fields || !(fields.shipId || fields.shipNo) || fields.shipNo === '—') return null;
@@ -12323,14 +12476,62 @@ color: #b91c1c;
       if (status) f.status = status;
       if (status === 'error') f.err = job.err || 'error';
       if (job.tracking) f.tracking = job.tracking;
+      if (job.consId) f.consId = job.consId;
       upsert(f);
+      if (status === 'done') setTimeout(() => fetchRemote(true), 8000);   // let Canary7 and the VM cache catch up
     }
     function exceptions(shipNo, shipId, reason) {
       const f = { shipNo, status: 'exceptions', err: reason || '' };
       if (shipId) f.shipId = shipId;
       upsert(f);
     }
-    function mine() { const u = me(); return load().filter(r => r.user === u); }
+    function localMine() { const u = me(); return load().filter(r => r.user === u); }
+
+    function fetchRemote(force) {
+      const id = uid();
+      if (!id || inflight || typeof GM_xmlhttpRequest !== 'function') return;
+      if (!force && Date.now() - lastFetch < POLL_MS - 1000) return;
+      inflight = true; lastFetch = Date.now();
+      GM_xmlhttpRequest({
+        method: 'GET', url: `${VM_URL}?user_id=${encodeURIComponent(id)}`, timeout: 45000,
+        headers: { Accept: 'application/json' },
+        onload: r => {
+          inflight = false;
+          let j = null; try { j = JSON.parse(r.responseText || 'null'); } catch (_) {}
+          if (r.status >= 400 || !j || j.ok === false || !Array.isArray(j.rows)) remoteErr = r.status === 404 ? 'not on the VM yet' : 'unavailable';
+          else { remote = j.rows; remoteErr = null; }
+          updateCount();
+          if (pop && pop.style.display === 'block') render();
+        },
+        onerror: () => { inflight = false; remoteErr = 'VM unreachable'; if (pop && pop.style.display === 'block') render(); },
+        ontimeout: () => { inflight = false; remoteErr = 'VM slow'; if (pop && pop.style.display === 'block') render(); },
+      });
+    }
+
+    /** Metabase rows + local rows, one per order, newest first (everything). */
+    function merged() {
+      const out = new Map();
+      for (const m of (remote || [])) {
+        out.set(String(m.shipment_number), {
+          shipNo: String(m.shipment_number), shipId: m.shipment_id, t: (m.finished_at || 0) * 1000,
+          units: m.units, boxes: m.boxes, lines: m.n_lines, client: m.client, tracking: m.tracking,
+          sec: m.order_s, cat: m.cat, status: 'mb', mbStatus: m.status, src: 'canary7' });
+      }
+      for (const r of localMine()) {
+        const k = String(r.shipNo || '');
+        const m = out.get(k);
+        if (!m) { out.set(k || keyOf(r), Object.assign({ src: 'station' }, r)); continue; }
+        if (r.status === 'error' || r.status === 'exceptions') { m.status = r.status; m.err = r.err; }
+        if (!m.tracking && r.tracking) m.tracking = r.tracking;
+      }
+      return [...out.values()].sort((a, b) => b.t - a.t);
+    }
+    // 5.1.12 — only orders the packer completed: label printed here, or Canary7
+    // has the shipment past packing (staging / consigning / loading / dispatch /
+    // closed). Still finishing, errors and Exceptions hand-offs are left out.
+    const DONE_RE = /staging|consign|loading|dispatch|closed/i;
+    const isDone = r => r.status === 'done' || (r.status === 'mb' && DONE_RE.test(String(r.mbStatus || '')));
+    function mine() { return merged().filter(isDone); }
     function today() { const d = new Date().toDateString(); return mine().filter(r => new Date(r.t).toDateString() === d); }
 
     function updateCount() {
@@ -12348,6 +12549,7 @@ color: #b91c1c;
     };
     const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
     const hhmm = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const fmt = s => { s = Math.round(s); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
     const dayLabel = t => {
       const d = new Date(t), now = new Date();
       if (d.toDateString() === now.toDateString()) return 'Today';
@@ -12355,16 +12557,39 @@ color: #b91c1c;
       if (d.toDateString() === y.toDateString()) return 'Yesterday';
       return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'short' });
     };
+    function statusOf(r) {
+      if (r.status === 'mb') {
+        const s = String(r.mbStatus || 'Packed');
+        return [`✓ ${s}`, /closed|dispatch|loading|consign|staging/i.test(s) ? 'ok' : 'run'];
+      }
+      return STATUS[r.status] || ['—', ''];
+    }
+    /** The order's pack time and its ± against the team average (PT, 7 days). */
+    function timeChip(r) {
+      if (r.sec == null || r.sec < 2) return null;
+      const c = el('span', 'mp-orders-time-chip');
+      if (r.sec > 600) return null;   // 5.1.12 — a break, not a pack time: show nothing
+      c.textContent = fmt(r.sec);
+      let a = null; try { a = typeof PT !== 'undefined' && r.cat ? PT.teamAvg(r.cat) : null; } catch (_) {}
+      if (a && a.s) {
+        const d = Math.round(r.sec - a.s);
+        const pm = el('span', 'mp-pt-pm ' + (d <= 0 ? 'good' : 'slow'), `${d <= 0 ? '−' : '+'}${fmt(Math.abs(d))}`);
+        c.append(pm);
+        c.title = `Pack time ${fmt(r.sec)}: finished ${fmt(r.sec)} after your order before it. Team ${r.cat} average ${fmt(a.s)} (${a.period}).`;
+      } else c.title = `Pack time ${fmt(r.sec)}: finished ${fmt(r.sec)} after your order before it.`;
+      return c;
+    }
 
     function render() {
       if (!pop) return;
       const rows = mine();
-      pop.innerHTML = '';
+      pop.textContent = '';
       const head = el('div', 'mp-orders-head');
-      head.append(el('span', null, `Orders packed by ${me()}`), el('span', 'mp-orders-sub', `${today().length} today`));
+      head.append(el('span', null, `Orders packed by ${me()}`), el('span', 'mp-orders-sub', `${today().length} today · all desks`));
       pop.append(head);
+      if (remoteErr && !remote) pop.append(el('div', 'mp-orders-note', `Canary7 history ${remoteErr}: showing this station only.`));
       if (!rows.length) {
-        pop.append(el('div', 'mp-orders-empty', 'No orders packed on this station yet. They appear here as each box closes.'));
+        pop.append(el('div', 'mp-orders-empty', remote || remoteErr ? 'No completed orders in the last 7 days.' : 'Loading…'));
         return;
       }
       let day = '';
@@ -12373,28 +12598,71 @@ color: #b91c1c;
         const dl = dayLabel(r.t);
         if (dl !== day) { day = dl; list.append(el('div', 'mp-orders-day', dl)); }
         const row = el('div', 'mp-orders-row');
-        const st = STATUS[r.status] || ['—', ''];
+        const st = statusOf(r);
         const main = el('div', 'mp-orders-main');
         main.append(el('span', 'mp-orders-time', hhmm(r.t)), el('span', 'mp-orders-no', r.shipNo || '—'),
           el('span', 'mp-orders-st ' + st[1], st[0]));
+        const tc = timeChip(r);
+        if (tc) main.append(tc);
         const bits = [];
+        if (r.cat) bits.push(r.cat);
         if (r.units) bits.push(`${r.units} unit${r.units === 1 ? '' : 's'}`);
         if (r.boxes) bits.push(`${r.boxes} box${r.boxes === 1 ? '' : 'es'}`);
+        if (r.client) bits.push(r.client);
         if (r.tracking) bits.push(r.tracking);
         if ((r.status === 'error' || r.status === 'exceptions') && r.err) bits.push(r.err);
         const info = el('div', 'mp-orders-info');
         info.append(main, el('div', 'mp-orders-meta', bits.join(' · ')));
         row.append(info);
         if (r.shipNo) {
+          const acts = el('div', 'mp-orders-acts');
+          const rp = el('button', 'mp-orders-fix mp-orders-reprint', 'Reprint label');
+          rp.type = 'button';
+          rp.title = `Reprint the label for ${r.shipNo} at this desk`;
+          rp.addEventListener('click', ev => { ev.stopPropagation(); reprintFor(r, rp); });
+          acts.append(rp);
+          row.append(acts);
           const fix = el('button', 'mp-orders-fix', 'Update consignment');
           fix.type = 'button';
           fix.title = `Open Update Consignment for ${r.shipNo}`;
           fix.addEventListener('click', ev => { ev.stopPropagation(); hide(); log('pk_open_uc', { shipmentNo: r.shipNo }); UC.open(r.shipNo); });
-          row.append(fix);
+          acts.append(fix);
         }
         list.append(row);
       }
       pop.append(list);
+    }
+
+    /**
+     * 5.1.12 — reprint an order's label. The consignment is the one this station
+     * saw at close, else Canary7's consignment for that shipment number created
+     * closest to when the order was packed (shipment numbers repeat across
+     * clients, so "the latest" is not safe: 152085 also has an older MET625668).
+     */
+    async function reprintFor(r, btn) {
+      const reset = () => setTimeout(() => { btn.textContent = 'Reprint label'; btn.disabled = false; }, 3000);
+      btn.disabled = true; btn.textContent = 'Reprinting…';
+      try {
+        let id = r.consId || null;
+        if (!id) {
+          const res = await apiGet(`shipment/consignment&shipment_number=${encodeURIComponent(r.shipNo)}&fields=id,consignment_no,created_date&per-page=50`);
+          const arr = Array.isArray(res) ? res : (res && Array.isArray(res.items) ? res.items : []);
+          const t = (r.t || Date.now()) / 1000;
+          const best = arr.filter(c => c && c.id)
+            .map(c => ({ c, d: Math.abs(Number(c.created_date || 0) - t) }))
+            .sort((a, b) => a.d - b.d)[0];
+          if (!best || best.d > 6 * 3600) throw new Error('no label found for this order');
+          id = best.c.id;
+        }
+        await reprintLabel(id);
+        btn.textContent = '✓ Sent to printer';
+        log('pk_reprint', { shipmentNo: r.shipNo, consignmentId: id });
+      } catch (e) {
+        btn.textContent = 'Reprint failed';
+        btn.title = `Reprint failed: ${e.message}`;
+        log('pk_reprint_fail', { shipmentNo: r.shipNo, msg: e.message });
+      }
+      reset();
     }
 
     function attach(btn, view) {
@@ -12412,10 +12680,17 @@ color: #b91c1c;
         const w = pop.offsetWidth || 560;
         pop.style.left = Math.max(8, Math.min(bb.left - vb.left, vb.width - w - 8)) + 'px';
         btn.classList.add('open');
+        fetchRemote(Date.now() - lastFetch > 15000);
         log('pk_open', { count: today().length });
       });
       document.addEventListener('click', e => { if (pop && !pop.contains(e.target) && !btn.contains(e.target)) hide(); });
       updateCount();
+      fetchRemote(true);
+      setInterval(() => {
+        const v = document.getElementById('mp-tab-view');
+        if (v && v.style.display === 'none') return;   // not on the pack screen: no polling
+        fetchRemote(false);
+      }, 10000);
     }
     function hide() {
       if (pop) pop.style.display = 'none';
@@ -12423,7 +12698,184 @@ color: #b91c1c;
       if (b) b.classList.remove('open');
     }
 
-    return { upsert, note, exceptions, mine, today, attach, hide, render, get pop() { return pop; } };
+    return { upsert, note, exceptions, mine, merged, today, attach, hide, render, fetchRemote,
+             set remote(rows) { remote = rows; remoteErr = null; updateCount(); }, get pop() { return pop; } };
+  })();
+
+
+  // ═════════════════════════════════════════════════════════════════════════════
+  //  PT — pack-time strip next to "Items to Pack" (5.1.0)
+  //
+  //  Team  : today's average pack time per order for the job type being packed
+  //          (the current profile's category) only, from
+  //          Metabase card 1156 through the VM (GET /pack-times). SIBP, MIBP,
+  //          Cluster Carton, Cluster Satchel; wholesale is left out.
+  //  You   : this packer's last 10 orders today (same card, by Canary7 users.id).
+  //  Last  : this packer's last order, measured HERE: time between two pack
+  //          completions at this station (the card's definition: 2-600 s counts,
+  //          longer is a break). ± against the team average for the category.
+  //          Before the first local measurement it shows the card's last pack.
+  //  Pack time = gap between a packer's consecutive pack completions (card 780).
+  // ═════════════════════════════════════════════════════════════════════════════
+  var PT = (() => {
+    const VM_URL = 'http://192.168.1.27:8790/pack-times';
+    const POLL_MS = 60000, LKEY = 'mp_pack_last';
+    const CATS = [['SIBP', 'SIBP'], ['MIBP', 'MIBP'], ['Cluster Carton', 'Carton'], ['Cluster Satchel', 'Satchel']];
+    const NL = (typeof __NL !== 'undefined') ? __NL : null;
+    const log = (e, d) => { try { if (NL) NL.event(e, d); } catch (_) {} };
+    let strip = null, data = null, err = null, inflight = false, lastFetch = 0;
+
+    const uid = () => { try { return currentOperatorWmsId(); } catch (_) { return null; } };
+    function catOf(name) {
+      const n = String(name || '');
+      if (/cluster.*carton/i.test(n)) return 'Cluster Carton';
+      if (/cluster.*satchel/i.test(n)) return 'Cluster Satchel';
+      if (/sibp|testing\W*do\W*not\W*use/i.test(n)) return 'SIBP';
+      if (/mibp/i.test(n)) return 'MIBP';
+      return null;
+    }
+    const curCat = () => { try { return catOf(Session.profile?.name || Session.profile?.profile_name); } catch (_) { return null; } };
+    function teamAvg(cat) {
+      const t = data && data.team && data.team[cat];
+      if (!t) return null;
+      // 5.1.3 — today only (card 1156 v3 returns nothing else).
+      if (t.today && t.today.n) return { s: t.today.avg_s, n: t.today.n, period: 'today' };
+      return null;
+    }
+    const fmt = s => {
+      if (s == null || !isFinite(s)) return '—';
+      s = Math.round(s);
+      return s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    function loadLast() {
+      try {
+        const o = JSON.parse(localStorage.getItem(LKEY) || 'null');
+        return o && o.user === uid() && new Date(o.at).toDateString() === new Date().toDateString() ? o : null;
+      } catch (_) { return null; }
+    }
+    function saveLast(o) { try { localStorage.setItem(LKEY, JSON.stringify(o)); } catch (_) {} }
+
+    /** A pack just completed here (FIN.begin, before its SIBP early-out). */
+    function packed(shipNo) {
+      try {
+        const now = Date.now(), prev = loadLast(), cat = curCat();
+        if (prev && shipNo && prev.shipNo === shipNo && now - prev.at < 300000) return;   // same order, second call
+        const o = { user: uid(), at: now, shipNo: shipNo || null, cat, sec: null };
+        if (prev && prev.at) o.sec = Math.round((now - prev.at) / 1000);
+        saveLast(o);
+        log('pt_packed', { shipmentNo: shipNo, sec: o.sec, cat });
+        render();
+        setTimeout(() => fetchNow(true), 1500);
+      } catch (_) {}
+    }
+
+    function fetchNow(force) {
+      if (inflight || typeof GM_xmlhttpRequest !== 'function') return;
+      if (!force && Date.now() - lastFetch < POLL_MS - 1000) return;
+      inflight = true; lastFetch = Date.now();
+      const id = uid();
+      GM_xmlhttpRequest({
+        method: 'GET', url: VM_URL + (id ? `?user_id=${encodeURIComponent(id)}` : ''), timeout: 30000,
+        headers: { Accept: 'application/json' },
+        onload: r => {
+          inflight = false;
+          let j = null; try { j = JSON.parse(r.responseText || 'null'); } catch (_) {}
+          if (r.status >= 400 || !j || j.ok === false) { err = r.status === 404 ? 'not on the VM yet' : 'unavailable'; }
+          else { data = j; err = null; }
+          render();
+        },
+        onerror: () => { inflight = false; err = 'VM unreachable'; render(); },
+        ontimeout: () => { inflight = false; err = 'VM slow'; render(); },
+      });
+    }
+
+    // 5.1.10 — long labels when the title bar has room, short ones when it does not.
+    let compact = false, longW = 0;
+    const LB = (long, short) => compact ? short : long;
+    function fit() {
+      try {
+        if (!strip || !strip.isConnected) return;
+        let spW = 0; document.querySelectorAll('.mp-titlebar-sp').forEach(e => { spW += e.offsetWidth || 0; });
+        if (!compact && strip.scrollWidth > strip.clientWidth + 1) { longW = strip.scrollWidth; compact = true; render(true); }
+        else if (compact && longW && strip.clientWidth + spW >= longW + 4) { compact = false; render(true); }
+      } catch (_) {}
+    }
+    const chip = (cls, label, val, title) => {
+      const c = document.createElement('span');
+      c.className = 'mp-pt-chip' + (cls ? ' ' + cls : '');
+      if (title) c.title = title;
+      const l = document.createElement('span'); l.className = 'mp-pt-l'; l.textContent = label;
+      const v = document.createElement('span'); v.className = 'mp-pt-v'; v.textContent = val;
+      c.append(l, v);
+      return c;
+    };
+
+    function render(fromFit) {
+      if (!strip) return;
+      try {
+        const cat = curCat();
+        const out = [];
+        // 5.1.2 — team average for the job type this packer is packing only.
+        const short = cat ? (CATS.find(c => c[0] === cat) || [cat, cat])[1] : null;
+        const a = cat ? teamAvg(cat) : null;
+        out.push(chip('mp-pt-teamavg', short ? LB(`Team avg per order · ${short}`, `Team · ${short}`) : LB('Team avg per order', 'Team'), a ? fmt(a.s) : '—',
+          !cat ? 'Pick a packing profile (SIBP, MIBP, Cluster Carton or Cluster Satchel) to see the team average'
+            : a ? `Team ${cat} today: ${fmt(a.s)} average per order over ${a.n} orders`
+            : `Team ${cat}: no orders today yet${err ? ` (${err})` : ''}`));
+
+        const u = data && data.user;
+        out.push(chip('mp-pt-you', LB('You · Last 10 Shipments', 'You (10)'), u && u.avg_s != null ? fmt(u.avg_s) : '—',
+          u ? `Your average over your last ${u.n} order${u.n === 1 ? '' : 's'} today (breaks over 10 min and wholesale left out)` : 'No orders of yours today yet'));
+
+        // Last order: measured here when possible, else the card's last pack.
+        const L = loadLast();
+        let sec = null, lcat = cat, ref = null, src = '';
+        if (L && L.sec != null) { sec = L.sec; lcat = L.cat || cat; ref = L.shipNo; src = 'measured at this station'; }
+        else if (u && u.last_s != null) { sec = u.last_s; lcat = u.last_cat || cat; ref = u.last_ref; src = 'from Canary7'; }
+        const last = chip('mp-pt-last', LB('Last Shipment', 'Last'), sec == null ? '—' : fmt(sec));
+        if (sec != null && sec > 600) {
+          last.classList.add('brk');
+          last.title = `${ref || 'Last order'}: ${fmt(sec)} since the pack before it, over 10 minutes, so it counts as a break.`;
+        } else if (sec != null) {
+          const a = teamAvg(lcat);
+          if (a && a.s) {
+            const d = Math.round(sec - a.s);
+            const pm = document.createElement('span');
+            pm.className = 'mp-pt-pm ' + (d <= 0 ? 'good' : 'slow');
+            pm.textContent = `${d <= 0 ? '−' : '+'}${fmt(Math.abs(d))}`;
+            last.append(pm);
+            last.title = `${ref || 'Last order'}: ${fmt(sec)} (${src}). Team ${lcat} average ${fmt(a.s)}, so ${d <= 0 ? `${fmt(-d)} faster` : `${fmt(d)} slower`}.`;
+          } else last.title = `${ref || 'Last order'}: ${fmt(sec)} (${src})`;
+        } else last.title = 'Pack an order to see its time';
+        out.push(last);
+
+        strip.textContent = '';
+        strip.append(...out);
+        strip.classList.toggle('stale', !!err && !data);
+        if (!fromFit) fit();
+      } catch (_) {}
+    }
+
+    function attach(host) {
+      if (strip && strip.isConnected) return;
+      strip = document.createElement('div');
+      strip.className = 'mp-pt';
+      strip.id = 'mp-pt';
+      host.append(strip);
+      render();
+      fetchNow(true);
+      window.addEventListener('resize', () => fit());
+      setInterval(() => {
+        if (!strip || !strip.isConnected) return;
+        const v = document.getElementById('mp-tab-view');
+        if (v && v.style.display === 'none') return;   // not on the pack screen: no polling
+        fetchNow(false);
+        render();   // the profile may have changed
+      }, 5000);
+    }
+
+    return { attach, packed, render, fetchNow, catOf, teamAvg, set data(d) { data = d; err = null; render(); }, get data() { return data; } };
   })();
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -12439,9 +12891,9 @@ color: #b91c1c;
       // 10–11 Sep, so anyone checking the running build was told the wrong
       // answer with total confidence. GM_info is absent in the Node test
       // harness, hence the literal fallback.
-      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.1.0-test.8',
+      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.1.13',
       Session, ShipmentCache, SourceToteCache, Workflow, get R() { return R; }, EventLog, PF, EP, FK, LV, TG, SL, AB, CF, FIN, JR, SG, OB, UC,
-      unassignBlockedReason, syncUnassignBusy, flashNote, showMultiToteModal, renderShipCard, unitsInCurrentBox, refuseEmptyBoxClose, onCartonConfirmScan, showClosePrompt, updateCloseButtonReady, ExpectedCartonCache, unassignNeedsHandoff, unassignAfterHandoff, PK,
+      unassignBlockedReason, syncUnassignBusy, flashNote, showMultiToteModal, renderShipCard, unitsInCurrentBox, refuseEmptyBoxClose, onCartonConfirmScan, showClosePrompt, updateCloseButtonReady, ExpectedCartonCache, PK, PT,
       // v3.7.0 — error log internals, so the pipeline can be inspected from
       // the console on a bench instead of guessed at from null columns.
       ShipmentSnapshot, PickerByTote, reportPackError, ERROR_LOG_URL,
