@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.1.0
+// @version      1.2.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -363,7 +363,9 @@
  --text:#14153f;--muted:#5f6372;--brand:#f26247;--brand-hover:#e0543b;--brand-subtle:#fdece7;--brand-on-subtle:#a52f19;--on-brand:#14153f;
  --focus:#4f7cff;--ok-bg:#def4e6;--ok-fg:#186a3c;--warn-bg:#fbeecf;--warn-fg:#855400;--crit-bg:#fde2de;--crit-fg:#a3261a;--info-bg:#e0eafc;--info-fg:#2a4f9e;
  --mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;--font:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
- position:fixed;top:0;left:0;right:0;bottom:0;z-index:2000;background:var(--bg);color:var(--text);font:14px/1.45 var(--font);display:flex;flex-direction:column;}
+ position:relative;flex:1;min-height:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--font);display:flex;flex-direction:column;}
+#mrp-tab-view{display:flex;flex-direction:column;height:calc(100vh - 55px);overflow:hidden;padding:0;position:relative;}
+#mrp-tab-view.mrp-overlay{position:fixed;inset:0;height:auto;z-index:2000;}
 #mrp-root[data-theme="dark"]{--bg:#0f1114;--surface:#15181c;--subtle:#1a1e23;--hover:#1e2329;--sunken:#0b0d10;--border:rgb(255 255 255/.08);--border-strong:rgb(255 255 255/.16);
  --text:#edeff2;--muted:#9ea4ad;--brand:#f5836a;--brand-hover:#ff9a84;--brand-subtle:rgb(245 131 106/.14);--brand-on-subtle:#ffb4a3;--on-brand:#0f1114;
  --focus:#6ea8ff;--ok-bg:rgb(60 190 120/.16);--ok-fg:#86e0ab;--warn-bg:rgb(240 190 80/.16);--warn-fg:#f2cf72;--crit-bg:rgb(255 110 100/.16);--crit-fg:#ff9f9b;--info-bg:rgb(110 160 255/.16);--info-fg:#a8cbff;
@@ -482,8 +484,12 @@
 .mrp-toast{position:absolute;left:12px;right:12px;bottom:70px;background:var(--text);color:var(--surface);border-radius:6px;padding:10px 12px;font-size:13px;z-index:8;transition:opacity .18s;}
 .mrp-toast[data-show="0"]{opacity:0;pointer-events:none;}
 .mrp-crash{background:var(--crit-bg);color:var(--crit-fg);padding:12px;border-radius:6px;font:12px var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;}
+/* Sidebar nav item: same pattern as Malpa Pick (coral on C7's dark sidebar) */
 #mrp-nav-li{order:-1;}
-.mrp-nav-icon{display:inline-block;width:20px;margin-right:8px;text-align:center;color:#f26247;font-weight:700;}
+#mrp-nav{display:flex !important;align-items:center;gap:10px;padding:10px 12px;color:#f5836a !important;font-weight:600;cursor:pointer;transition:background .1s;text-decoration:none !important;position:relative;}
+#mrp-nav:hover{background:rgb(245 131 106/.12);}
+#mrp-nav .mrp-nav-icon{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;}
+#mrp-nav .mrp-nav-label{font-size:17px;font-weight:600;}
 @media (min-width:768px){#mrp-root .mrp-body,#mrp-root .mrp-foot{width:100%;max-width:520px;margin:0 auto;}}
 `;
     document.head.appendChild(st);
@@ -502,6 +508,9 @@
       if (nav === e.target || nav.contains(e.target)) { e.preventDefault(); e.stopPropagation(); open(); }
     }, true);
   }
+  // Stock moving up into a pick face: a box with an up arrow.
+  const NAV_ICON = '<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12v5h14v-5"/><path d="M10 13V3"/><path d="M6 7l4-4 4 4"/></svg>';
+
   function injectNav() {
     attachNavClick();
     if (document.getElementById('mrp-nav')) return;
@@ -511,23 +520,122 @@
     li.id = 'mrp-nav-li'; li.className = 'nav-item ng-star-inserted';
     const a = document.createElement('a');
     a.id = 'mrp-nav'; a.className = 'nav-link ng-star-inserted'; a.setAttribute('href', 'javascript:void(0)');
-    a.innerHTML = '<span class="mrp-nav-icon">&#8645;</span><span class="mrp-nav-label">Malpa Replen</span>';
+    a.innerHTML = '<span class="mrp-nav-icon">' + NAV_ICON + '</span><span class="mrp-nav-label">Malpa Replen</span>';
     li.appendChild(a);
     ul.insertBefore(li, ul.firstChild);
   }
 
   // ---------------------------------------------------------------------------
-  // 8. SHELL  (own fixed root on <body>; never reparents or restyles C7)
+  // 8. SHELL  (a real C7 tab, same framework as malpa-transfer / malpa-pick;
+  //            falls back to a full-screen panel if the screen has no tab bar)
+  //
+  // Angular switches tabs by toggling the .active CLASS. An inline display:none
+  // beats a class, so a C7 pane we hide that way is dead until reload unless we
+  // put it back. Bookkeeping is on each pane's dataset (mrpPrevDisplay), which
+  // makes hiding idempotent: a second hide can never record our own 'none' as
+  // the "previous" value (the malpa-receiving bug).
   // ---------------------------------------------------------------------------
   const PENCIL = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+  const T7 = { mode: null, bar: null, content: null, prevLi: null, prevPanel: null, obs: null, net: null, activatedAt: 0, syncing: false, sbMin: false, brMin: false };
+
+  function measureHeight() {
+    const panel = document.getElementById('mrp-tab-view');
+    if (!panel || T7.mode !== 'tab') return;
+    const vv = window.visualViewport;
+    const h = Math.floor((vv ? vv.height : window.innerHeight) - panel.getBoundingClientRect().top);
+    if (h > 100) { panel.style.height = h + 'px'; panel.style.maxHeight = h + 'px'; }
+  }
+
+  function otherPanels() {
+    if (!T7.content) return [];
+    return Array.from(T7.content.querySelectorAll(':scope > tab, :scope > .tab-pane')).filter(p => p.id !== 'mrp-tab-view');
+  }
+  function otherLis() {
+    if (!T7.bar) return [];
+    return Array.from(T7.bar.querySelectorAll('li.nav-item')).filter(li => li.id !== 'mrp-tab-li');
+  }
+  function setLiActive(li, on) {
+    if (!li) return;
+    li.classList.toggle('active', on);
+    const a = li.querySelector('a.nav-link');
+    if (a) { a.classList.toggle('active', on); a.setAttribute('aria-selected', on ? 'true' : 'false'); }
+  }
+  function hideOthers() {
+    otherPanels().forEach(p => {
+      if (p.dataset.mrpPrevDisplay === undefined) p.dataset.mrpPrevDisplay = p.style.display || '';
+      p.style.display = 'none';
+    });
+  }
+  function restoreOthers() {
+    otherPanels().forEach(p => {
+      if (p.dataset.mrpPrevDisplay !== undefined) { p.style.display = p.dataset.mrpPrevDisplay; delete p.dataset.mrpPrevDisplay; }
+    });
+  }
+  function ourTabActive() {
+    if (T7.mode === 'overlay') return true;
+    const p = document.getElementById('mrp-tab-view');
+    return !!(p && p.classList.contains('active'));
+  }
+  function showOurs() {
+    const li = document.getElementById('mrp-tab-li'), panel = document.getElementById('mrp-tab-view');
+    if (!li || !panel || T7.mode !== 'tab') return;
+    T7.syncing = true;
+    otherLis().forEach(o => setLiActive(o, false));
+    hideOthers();
+    setLiActive(li, true);
+    panel.classList.add('active');
+    panel.style.display = '';
+    T7.activatedAt = Date.now();
+    T7.syncing = false;
+    setTimeout(measureHeight, 30);
+    focusLater();
+  }
+  function hideOurs() {
+    const li = document.getElementById('mrp-tab-li'), panel = document.getElementById('mrp-tab-view');
+    if (!li || !panel || T7.mode !== 'tab') return;
+    T7.syncing = true;
+    setLiActive(li, false);
+    panel.classList.remove('active');
+    panel.style.display = 'none';
+    restoreOthers();
+    T7.syncing = false;
+  }
+  /** Whoever C7 activates wins - except Angular's own re-render just after we took the screen. */
+  function syncTabs() {
+    if (T7.syncing || T7.mode !== 'tab') return;
+    const li = document.getElementById('mrp-tab-li');
+    if (!li) return;
+    const others = otherLis().filter(o => o.classList.contains('active'));
+    if (others.length && li.classList.contains('active') && Date.now() - T7.activatedAt < 1200) { showOurs(); return; }
+    if (others.length) hideOurs();
+  }
+  // Capture phase: give C7's panes back BEFORE Angular's own click handler runs.
+  function onTabBarClick(e) {
+    const li = e.target.closest ? e.target.closest('li.nav-item') : null;
+    if (!li || li.id === 'mrp-tab-li') return;
+    hideOurs();
+    // With only one other tab, Angular sees no state change and will not
+    // re-activate it - so we do.
+    setLiActive(li, true);
+  }
+  function watchTabs() {
+    if (T7.obs || !T7.bar) return;
+    T7.obs = new MutationObserver(syncTabs);
+    T7.obs.observe(T7.bar, { attributes: true, subtree: true, attributeFilter: ['class'] });
+    if (T7.content) T7.obs.observe(T7.content, { childList: true });
+    T7.bar.addEventListener('click', onTabBarClick, true);
+    T7.net = setInterval(syncTabs, 400);
+  }
 
   function buildShell() {
     let root = document.getElementById('mrp-root');
     if (root) return root;
+    const panel = document.createElement('div');
+    panel.id = 'mrp-tab-view';
     root = document.createElement('div');
     root.id = 'mrp-root';
     root.innerHTML =
-      '<div class="mrp-bar"><button class="mrp-close" data-act="hide" aria-label="Back to Canary7">&times;</button>' +
+      '<div class="mrp-bar">' +
       '<div class="mrp-title" id="mrp-title">Malpa Replen</div>' +
       '<button class="mrp-theme" data-act="theme" id="mrp-theme-btn"></button>' +
       '<button class="mrp-hist-btn" data-act="hist" id="mrp-hist-btn" aria-expanded="false">History <b id="mrp-hist-count">0</b></button></div>' +
@@ -536,11 +644,81 @@
       '<div class="mrp-hist" id="mrp-hist" hidden></div>' +
       '<div id="mrp-overlay"></div>' +
       '<div class="mrp-toast" id="mrp-toast" data-show="0" role="status" aria-live="polite"></div>';
-    document.body.appendChild(root);
+    panel.appendChild(root);
     root.addEventListener('click', onClick);
     root.addEventListener('keydown', onKey);
     root.addEventListener('input', onInput);
+
+    const bar = document.querySelector('ul.nav.nav-tabs[role="tablist"]');
+    const content = document.querySelector('div.tab-content');
+    if (bar && content) {
+      T7.mode = 'tab'; T7.bar = bar; T7.content = content;
+      T7.prevLi = bar.querySelector('li.nav-item.active');
+      T7.prevPanel = content.querySelector(':scope > .tab-pane.active, :scope > tab.active');
+      const li = document.createElement('li');
+      li.id = 'mrp-tab-li';
+      li.className = 'nav-item';
+      li.innerHTML = '<a class="nav-link" aria-selected="false" href="javascript:void(0)" style="display:inline-flex;align-items:center;gap:6px;padding-right:8px;">' +
+        'Malpa Replen<span id="mrp-tab-close" title="Close (Esc)" style="display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;' +
+        'font-size:14px;line-height:1;color:#384042;cursor:pointer;opacity:.6;margin-left:2px;-webkit-tap-highlight-color:transparent;">x</span></a>';
+      bar.appendChild(li);
+      li.querySelector('#mrp-tab-close').addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); closeUI(); });
+      li.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#mrp-tab-close')) return; e.preventDefault(); showOurs(); });
+      panel.className = 'tab-pane';
+      content.appendChild(panel);
+      watchTabs();
+      window.addEventListener('resize', measureHeight);
+      if (window.visualViewport) window.visualViewport.addEventListener('resize', measureHeight);
+    } else {
+      // No tab bar on this screen: still usable, as a full-screen panel with its own close.
+      T7.mode = 'overlay';
+      panel.className = 'mrp-overlay';
+      const x = document.createElement('button');
+      x.className = 'mrp-close'; x.setAttribute('data-act', 'close'); x.setAttribute('aria-label', 'Close Malpa Replen'); x.innerHTML = '&times;';
+      const barEl = root.querySelector('.mrp-bar');
+      barEl.insertBefore(x, barEl.firstChild);
+      document.body.appendChild(panel);
+    }
+    // Minimise C7's sidebar for screen space, as the other Malpa screens do; restored on close.
+    T7.sbMin = document.body.classList.contains('sidebar-minimized');
+    T7.brMin = document.body.classList.contains('brand-minimized');
+    document.body.classList.add('sidebar-minimized', 'brand-minimized');
     return root;
+  }
+
+  /**
+   * Close the tab. Canary7's tabs are left exactly as they were. Malpa Replen's
+   * own state (profile, current job, history) stays in memory, so reopening
+   * from the sidebar resumes the same job - nothing is unassigned here.
+   */
+  function closeUI() {
+    if (T7.obs) { T7.obs.disconnect(); T7.obs = null; }
+    if (T7.net) { clearInterval(T7.net); T7.net = null; }
+    if (T7.bar) T7.bar.removeEventListener('click', onTabBarClick, true);
+    window.removeEventListener('resize', measureHeight);
+    if (window.visualViewport) window.visualViewport.removeEventListener('resize', measureHeight);
+    T7.syncing = true;
+    if (!T7.sbMin) document.body.classList.remove('sidebar-minimized');
+    if (!T7.brMin) document.body.classList.remove('brand-minimized');
+    const li = document.getElementById('mrp-tab-li');
+    const wasActive = !!(li && li.classList.contains('active'));
+    if (T7.mode === 'tab') restoreOthers();
+    if (li) li.remove();
+    const panel = document.getElementById('mrp-tab-view');
+    if (panel) panel.remove();
+    // Only hand the screen to another tab if ours was the one showing.
+    if (T7.mode === 'tab' && wasActive) {
+      const lis = T7.bar ? Array.from(T7.bar.querySelectorAll('li.nav-item')) : [];
+      const panes = T7.content ? Array.from(T7.content.querySelectorAll(':scope > tab, :scope > .tab-pane')) : [];
+      const pli = T7.prevLi && document.contains(T7.prevLi) ? T7.prevLi : lis[lis.length - 1];
+      const ppn = T7.prevPanel && document.contains(T7.prevPanel) ? T7.prevPanel : panes[panes.length - 1];
+      setLiActive(pli, true);
+      if (ppn) { ppn.classList.add('active'); ppn.style.display = ''; }
+    }
+    T7.syncing = false;
+    T7.mode = null; T7.bar = null; T7.content = null;
+    S.sheet = null; S.histOpen = false;
+    R.open = false;
   }
 
   // Light / dark. The operator's choice is remembered on this handheld; until
@@ -1033,7 +1211,7 @@
     if (!el) return;
     const act = el.dataset.act;
     try {
-      if (act === 'hide') return hide();
+      if (act === 'close') return closeUI();
       if (act === 'theme') return toggleTheme();
       if (act === 'hist') { S.histOpen = !S.histOpen; return render(); }
       if (act === 'reload') { S.profilesError = null; render(); return loadProfiles().then(() => { render(); prefetchAllJobs(); }); }
@@ -1057,7 +1235,7 @@
 
   function onKey(e) {
     if (e.key === 'Escape') {
-      if (S.sheet) { S.sheet = null; render(); } else if (S.histOpen) { S.histOpen = false; render(); } else hide();
+      if (S.sheet) { S.sheet = null; render(); } else if (S.histOpen) { S.histOpen = false; render(); } else closeUI();
       return;
     }
     if (e.key !== 'Enter') return;
@@ -1117,7 +1295,7 @@
   function focusLater() {
     setTimeout(() => {
       const root = document.getElementById('mrp-root');
-      if (!root || root.hidden) return;
+      if (!root || !ourTabActive()) return;   // another C7 tab is in front: leave focus alone
       const el = focusTarget();
       if (!el || document.activeElement === el) return;
       const a = document.activeElement;
@@ -1134,8 +1312,9 @@
     try {
       injectCSS();
       captureSessionId();
-      const root = buildShell();
-      root.hidden = false; R.open = true;
+      buildShell();
+      R.open = true;
+      showOurs();   // no-op in overlay mode
       applyTheme();
       if (!R.history.length) loadHistory();
       render();
@@ -1143,13 +1322,6 @@
       else if (S.screen === 'profiles') prefetchAllJobs();
       loadTeamProgress();
     } catch (err) { crash(err); }
-  }
-
-  /** Back to Canary7 without losing anything: the job stays assigned and on screen. */
-  function hide() {
-    const root = document.getElementById('mrp-root');
-    if (root) root.hidden = true;
-    R.open = false;
   }
 
   function crash(err) {
@@ -1167,7 +1339,7 @@
   // 15. DEBUG HANDLE + BOOT
   // ---------------------------------------------------------------------------
   window.__malpaReplenMenu = {
-    VERSION, S, R, open, hide, toggleTheme, currentTheme,
+    VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
     handleScan, confirmUnits, selectProfile, skipTo, retry
   };
