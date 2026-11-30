@@ -463,8 +463,11 @@ def build_ticket(macro_result: dict, requester: dict, ctx: dict, author_id=None,
                            f"so the order has moved to back order.")
     comment.setdefault("public", True)
     if author_id:
+        # Same shape as the Retool Returns app (submitter_id + assignee_id = its team agent, Malpa
+        # Returns): here the team agent is the API user, Inventory Management.
         comment["author_id"] = author_id
         t["submitter_id"] = author_id
+        t["assignee_id"] = author_id
     t["comment"] = comment
     subject = fill_tokens(t.get("subject") or "Insufficient stock - order {order_number} moved to back order", ctx)
     t["subject"] = subject.replace(ph, ctx["order_number"]) if ph else subject

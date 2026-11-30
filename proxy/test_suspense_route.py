@@ -217,7 +217,7 @@ def test_ticket_fills_order_and_sku_and_is_sent_by_the_api_agent():
     assert t["subject"] == "Order S1, S2 Inventory Issue"
     assert {"id": 20404017733913, "value": "S1, S2"} in t["custom_fields"]                 # field set too
     assert {"id": 19513272295705, "value": "inventory_error"} in t["custom_fields"]        # macro's own field kept
-    assert t["comment"]["author_id"] == 5049 and t["submitter_id"] == 5049                 # NOT the requester
+    assert t["comment"]["author_id"] == 5049 and t["submitter_id"] == 5049 and t["assignee_id"] == 5049   # NOT the requester
     assert t["requester_id"] == 77 and t["organization_id"] == 9
     assert "{{ticket.requester.first_name}}" in h                                           # Zendesk's own placeholder left alone
 
