@@ -458,6 +458,55 @@ const USERS = [
   delete sandbox.matchMedia;
   ok('dark tokens defined in the CSS', src.indexOf('#mrp-root[data-theme="dark"]{--bg:#0f1114') !== -1);
 
+  console.log('\n18. Real C7 tab (same framework as transfer / pick)');
+  T.closeUI();
+  ok('closing the overlay removed it', !sandbox.document.getElementById('mrp-tab-view'));
+  const tabs = addFakeTabs();
+  T.open();
+  const ourLi = sandbox.document.getElementById('mrp-tab-li');
+  const ourPane = sandbox.document.getElementById('mrp-tab-view');
+  eq('tab mode', T.T7.mode, 'tab');
+  ok('our tab is the last one in the tab bar', tabs.bar.children[tabs.bar.children.length - 1] === ourLi);
+  ok('tab is labelled Malpa Replen with a close x', /Malpa Replen/.test(ourLi.innerHTML) && !!sandbox.document.getElementById('mrp-tab-close'));
+  ok('our pane sits in C7 tab-content as an active tab-pane', ourPane.parentNode === tabs.panes && ourPane.classList.contains('tab-pane') && ourPane.classList.contains('active'));
+  ok('our tab is active, C7 tabs are not', ourLi.classList.contains('active') && !tabs.second.li.classList.contains('active'));
+  eq('C7 panes hidden with their previous display remembered', [tabs.first.pane.style.display, tabs.second.pane.style.display, tabs.second.pane.dataset.mrpPrevDisplay], ['none', 'none', '']);
+  T.showOurs(); T.showOurs();
+  eq('showing twice is idempotent (never records our own none)', tabs.second.pane.dataset.mrpPrevDisplay, '');
+  ok('C7 sidebar minimised for screen space', sandbox.document.body.classList.contains('sidebar-minimized'));
+
+  // Angular re-activates a pane right after we take the screen: hold on (grace window).
+  tabs.second.li.classList.add('active');
+  T.syncTabs();
+  ok('within the grace window we keep the screen', ourPane.classList.contains('active') && tabs.second.pane.style.display === 'none');
+
+  // Later, the operator taps a C7 tab: C7 wins and its panes come back.
+  T.T7.activatedAt = 0;
+  tabs.first.li.classList.add('active');
+  T.syncTabs();
+  eq('C7 tab tapped: ours steps back', [ourPane.classList.contains('active'), ourPane.style.display, ourLi.classList.contains('active')], [false, 'none', false]);
+  eq('C7 panes restored and bookkeeping cleared', [tabs.first.pane.style.display, tabs.second.pane.style.display, tabs.first.pane.dataset.mrpPrevDisplay], ['', '', undefined]);
+
+  // Sidebar again: our tab comes back to the front with the same job.
+  const jobBefore = T.S.cur && T.S.cur.jiId;
+  T.open();
+  ok('reopening shows our tab again', ourPane.classList.contains('active') && tabs.first.pane.style.display === 'none');
+  eq('only one Malpa Replen tab ever', tabs.bar.children.filter((c) => c.id === 'mrp-tab-li').length, 1);
+  eq('same job still on screen', T.S.cur && T.S.cur.jiId, jobBefore);
+
+  tabs.first.li.classList.remove('active'); tabs.second.li.classList.remove('active');
+  T.closeUI();
+  ok('close removes our tab and pane', !sandbox.document.getElementById('mrp-tab-li') && !sandbox.document.getElementById('mrp-tab-view'));
+  eq('C7 panes visible and clean after close', [tabs.first.pane.style.display, tabs.second.pane.style.display, tabs.second.pane.dataset.mrpPrevDisplay], ['', '', undefined]);
+  ok('the tab that was active before we opened is active again', tabs.second.li.classList.contains('active') && tabs.second.pane.classList.contains('active'));
+  ok('sidebar restored', !sandbox.document.body.classList.contains('sidebar-minimized'));
+  eq('state kept in memory for the next open', T.S.cur && T.S.cur.jiId, jobBefore);
+
+  console.log('\n19. Sidebar item matches Malpa Pick');
+  const navA = sandbox.document.getElementById('mrp-nav');
+  ok('icon is an SVG and the label reads Malpa Replen', /<svg/.test(navA.innerHTML) && /mrp-nav-label">Malpa Replen/.test(navA.innerHTML));
+  ok('coral 17px semibold, like Malpa Pick', src.indexOf('#mrp-nav{display:flex !important') !== -1 && src.indexOf('color:#f5836a !important') !== -1 && src.indexOf('#mrp-nav .mrp-nav-label{font-size:17px;font-weight:600;}') !== -1);
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })();

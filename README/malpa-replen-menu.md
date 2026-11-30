@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.1.0.
+Version 1.2.0.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -11,7 +11,8 @@ that screen) can stay installed alongside it; they use different prefixes (`mrp-
 
 ## What the operator does
 
-1. Tap **Malpa Replen** in the sidebar, then tap a profile. The first job is on screen at once.
+1. Tap **Malpa Replen** in the sidebar. It opens as a **Malpa Replen** tab at the end of Canary7's tab
+   bar, like Malpa Pick and Malpa Transfer. Tap a profile: the first job is on screen at once.
 2. Scan the **item** (item code or any of its barcodes).
 3. **Units** are pre-filled with the job quantity. Press Enter, or change them with − / +.
 4. Scan the **check digit** on the to-location. The move saves in the background and the next job
@@ -29,7 +30,7 @@ On the job screen:
 | **To-location contents** | Every SKU already in that bin and its quantity in EA. The job's item is marked "This item". |
 | **Skip job** | Takes the job off you, asks who should get it (everyone with the Receiver role, search as you type), then starts your next job. **Leave unassigned** puts it back in the pool. |
 | **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
-| **×** (top left) | Back to Canary7 without losing anything. The job stays assigned and on screen. |
+| **Malpa Replen tab** | Tap another Canary7 tab to switch away and the job waits. Tap the Malpa Replen tab (or the sidebar item) to come back to the same job. The **x** on the tab (or Esc) closes it; nothing is unassigned, and reopening resumes the same job. |
 | **History** | Today's moves on this handheld: Saving, Saved, Failed, Check, Skipped. |
 | **Sun / moon** (top bar) | Switches between light and dark mode. The choice is remembered on that handheld; until someone chooses, it follows the device's own setting. Dark uses the Malpa Portal's dark palette. |
 
@@ -87,10 +88,12 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED` (82 at 1.1.0). The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (104 at 1.2.0). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
-reassign, the 1150 empty list, profiles with no verifications, and the light / dark toggle.
+reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab
+framework (Canary7's panes hidden and restored with dataset bookkeeping, the grace window, close
+handing the screen back to the tab that was active).
 
 Ship with the `release-userscript` skill. Bump `@version` **and** the `VERSION` constant together,
 or Tampermonkey will not update the handhelds.
@@ -111,7 +114,7 @@ or Tampermonkey will not update the handhelds.
 - **Labour tracking.** Canary7's screen calls `startInstructionActivity` for shift users. This
   screen doesn't yet.
 - **Exit and Skip unassign the job.** Jobs are often pre-assigned to an operator when the replen
-  runs. Exit releases it, the same as Canary7's own Exit button. **×** keeps it.
+  runs. Exit releases it, the same as Canary7's own Exit button. Closing or switching tabs keeps it.
 - **Not yet tried on a TC51.** Everything above is checked offline and against Canary7's code. The
   first live run should be one job on the MA-TRL test account or a low-risk bin, with the console
   open.
