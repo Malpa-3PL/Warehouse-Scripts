@@ -244,8 +244,12 @@ def verify_operator(token: str, username: str, warehouse_id: str, probe=None) ->
     """True when this bearer is a live Canary7 session that can see `username`.
 
     Canary7 has no confirmed "who am I" route, so this reads configuration/user for the
-    claimed username with the caller's own token (the same read Malpa Replen's Skip list
+    claimed user with the caller's own token (the same read Malpa Replen's Skip list
     makes from every handheld). A dead or forged token gets 401/403 and is refused.
+
+    The handheld's claim is localStorage "username", which Canary7 fills with the user's
+    DISPLAY NAME ("Zaynne Varcoe"), not the login ("zaynne@..."). Measured 1 Dec 2026. So
+    the claim is looked up as a login first, then as a name; either exact match passes.
     """
     if not token or len(token) < 20 or not username:
         return False
@@ -253,19 +257,31 @@ def verify_operator(token: str, username: str, warehouse_id: str, probe=None) ->
     now = time.time()
     if _auth_cache.get(key, 0) > now:
         return True
+    want = username.strip().lower()
 
-    def _probe():
+    def _lookup(field):
         r = requests.get(
             f"{C7_BASE}/index.php",
-            params={"r": "configuration/user", "username": username, "per-page": 5, "fields": "id,username"},
+            params={"r": "configuration/user", field: username, "per-page": 5, "fields": "id,username,name"},
             headers={"Authorization": f"Bearer {token}", "x-warehouse-id": warehouse_id, "Origin": C7_ORIGIN,
                      "Accept": "application/json"},
             timeout=10,
         )
         if r.status_code != 200:
-            return False
+            log.info("[suspense] operator check: %s lookup answered %s", field, r.status_code)
+            return None   # dead / forged token: no point trying the other field
         body = r.json()
-        return isinstance(body, list) and any(str(u.get("username", "")).lower() == username.lower() for u in body)
+        return isinstance(body, list) and any(str(u.get(field, "")).strip().lower() == want for u in body)
+
+    def _probe():
+        for field in ("username", "name"):
+            hit = _lookup(field)
+            if hit is None:
+                return False
+            if hit:
+                return True
+        log.info("[suspense] operator check: no Canary7 user with login or name %r", username)
+        return False
 
     try:
         okay = (probe or _probe)()
