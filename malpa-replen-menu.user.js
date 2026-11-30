@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.5.0
+// @version      1.6.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -545,7 +545,8 @@
 .mrp-stepper input{height:44px;text-align:center;font:700 22px var(--mono);border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);color:var(--text);min-width:0;}
 .mrp-stepper .mrp-btn{font-size:15px;padding:0 12px;border-color:var(--brand);}
 .mrp-foot{display:flex;justify-content:space-between;gap:8px;padding:4px 8px 6px;background:var(--surface);flex-shrink:0;}
-.mrp-foot .mrp-btn{min-width:90px;height:32px;padding:0 12px;font-size:13px;}
+.mrp-foot .mrp-btn{min-width:80px;height:32px;padding:0 10px;font-size:13px;}
+.mrp-foot .mrp-btn:disabled{opacity:.4;}
 .mrp-scrim{position:absolute;inset:0;background:rgb(20 21 63/.35);z-index:5;}
 .mrp-sheet{position:absolute;left:0;right:0;bottom:0;background:var(--surface);border-radius:14px 14px 0 0;padding:14px;display:flex;flex-direction:column;gap:8px;z-index:6;max-height:75%;box-shadow:0 -8px 30px rgb(20 21 63/.25);}
 .mrp-sheet h2{font-size:15px;margin:0;}
@@ -1050,6 +1051,30 @@
     execute();
   }
 
+  /** The step before the current one on this job, or null on the first step. */
+  function prevStage() {
+    if (S.screen !== 'job' || !S.cur) return null;
+    if (S.locEdit) return S.stage;                       // Back just closes the change-location field
+    const stages = jobStages(), i = stages.indexOf(S.stage);
+    return i > 0 ? stages[i - 1] : null;
+  }
+
+  /**
+   * Back one step. Going back to the bin step on a NEW job empties the to-location
+   * again so a different location can be scanned; going back to units keeps the
+   * number entered but asks for a fresh confirm (and a fresh short-move warning).
+   */
+  function goBack() {
+    if (S.locEdit) { S.locEdit = false; R.locQuery = ''; R.locResults = null; render(); return; }
+    const to = prevStage();
+    if (!to) return;
+    if (to === 'bin' && S.cur.to.isNew) { S.to = { id: null, code: '', cd: null, lp: false, isNew: true, stock: [] }; R.locQuery = ''; R.locResults = null; }
+    if (to === 'lp') S.container = '';
+    if (to === 'units') S.shortOk = false;
+    S.stage = to; S.msg = null;
+    render();
+  }
+
   /** Commit in the background (serialised), move to the next job now. */
   function execute() {
     const j = S.cur, n = Number(S.units);
@@ -1397,7 +1422,11 @@
     const f = document.getElementById('mrp-foot');
     if (S.screen !== 'job') { f.hidden = true; f.innerHTML = ''; return; }
     f.hidden = false;
-    f.innerHTML = '<button class="mrp-btn mrp-ghost" data-act="exit">Exit</button><button class="mrp-btn" data-act="skip">Skip job &rsaquo;</button>';
+    // Back steps to the previous step of this job (change the units, rescan the item or the location).
+    const canBack = !!prevStage();
+    f.innerHTML = '<button class="mrp-btn mrp-ghost" data-act="exit">Exit</button>' +
+      '<button class="mrp-btn" data-act="back"' + (canBack ? '' : ' disabled') + '>&lsaquo; Back</button>' +
+      '<button class="mrp-btn" data-act="skip">Skip job &rsaquo;</button>';
   }
 
   function renderHistoryIfOpen() { if (S.histOpen) renderHistory(); }
@@ -1465,6 +1494,7 @@
       if (act === 'locCancel') { S.locEdit = false; R.locQuery = ''; R.locResults = null; return render(); }
       if (act === 'locGo') { const i = document.getElementById('mrp-lsearch'); if (i) R.locQuery = i.value; R.locSubmitted = true; return searchLocations(R.locQuery); }
       if (act === 'pickLoc') { const l = R.locResults && R.locResults[Number(el.dataset.i)]; if (l) chooseLocation(l, false); return; }
+      if (act === 'back') return goBack();
       if (act === 'skip') { S.sheet = 'skip'; R.userQuery = ''; render(); loadUsers().then(() => { if (S.sheet === 'skip') render(); }); return; }
       if (act === 'skipTo') { const u = (R.users || []).find(x => String(x.id) === el.dataset.uid); if (u) skipTo(u); return; }
       if (act === 'skipNobody') return skipTo(null);
@@ -1591,7 +1621,7 @@
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
     handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, searchLocations,
-    historyRows, historyPayload, loadTeamHistory, movingChip
+    historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 
   let _tries = 0;
