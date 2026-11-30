@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.2.3. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+Version 0.2.4. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
 cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
 configured. What's left: the first live book-out on MA-TRL, then release the userscript.
 
@@ -17,15 +17,18 @@ prefix (`msp-`), so both can be open at once.
 
 **The table**, longest-suspended first:
 
+Headings use the full names (Zaynne, 1 Dec 2026). Every heading and its data start at the left of
+the column, like Canary7's grids. The table scrolls sideways on the TC51.
+
 | Column | Source |
 |---|---|
+| ⋮ (first, no heading) | The action sheet (tapping anywhere on the row opens it too) |
 | Location | Suspense card `location_code` |
 | Item | Suspense card `item_code` |
-| Qty | `suspended_quantity`, shown in the record's own unit (a carton record of 12 EA shows 2) |
-| By | Who short-picked it: card `suspended_by`, else the inventory log |
-| Time | Since suspension: `59m` → `1h 1m` → `2d 3h`. Amber after 4 h, red after a day |
-| Ord | Orders unable to allocate for that item (card `orders_unable_to_allocate`) |
-| ⋮ | The action sheet (tapping anywhere on the row opens it too) |
+| Quantity | `suspended_quantity`, shown in the record's own unit (a carton record of 12 EA shows 2) |
+| Suspended By | Who short-picked it: card `suspended_by`, else the inventory log |
+| Time Suspended | Since suspension: `59m` → `1h 1m` → `2d 3h`. Amber after 4 h, red after a day |
+| Orders Unable To Allocate | Orders that can't allocate the item (card `orders_unable_to_allocate`) |
 
 **The action sheet:**
 

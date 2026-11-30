@@ -324,10 +324,11 @@ const LOG_ROWS = [
   eq('records with suspense left, oldest first (zero-suspense row dropped)', T.S.rows.map(r => r.invId), [12, 11]);
   eq('badge follows the open list', badge().textContent, '2');
   const bodyH = () => sandbox.document.getElementById('msp-body').innerHTML;
-  ok('table header has all seven columns', /Location<\/span><span>Item<\/span>.*Qty.*By.*Time.*Ord/.test(bodyH()));
-  ok('headings align with their data: Qty + Time right, Ord centred over its badge',
-    /<span class="msp-r">Qty<\/span>/.test(bodyH()) && /<span class="msp-r">Time<\/span>/.test(bodyH()) && /<span class="msp-c"[^>]*>Ord<\/span>/.test(bodyH()) &&
-    /\.msp-th \.msp-r\{text-align:right;\}/.test(src) && /\.msp-th \.msp-c\{text-align:center;\}/.test(src));
+  ok('headings are the full names, in order, after the unlabelled actions column',
+    /<span><\/span><span>Location<\/span><span>Item<\/span><span>Quantity<\/span><span>Suspended By<\/span><span>Time Suspended<\/span><span>Orders Unable To Allocate<\/span><\/div>/.test(bodyH()));
+  ok('headings are never cut off (no ellipsis on .msp-th)', /\.msp-th span\{white-space:nowrap;\}/.test(src) && !/\.msp-th span\{[^}]*(overflow:hidden|ellipsis)/.test(src));
+  ok('everything left-aligned like Canary7: no right/centre rules on data or headings, badge at the start',
+    !/\.msp-td\.msp-(num|age)\{[^}]*text-align:right/.test(src) && !/\.msp-th \.msp-[rc]\{/.test(src) && /\.msp-ord\{justify-self:start;/.test(src));
   ok('carton row shows units in the record UOM (12 EA / 6 = 2)', /A1-B02-S11<\/span><span class="msp-td msp-item"[^>]*>SKU-CTN<\/span><span class="msp-td msp-num">2</.test(bodyH()));
   ok('age is red after a day', /msp-age crit">3d 0h/.test(bodyH()));
   ok('orders badge highlighted when > 0', /msp-ord has">2</.test(bodyH()));

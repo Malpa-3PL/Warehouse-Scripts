@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.2.3
+// @version      0.2.4
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -72,7 +72,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.2.3';
+  const VERSION = '0.2.4';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -438,23 +438,23 @@
    Actions (the dots) come first so they are always on screen. */
 .msp-tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;border:1px solid var(--border);border-radius:8px;background:var(--surface);}
 .msp-table{width:max-content;min-width:100%;}
-.msp-tr{display:grid;grid-template-columns:36px 118px 176px 36px 120px 62px 40px;gap:6px;align-items:center;padding:4px 10px 4px 0;min-height:44px;}
+/* Columns are wide enough for the FULL heading names (Zaynne, 1 Dec 2026), which are never cut:
+   Location | Item | Quantity | Suspended By | Time Suspended | Orders Unable To Allocate.
+   Every heading and its data start at the left of the column, like Canary7's grids. */
+.msp-tr{display:grid;grid-template-columns:36px 118px 176px 64px 124px 100px 170px;gap:12px;align-items:center;padding:4px 12px 4px 0;min-height:44px;}
 .msp-tr+.msp-tr{border-top:1px solid var(--border);}
 .msp-th{min-height:28px;padding-top:0;padding-bottom:0;background:var(--subtle);font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}
-.msp-th span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-/* Headings sit over their data: Qty and Time are right-aligned numbers; Ord is a centred badge. */
-.msp-th .msp-r{text-align:right;}
-.msp-th .msp-c{text-align:center;}
-.msp-td{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;}
+.msp-th span{white-space:nowrap;}
+.msp-td{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;text-align:left;}
 /* Codes wrap rather than truncate: a cut-off location is a wrong location. */
 .msp-td.msp-loc{font-family:var(--mono);font-size:12px;font-weight:500;white-space:normal;overflow-wrap:anywhere;line-height:1.25;}
 .msp-td.msp-item{font-family:var(--mono);font-size:11px;white-space:normal;overflow-wrap:anywhere;line-height:1.25;}
-.msp-td.msp-num{font-family:var(--mono);font-weight:600;text-align:right;}
-.msp-td.msp-age{font-family:var(--mono);font-size:11px;text-align:right;}
+.msp-td.msp-num{font-family:var(--mono);font-weight:600;}
+.msp-td.msp-age{font-family:var(--mono);font-size:11px;}
 .msp-td.msp-age.warn{color:var(--warn-fg);font-weight:600;}
 .msp-td.msp-age.crit{color:var(--crit-fg);font-weight:600;}
 .msp-td.msp-by{color:var(--muted);}
-.msp-ord{justify-self:center;min-width:22px;height:20px;border-radius:999px;background:var(--sunken);color:var(--muted);font:600 11px var(--mono);display:grid;place-items:center;padding:0 5px;}
+.msp-ord{justify-self:start;min-width:22px;height:20px;border-radius:999px;background:var(--sunken);color:var(--muted);font:600 11px var(--mono);display:grid;place-items:center;padding:0 5px;}
 .msp-ord.has{background:var(--brand-subtle);color:var(--brand-on-subtle);}
 .msp-dots{width:30px;height:40px;border:0;background:none;display:grid;place-items:center;color:var(--muted);}
 .msp-tr>.msp-dots{width:36px;justify-self:center;}
@@ -1157,7 +1157,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const now = Date.now();
     b.innerHTML = banner() + (S.listError ? '<div class="msp-banner warn">' + esc(S.listError) + ' Showing the last list.</div>' : '') +
       '<div class="msp-tscroll"><div class="msp-table" role="table" aria-label="Suspended stock">' +
-      '<div class="msp-tr msp-th" role="row"><span></span><span>Location</span><span>Item</span><span class="msp-r">Qty</span><span>By</span><span class="msp-r">Time</span><span class="msp-c" title="Orders unable to allocate">Ord</span></div>' +
+      '<div class="msp-tr msp-th" role="row"><span></span><span>Location</span><span>Item</span><span>Quantity</span><span>Suspended By</span><span>Time Suspended</span><span>Orders Unable To Allocate</span></div>' +
       S.rows.map(r => '<div class="msp-tr' + (S.menu === r.invId ? ' msp-open' : '') + '" role="row" data-act="menu" data-id="' + esc(r.invId) + '">' +
         '<button class="msp-dots" data-act="menu" data-id="' + esc(r.invId) + '" aria-label="Actions for ' + esc(r.locCode) + ' ' + esc(r.itemCode) + '">' + I.dots + '</button>' +
         '<span class="msp-td msp-loc">' + esc(r.locCode) + '</span>' +
