@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.2.0
+// @version      0.2.1
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -72,7 +72,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.2.0';
+  const VERSION = '0.2.1';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -426,9 +426,12 @@
 .msp-banner.warn{background:var(--warn-bg);color:var(--warn-fg);}
 .msp-banner.ok{background:var(--ok-bg);color:var(--ok-fg);}
 .msp-banner.info{background:var(--info-bg);color:var(--info-fg);}
-/* The suspense table: one grid, header + rows, sized for the TC51's ~360px css width. */
-.msp-table{background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden;}
-.msp-tr{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1.2fr) 26px minmax(0,.8fr) 44px 28px 30px;gap:4px;align-items:center;padding:4px 0 4px 8px;min-height:44px;}
+/* The suspense table. Like Canary7's own grids it keeps real column widths and scrolls sideways
+   when the screen is narrower (TC51 ~360px css), instead of squashing the columns together.
+   Actions (the dots) come first so they are always on screen. */
+.msp-tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;border:1px solid var(--border);border-radius:8px;background:var(--surface);}
+.msp-table{width:max-content;min-width:100%;}
+.msp-tr{display:grid;grid-template-columns:36px 118px 176px 36px 120px 62px 40px;gap:6px;align-items:center;padding:4px 10px 4px 0;min-height:44px;}
 .msp-tr+.msp-tr{border-top:1px solid var(--border);}
 .msp-th{min-height:28px;padding-top:0;padding-bottom:0;background:var(--subtle);font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}
 .msp-th span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -444,6 +447,7 @@
 .msp-ord{justify-self:center;min-width:22px;height:20px;border-radius:999px;background:var(--sunken);color:var(--muted);font:600 11px var(--mono);display:grid;place-items:center;padding:0 5px;}
 .msp-ord.has{background:var(--brand-subtle);color:var(--brand-on-subtle);}
 .msp-dots{width:30px;height:40px;border:0;background:none;display:grid;place-items:center;color:var(--muted);}
+.msp-tr>.msp-dots{width:36px;justify-self:center;}
 .msp-tr.msp-open{background:var(--brand-subtle);}
 .msp-empty{padding:18px 12px;text-align:center;color:var(--muted);font-size:13px;}
 .msp-center{text-align:center;padding:36px 16px;display:grid;gap:12px;justify-items:center;}
@@ -1142,18 +1146,18 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     }
     const now = Date.now();
     b.innerHTML = banner() + (S.listError ? '<div class="msp-banner warn">' + esc(S.listError) + ' Showing the last list.</div>' : '') +
-      '<div class="msp-table" role="table" aria-label="Suspended stock">' +
-      '<div class="msp-tr msp-th" role="row"><span>Location</span><span>Item</span><span style="text-align:right">Qty</span><span>By</span><span style="text-align:right">Time</span><span title="Orders unable to allocate">Ord</span><span></span></div>' +
+      '<div class="msp-tscroll"><div class="msp-table" role="table" aria-label="Suspended stock">' +
+      '<div class="msp-tr msp-th" role="row"><span></span><span>Location</span><span>Item</span><span style="text-align:right">Qty</span><span>By</span><span style="text-align:right">Time</span><span title="Orders unable to allocate">Ord</span></div>' +
       S.rows.map(r => '<div class="msp-tr' + (S.menu === r.invId ? ' msp-open' : '') + '" role="row" data-act="menu" data-id="' + esc(r.invId) + '">' +
+        '<button class="msp-dots" data-act="menu" data-id="' + esc(r.invId) + '" aria-label="Actions for ' + esc(r.locCode) + ' ' + esc(r.itemCode) + '">' + I.dots + '</button>' +
         '<span class="msp-td msp-loc">' + esc(r.locCode) + '</span>' +
         '<span class="msp-td msp-item" title="' + esc(r.desc) + '">' + esc(r.itemCode) + '</span>' +
         '<span class="msp-td msp-num">' + esc(r.factor > 1 ? r.suspBase / r.factor : r.suspBase) + '</span>' +
         '<span class="msp-td msp-by">' + esc(r.suspendedBy || '…') + '</span>' +
         '<span class="msp-td msp-age ' + ageClass(r.suspendedAt, now) + '">' + esc(fmtAge(r.suspendedAt, now)) + '</span>' +
         '<span class="msp-ord' + (r.orders ? ' has' : '') + '">' + esc(r.orders) + '</span>' +
-        '<button class="msp-dots" data-act="menu" data-id="' + esc(r.invId) + '" aria-label="Actions for ' + esc(r.locCode) + ' ' + esc(r.itemCode) + '">' + I.dots + '</button>' +
         '</div>').join('') +
-      '</div><div class="msp-hint">Qty is in each record\'s unit. Time turns amber after 4 hours, red after a day. Tap a row for its actions.</div>';
+      '</div></div><div class="msp-hint">Swipe the table sideways for more columns. Qty is in each record\'s unit. Time turns amber after 4 hours, red after a day. Tap a row for its actions.</div>';
   }
 
   function recordCard(r) {

@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.2.0. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+Version 0.2.1. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
 cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
 configured. What's left: the first live book-out on MA-TRL, then release the userscript.
 
@@ -49,9 +49,11 @@ Decided with Zaynne (30 Nov 2026), or by the build where noted. **VERIFY** marks
 confirm on the first live run.
 
 1. **TC51 first.** Same dimensions and font sizes as Malpa Replen (44 px controls, 11–15 px text,
-   520 px max width on bigger screens). The table is a 7-column grid sized for the TC51's ~360 px
-   CSS width. Location and item codes **wrap instead of truncating**, because a cut-off location
-   is a wrong location.
+   520 px max width on bigger screens). The table keeps real column widths and **scrolls sideways**
+   on the TC51's ~360 px CSS width, the way Canary7's own grids do (0.2.1, Zaynne). Squashing
+   seven columns into the screen made them unreadable. The ⋮ actions button is the **first**
+   column, so it is always on screen. Location and item codes still wrap instead of truncating,
+   because a cut-off location is a wrong location.
 2. **Badge on the sidebar item and on the tab.** It counts suspended inventory records, comes from
    `GET /suspense/count` (proxy cache 20 s), polls every 60 s while the page is visible, and is
    hidden at 0 or when the proxy cannot answer.
