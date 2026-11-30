@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.3.0. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+Version 0.3.1. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
 cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
 configured. What's left: the first live book-out on MA-TRL, then release the userscript.
 
@@ -36,7 +36,7 @@ the column, like Canary7's grids. The table scrolls sideways on the TC51.
 |---|---|
 | See allocated orders | View only. The affected-orders card, split into *Allocated to this inventory record* and *Unable to allocate*. Each order has ⋮ with the Shipping Enquiry actions (send **this item's line** to pool, hold with a comment, release hold). |
 | Send orders back to pool | Its own screen. Lists **only** orders allocated to this inventory record (orders unable to allocate are already in the pool, so they are left out), each with a checkbox, **none ticked**. The operator ticks the orders, then **Send N lines to pool** asks to confirm. Only **this item's line** on each ticked order goes back to the pool; the rest of the order stays where it is (Zaynne, 1 Dec 2026). |
-| Book out inventory | Asks for a quantity only (defaults to the suspended amount). Optional **Also send a ticket to the client** with the order picker. |
+| Book out inventory | Asks for a quantity (defaults to the suspended amount) and a **required comment**. Optional **Also send a ticket to the client** with the order picker. |
 | Send ticket to client | Order picker (all ticked), **Send ticket to client**. Optional **Also book out the stock** with the quantity. |
 | Clear suspense | Confirm, then clear. |
 | Last movements | 30 days of transfers, adjustments, check-ins and replens for the item, with a filter. Rows at this location are highlighted. |
@@ -81,8 +81,8 @@ confirm on the first live run.
    the rest of the order stays put. **VERIFY on the first live send:** the line-level route is
    Canary7's own (taken from its bundle), but its live reply hasn't been captured yet. The
    read-back of the line's status decides success either way.
-7. **Book out asks only for a quantity** (Zaynne). Everything else is filled in:
-   `POST inventory/inventory/multi-adjust [{id, adjustment_type_id:"8", quantity:-n, reason_code:"Cycle Count"}]`.
+7. **Book out asks for a quantity and a required comment** (Zaynne). The comment must be at least 3 characters; the Book out button stays disabled until it is entered, and `bookOut()` refuses without one before any call. It is sent as `comment` in the multi-adjust row, the way Canary7's own Multi Inventory Adjustment screen sends it, and written to the audit log. Everything else is filled in:
+   `POST inventory/inventory/multi-adjust [{id, adjustment_type_id:"8", quantity:-n, reason_code:"Cycle Count", comment:"<operator's comment>"}]`.
    The body shape is the one the clear-vagrants skill proved live. `n` is in the record's unit and
    is capped at on-hand. The default is the suspended amount.
 8. **Book out first, then clear suspense** (Zaynne, 1 Dec 2026). After the adjust, the record is

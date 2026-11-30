@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.3.0
+// @version      0.3.1
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -76,7 +76,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.1';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -307,8 +307,14 @@
   }
   function defaultBookoutUnits(row) { return Math.max(1, Math.floor(row.suspBase / row.factor) || 1); }
 
-  function bookoutBody(row, units) {
-    return [{ id: row.invId, adjustment_type_id: BOOKOUT_ADJUSTMENT_TYPE_ID, quantity: -Math.abs(Number(units)), reason_code: BOOKOUT_REASON_CODE }];
+  /** Book-out comment: required (Zaynne, 1 Dec 2026). Trimmed; at least BOOKOUT_COMMENT_MIN characters. */
+  const BOOKOUT_COMMENT_MIN = 3;
+  function bookoutComment(c) { return String(c == null ? '' : c).replace(/\s+/g, ' ').trim(); }
+  function bookoutCommentOk(c) { return bookoutComment(c).length >= BOOKOUT_COMMENT_MIN; }
+
+  /** multi-adjust row. `comment` is sent the way Canary7's own Multi Inventory Adjustment screen sends it. */
+  function bookoutBody(row, units, comment) {
+    return [{ id: row.invId, adjustment_type_id: BOOKOUT_ADJUSTMENT_TYPE_ID, quantity: -Math.abs(Number(units)), reason_code: BOOKOUT_REASON_CODE, comment: bookoutComment(comment) }];
   }
 
   function normOrder(r) {
@@ -368,7 +374,7 @@
     orders: {},                // inventory id -> { at, rows, error }
     sel: {},                   // shipment header id -> true (ticket selection)
     poolSel: {},               // shipment header id -> true (send-to-pool selection; starts EMPTY - the operator ticks)
-    bookUnits: '', alsoTicket: false, alsoBookout: false,
+    bookUnits: '', bookComment: '', alsoTicket: false, alsoBookout: false,
     moveFilter: 'all', trainComment: '', holdComment: '',
     enrichQueue: [], enriching: false,
     open: false, badge: null
@@ -1051,14 +1057,15 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
    * Book out N (record UOM). Suspended units cannot be adjusted, so suspense is cleared
    * first; if the adjust then fails the stock is AVAILABLE but not there - said loudly.
    */
-  async function bookOut(row, n) {
+  async function bookOut(row, n, comment) {
     const d = bookoutDecision(row, n);
     if (!d.ok) throw new Error(d.error);
+    if (!bookoutCommentOk(comment)) throw new Error('Enter a comment for the book-out (why the stock is being booked out).');
     const before = row.onHand;
     let cleared = false;
     if (BOOKOUT_CLEARS_SUSPENSE_FIRST && row.suspBase > 0) { await clearSuspense(row); cleared = true; }
     try {
-      await legacyPost('inventory/inventory/multi-adjust', bookoutBody(row, n));
+      await legacyPost('inventory/inventory/multi-adjust', bookoutBody(row, n, comment));
     } catch (e) {
       if (cleared) e.message = 'Suspense was cleared but the book-out failed, so the stock now shows AVAILABLE. Book it out in Canary7 now. (' + e.message + ')';
       throw e;
@@ -1095,9 +1102,9 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     let base = 0, failed = false;
     try {
       if (opts.bookout) {
-        base = await bookOut(row, opts.units);
+        base = await bookOut(row, opts.units, opts.comment);
         notes.push('Booked out ' + units(row, base) + ' at ' + row.locCode + '.');
-        audit('book_out', row, { base_qty: base, units: Number(opts.units), uom: row.uom, reason_code: BOOKOUT_REASON_CODE, clear_failed: row.clearWarn || null });
+        audit('book_out', row, { base_qty: base, units: Number(opts.units), uom: row.uom, reason_code: BOOKOUT_REASON_CODE, comment: bookoutComment(opts.comment), clear_failed: row.clearWarn || null });
         if (!row.clearWarn) audit('clear_suspense', row, { after: 'book_out' });
       }
       if (opts.ticket) {
@@ -1115,7 +1122,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     // If the clear after it failed, keep the row so Clear suspense is one tap away.
     if (base > 0 && !row.clearWarn) dropRow(row);
     if (!failed) {
-      R.sel = {}; R.alsoTicket = false; R.alsoBookout = false;
+      R.sel = {}; R.alsoTicket = false; R.alsoBookout = false; if (base > 0) R.bookComment = '';
       if (row.clearWarn) setMsg('err', notes.join(' ') + ' ' + row.clearWarn);
       else setMsg('ok', notes.join(' '));
       if (opts.bookout) { S.screen = 'list'; S.row = null; }
@@ -1284,13 +1291,22 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       '<div class="msp-hint">Macro: insufficient stock moved to back order.</div>';
   }
 
+  /** Required book-out comment. Typing re-renders only the dock, so the field keeps focus. */
+  function bookoutCommentField() {
+    const ok = bookoutCommentOk(R.bookComment);
+    return '<div class="msp-label">Comment <small>(required)</small></div>' +
+      '<textarea class="msp-textarea" id="msp-bo-comment" maxlength="250" placeholder="Why is this stock being booked out?" aria-required="true">' + esc(R.bookComment) + '</textarea>' +
+      '<div class="msp-hint" id="msp-bo-comment-hint"' + (ok ? ' hidden' : '') + '>A comment is needed before you can book out.</div>';
+  }
+
   function renderBookout(b) {
     const row = S.row;
     if (R.bookUnits === '') R.bookUnits = String(defaultBookoutUnits(row));
     const d = bookoutDecision(row, R.bookUnits);
     b.innerHTML = banner() + recordCard(row) +
       '<div class="msp-label">Units to book out (' + esc(row.factor > 1 ? row.uom + ' of ' + row.factor : 'EA') + ')</div>' + stepper('msp-units', R.bookUnits) +
-      '<div class="msp-hint" id="msp-bo-hint">' + esc(d.ok ? (row.factor > 1 ? d.base + ' EA. ' : '') + 'Suspense is cleared first, then the stock is adjusted out of ' + row.locCode + '.' : d.error) + '</div>' +
+      '<div class="msp-hint" id="msp-bo-hint">' + esc(d.ok ? (row.factor > 1 ? d.base + ' EA. ' : '') + 'The stock is adjusted out of ' + row.locCode + ' (reason Cycle Count), then suspense is cleared.' : d.error) + '</div>' +
+      bookoutCommentField() +
       '<label class="msp-toggle"><input type="checkbox" class="msp-check" id="msp-also-ticket"' + (R.alsoTicket ? ' checked' : '') + '><span>Also send a ticket to the client<small>Insufficient stock moved to back order</small></span></label>' +
       (R.alsoTicket ? ticketPicker(row) : '');
   }
@@ -1299,9 +1315,10 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const row = S.row;
     if (R.bookUnits === '') R.bookUnits = String(defaultBookoutUnits(row));
     b.innerHTML = banner() + recordCard(row) + ticketPicker(row) +
-      '<label class="msp-toggle"><input type="checkbox" class="msp-check" id="msp-also-bookout"' + (R.alsoBookout ? ' checked' : '') + '><span>Also book out the stock<small>Clears suspense, then adjusts it out of ' + esc(row.locCode) + '</small></span></label>' +
+      '<label class="msp-toggle"><input type="checkbox" class="msp-check" id="msp-also-bookout"' + (R.alsoBookout ? ' checked' : '') + '><span>Also book out the stock<small>Adjusts it out of ' + esc(row.locCode) + ', then clears suspense</small></span></label>' +
       (R.alsoBookout ? '<div class="msp-label">Units to book out (' + esc(row.factor > 1 ? row.uom + ' of ' + row.factor : 'EA') + ')</div>' + stepper('msp-units', R.bookUnits) +
-        '<div class="msp-hint" id="msp-bo-hint">' + esc((d => d.ok ? (row.factor > 1 ? d.base + ' EA.' : '') : d.error)(bookoutDecision(row, R.bookUnits))) + '</div>' : '');
+        '<div class="msp-hint" id="msp-bo-hint">' + esc((d => d.ok ? (row.factor > 1 ? d.base + ' EA.' : '') : d.error)(bookoutDecision(row, R.bookUnits))) + '</div>' +
+        bookoutCommentField() : '');
   }
 
   function renderMoves(b) {
@@ -1348,15 +1365,15 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (c && c.rows && c.rows.some(o => o.kind === 'allocated')) h = '<button class="msp-btn msp-primary" data-act="poolSelected"' + (n && !S.busy ? '' : ' disabled') + '>' +
         (S.busy ? 'Working...' : n ? 'Send ' + n + ' line' + (n > 1 ? 's' : '') + ' to pool' : 'Tick the orders to send') + '</button>';
     } else if (S.screen === 'bookout' && row) {
-      const ok = bookoutDecision(row, R.bookUnits).ok;
+      const ok = bookoutDecision(row, R.bookUnits).ok, cmt = bookoutCommentOk(R.bookComment);
       const c = R.orders[row.invId], n = R.alsoTicket && c && c.rows ? selectedOrders(c.rows).length : 0;
-      h = '<button class="msp-btn msp-primary" data-act="doBookout"' + (ok && !S.busy && (!R.alsoTicket || n) ? '' : ' disabled') + '>' +
-        (S.busy ? 'Working...' : 'Book out ' + esc(R.bookUnits || 0) + ' ' + esc(row.factor > 1 ? row.uom : 'EA') + (R.alsoTicket ? ' + ticket (' + n + ')' : '')) + '</button>';
+      h = '<button class="msp-btn msp-primary" data-act="doBookout"' + (ok && cmt && !S.busy && (!R.alsoTicket || n) ? '' : ' disabled') + '>' +
+        (S.busy ? 'Working...' : !cmt ? 'Enter a comment to book out' : 'Book out ' + esc(R.bookUnits || 0) + ' ' + esc(row.factor > 1 ? row.uom : 'EA') + (R.alsoTicket ? ' + ticket (' + n + ')' : '')) + '</button>';
     } else if (S.screen === 'ticket' && row) {
       const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(c.rows).length : 0;
-      const ok = !R.alsoBookout || bookoutDecision(row, R.bookUnits).ok;
+      const ok = !R.alsoBookout || (bookoutDecision(row, R.bookUnits).ok && bookoutCommentOk(R.bookComment));
       h = '<button class="msp-btn msp-primary" data-act="doTicket"' + (n && ok && !S.busy ? '' : ' disabled') + '>' +
-        (S.busy ? 'Working...' : 'Send ticket to client (' + n + ')' + (R.alsoBookout ? ' + book out' : '')) + '</button>';
+        (S.busy ? 'Working...' : R.alsoBookout && !bookoutCommentOk(R.bookComment) ? 'Enter a book-out comment' : 'Send ticket to client (' + n + ')' + (R.alsoBookout ? ' + book out' : '')) + '</button>';
     } else if (S.screen === 'training' && row) {
       h = '<button class="msp-btn msp-primary" data-act="doTraining"' + (S.busy ? ' disabled' : '') + '>' + (S.busy ? 'Sending...' : 'Send training request') + '</button>';
     }
@@ -1433,7 +1450,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   function openSub(screen, id) {
     const row = rowById(id);
     if (!row) return;
-    if (!S.row || S.row.invId !== row.invId) { R.sel = {}; R.bookUnits = ''; R.alsoTicket = false; R.alsoBookout = false; R.trainComment = ''; }
+    if (!S.row || S.row.invId !== row.invId) { R.sel = {}; R.bookUnits = ''; R.bookComment = ''; R.alsoTicket = false; R.alsoBookout = false; R.trainComment = ''; }
     go(screen, row);
   }
 
@@ -1493,11 +1510,13 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       }
       if (act === 'doBookout') {
         const c = R.orders[S.row.invId];
-        return doResolve(S.row, { bookout: true, units: R.bookUnits, ticket: R.alsoTicket, orders: R.alsoTicket ? selectedOrders(c && c.rows) : [] });
+        if (!bookoutCommentOk(R.bookComment)) { setMsg('err', 'Enter a comment for the book-out.'); return render(); }
+        return doResolve(S.row, { bookout: true, units: R.bookUnits, comment: R.bookComment, ticket: R.alsoTicket, orders: R.alsoTicket ? selectedOrders(c && c.rows) : [] });
       }
       if (act === 'doTicket') {
         const c = R.orders[S.row.invId];
-        return doResolve(S.row, { bookout: R.alsoBookout, units: R.bookUnits, ticket: true, orders: selectedOrders(c && c.rows) });
+        if (R.alsoBookout && !bookoutCommentOk(R.bookComment)) { setMsg('err', 'Enter a comment for the book-out.'); return render(); }
+        return doResolve(S.row, { bookout: R.alsoBookout, units: R.bookUnits, comment: R.bookComment, ticket: true, orders: selectedOrders(c && c.rows) });
       }
       if (act === 'doTraining') { const i = document.getElementById('msp-train-comment'); return doTraining(S.row, i ? i.value : R.trainComment); }
     } catch (err) { crash(err); }
@@ -1528,6 +1547,11 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       const h = document.getElementById('msp-bo-hint');
       const d = S.row ? bookoutDecision(S.row, R.bookUnits) : null;
       if (h && d) h.textContent = d.ok ? (S.row.factor > 1 ? d.base + ' EA.' : 'OK.') : d.error;
+      renderDock();
+    } else if (t.id === 'msp-bo-comment') {
+      R.bookComment = t.value;
+      const h = document.getElementById('msp-bo-comment-hint');
+      if (h) h.hidden = bookoutCommentOk(R.bookComment);
       renderDock();
     } else if (t.id === 'msp-train-comment') R.trainComment = t.value;
     else if (t.id === 'msp-hold-comment') R.holdComment = t.value;
