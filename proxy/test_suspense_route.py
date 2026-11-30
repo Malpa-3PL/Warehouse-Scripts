@@ -100,6 +100,35 @@ def test_orders_validates_and_passes_tags(app, monkeypatch):
     assert [p["target"][1][1] for p in seen["params"]] == ["item_id", "location_id", "company_id"]
 
 
+def test_verify_operator_accepts_display_name_or_login(monkeypatch):
+    """localStorage 'username' on the handheld is the DISPLAY NAME; the login can differ."""
+    users = [{"id": 182, "name": "Zaynne Varcoe", "username": "zaynne@malpa3pl.com.au"},
+             {"id": 465, "name": "Training6", "username": "Training6"}]
+    seen = []
+
+    class R:
+        def __init__(self, code, body): self.status_code, self._b = code, body
+        def json(self): return self._b
+
+    def get(url, params=None, headers=None, timeout=None):
+        field = "username" if "username" in params else "name"
+        seen.append((field, headers["Authorization"]))
+        if headers["Authorization"].endswith("dead" * 8):
+            return R(401, {"message": "Unauthorized"})
+        return R(200, [u for u in users if u[field] == params[field]])
+    monkeypatch.setattr(sr.requests, "get", get)
+    sr._auth_cache.clear()
+    assert sr.verify_operator("a" * 30, "Zaynne Varcoe", "10")          # display name: login miss, name hit
+    assert [f for f, _ in seen] == ["username", "name"]
+    seen.clear()
+    assert sr.verify_operator("b" * 30, "Training6", "10")              # login hit, name never asked
+    assert [f for f, _ in seen] == ["username"]
+    seen.clear()
+    assert not sr.verify_operator("dead" * 8, "Zaynne Varcoe", "10")    # dead token: refused, one call
+    assert len(seen) == 1
+    assert not sr.verify_operator("c" * 30, "Somebody Else", "10")      # no such user
+
+
 def test_verify_operator_caches_and_refuses_bad():
     sr._auth_cache.clear()
     n = {"c": 0}
