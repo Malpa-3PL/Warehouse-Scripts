@@ -400,19 +400,64 @@ const LOG_ROWS = [
   ok('on-hand unchanged after a 200 -> error', /expected 8/.test(await throwsMsg(T.bookOut(row, 2))));
   ok('over on-hand is refused before any call', /Only 10/.test(await throwsMsg(T.bookOut(row, 11))));
 
-  console.log('\n7. Send to pool - status read back');
-  let st = 3;
-  stubFetch({ 'send-to-pool': () => { st = 1; return null; }, 'shipment/shipment-header': () => [{ id: 900, shipment_number: 'S100', leading_status_id: st }] });
-  const ord = T.normOrder({ shipment_header_id: 900, shipment_number: 'S100', company_id: 46, leading_status_id: 3 });
-  eq('pick pending -> moved', await T.sendToPool(ord), 'moved');
-  ok('send-to-pool on the outbound base with the header id', calls.some(c => c.url === 'https://malpa.canary7.com/outbound/api/wms/v1/shipment/shipment-header/send-to-pool?id=900'));
+  console.log('\n7. Send to pool - LINE level only, line status read back');
+  // Order S100 has two lines: 7001 is this item's (the card names it), 7002 is another item's.
+  let lineSt = { 7001: 3, 7002: 3 };
+  const linesFor = (hid) => () => [{ id: 7001, shipment_header_id: hid, leadingStatus: lineSt[7001] }, { id: 7002, shipment_header_id: hid, leadingStatus: lineSt[7002] }];
+  const poolRoutes = (hStatus, onSend, hid) => ({
+    'shipment-detail/send-to-pool': (u) => { if (onSend) onSend(u); return null; },
+    'shipment/shipment-detail': linesFor(hid || 900),
+    'shipment/shipment-header': () => [{ id: 900, shipment_number: 'S100', leading_status_id: hStatus }]
+  });
+  stubFetch(poolRoutes(3, (u) => { lineSt[Number(u.split('id=')[1])] = 1; }));
+  const ord = T.normOrder({ shipment_header_id: 900, shipment_number: 'S100', company_id: 46, leading_status_id: 3, kind: 'allocated', shipment_detail_ids: '7001' });
+  eq('card line ids parsed', ord.detailIds, ['7001']);
+  eq('pick pending line -> moved', await T.sendToPool(ord), 'moved');
+  const sends = calls.filter(c => c.url.includes('/send-to-pool'));
+  eq('ONLY this item\'s line is sent, on the outbound line route', sends.map(c => c.url), ['https://malpa.canary7.com/outbound/api/wms/v1/shipment/shipment-detail/send-to-pool?id=7001']);
+  ok('the whole-order send-to-pool is never called', !calls.some(c => c.url.includes('shipment-header/send-to-pool')));
+  eq('the other line on the order is untouched', lineSt[7002], 3);
+  ok('lines read back by header id with leadingStatus', calls.some(c => /shipment\/shipment-detail\?shipment_header_id=900&expand=leadingStatus/.test(c.url)));
   ok('header found by company + number', calls[0].url.includes('shipment-header?company_id=46&shipment_number=S100'));
-  st = 1; eq('already in pool -> no call', await T.sendToPool(ord), 'already');
-  st = 5;
-  stubFetch({ 'shipment/shipment-header': () => [{ id: 900, shipment_number: 'S100', leading_status_id: 5 }] });
-  ok('pack pending refused', /cannot go back/.test(await throwsMsg(T.sendToPool(ord))));
-  stubFetch({ 'send-to-pool': null, 'shipment/shipment-header': () => [{ id: 900, shipment_number: 'S100', leading_status_id: 3 }] });
-  ok('200 but still pick pending -> error', /still Pick Pending/.test(await throwsMsg(T.sendToPool(ord))));
+  calls.length = 0;
+  eq('line already in pool -> no send', await T.sendToPool(ord), 'already');
+  ok('...and no send-to-pool call', !calls.some(c => c.url.includes('send-to-pool')));
+  lineSt = { 7001: 3, 7002: 3 };
+  stubFetch(poolRoutes(5));
+  ok('order past Pick Pending refused before any send', /cannot go back/.test(await throwsMsg(T.sendToPool(ord))) && !calls.some(c => c.url.includes('send-to-pool')));
+  stubFetch(poolRoutes(3, null));
+  ok('200 but the line still pick pending -> error, not success', /line is still Pick Pending/.test(await throwsMsg(T.sendToPool(ord))));
+  stubFetch(poolRoutes(3, null, 901));
+  ok('line read that ignored the header filter -> refused', /another order's lines/.test(await throwsMsg(T.sendToPool(ord))) && !calls.some(c => c.url.includes('send-to-pool')));
+  ok('no line id from the card -> refused, nothing sent', /no line for this item/.test(await throwsMsg(T.sendToPool(T.normOrder({ shipment_header_id: 900, shipment_number: 'S100', leading_status_id: 3 })))));
+
+  console.log('\n7b. Send orders back to pool screen');
+  T.R.orders[row.invId] = { at: Date.now(), rows: [
+    T.normOrder({ shipment_header_id: 900, shipment_number: 'S100', company_id: 46, leading_status_id: 3, kind: 'allocated', shipment_detail_ids: '7001' }),
+    T.normOrder({ shipment_header_id: 901, shipment_number: 'S101', company_id: 46, leading_status_id: 2, kind: 'allocated', shipment_detail_ids: '7003' }),
+    T.normOrder({ shipment_header_id: 902, shipment_number: 'S102', company_id: 46, leading_status_id: 1, kind: 'unallocated', shipment_detail_ids: '7004' })] };
+  T.S.row = row; T.R.poolSel = { 900: true };       // stale selection must not survive opening the screen
+  T.S.rows = T.S.rows || [row];
+  sandbox.document.getElementById('msp-root').hidden = false;
+  {
+    const root = sandbox.document.getElementById('msp-root');
+    const el = { dataset: { act: 'openPool', id: String(row.invId) } };
+    root._listeners.click.forEach(f => f({ target: { closest: () => el, classList: { contains: () => false } } }));
+  }
+  const poolH = sandbox.document.getElementById('msp-body').innerHTML;
+  const dockH = sandbox.document.getElementById('msp-dock').innerHTML;
+  eq('opens the pool screen', T.S.screen, 'pool');
+  ok('lists the orders allocated to this record (S100, S101)', /S100/.test(poolH) && /S101/.test(poolH));
+  ok('does NOT list orders unable to allocate (S102, already in pool)', !/S102/.test(poolH));
+  ok('each order has a pool checkbox', (poolH.match(/data-psel="/g) || []).length === 2);
+  ok('nothing pre-ticked when the screen opens', !/checked/.test(poolH) && Object.keys(T.R.poolSel).length === 0);
+  ok('send button disabled until something is ticked', /data-act="poolSelected" disabled/.test(dockH) && /Tick the orders/.test(dockH));
+  T.R.poolSel = { 901: true }; T.renderDock();
+  ok('ticking one enables "Send 1 line to pool"', /data-act="poolSelected">Send 1 line to pool</.test(sandbox.document.getElementById('msp-dock').innerHTML));
+  T.R.poolSel = {}; T.S.screen = 'orders'; T.renderBody(); T.renderDock();
+  const ordH = sandbox.document.getElementById('msp-body').innerHTML;
+  ok('See allocated orders is view-only (no checkboxes, no pool button)', !/msp-check/.test(ordH) && !/poolSelected/.test(sandbox.document.getElementById('msp-dock').innerHTML));
+  ok('See allocated orders names the record, and still shows unable-to-allocate', /Allocated to this inventory record \(2\)/.test(ordH) && /Unable to allocate \(1\)/.test(ordH));
 
   console.log('\n8. Ticket and training go through the proxy');
   gmCalls.length = 0;

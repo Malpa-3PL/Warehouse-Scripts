@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.2.4. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+Version 0.3.0. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
 cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
 configured. What's left: the first live book-out on MA-TRL, then release the userscript.
 
@@ -34,8 +34,8 @@ the column, like Canary7's grids. The table scrolls sideways on the TC51.
 
 | Action | What it does |
 |---|---|
-| See allocated orders | The affected-orders card, split into *Allocated to this stock* and *Unable to allocate*. Each order has ⋮ with the Shipping Enquiry actions (send to pool, hold with a comment, release hold). |
-| Send orders back to pool | The same screen with every allocated order pre-ticked; **Send N to pool** asks to confirm, then sends them one at a time. |
+| See allocated orders | View only. The affected-orders card, split into *Allocated to this inventory record* and *Unable to allocate*. Each order has ⋮ with the Shipping Enquiry actions (send **this item's line** to pool, hold with a comment, release hold). |
+| Send orders back to pool | Its own screen. Lists **only** orders allocated to this inventory record (orders unable to allocate are already in the pool, so they are left out), each with a checkbox, **none ticked**. The operator ticks the orders, then **Send N lines to pool** asks to confirm. Only **this item's line** on each ticked order goes back to the pool; the rest of the order stays where it is (Zaynne, 1 Dec 2026). |
 | Book out inventory | Asks for a quantity only (defaults to the suspended amount). Optional **Also send a ticket to the client** with the order picker. |
 | Send ticket to client | Order picker (all ticked), **Send ticket to client**. Optional **Also book out the stock** with the quantity. |
 | Clear suspense | Confirm, then clear. |
@@ -73,8 +73,14 @@ confirm on the first live run.
    `updated_at`.
 6. **Orders card: card 1162.** "Unable to allocate" = In Pool with the item short. "Allocated" =
    In Wave or Pick Pending with a child line hard-allocated (`shipment_detail_child.inventory_id`)
-   to this item's stock **at this location**. Every Pick Pending line carries that link. Most In Wave
-   lines don't have it yet, so an In Wave order shows up only once it is hard-allocated to this bin.
+   to **this inventory record** (Zaynne, 1 Dec 2026; the proxy sends `inventory_id`). Every Pick
+   Pending line carries that link. Most In Wave lines don't have it yet, so an In Wave order shows up
+   only once it is hard-allocated to the record. The card also returns `shipment_detail_ids`, this
+   item's line ids on each order, for the line-level send to pool.
+   **Send to pool is line level only** (Zaynne, 1 Dec 2026): only this item's line goes back, and
+   the rest of the order stays put. **VERIFY on the first live send:** the line-level route is
+   Canary7's own (taken from its bundle), but its live reply hasn't been captured yet. The
+   read-back of the line's status decides success either way.
 7. **Book out asks only for a quantity** (Zaynne). Everything else is filled in:
    `POST inventory/inventory/multi-adjust [{id, adjustment_type_id:"8", quantity:-n, reason_code:"Cycle Count"}]`.
    The body shape is the one the clear-vagrants skill proved live. `n` is in the record's unit and
@@ -177,7 +183,7 @@ In this order. Each missing piece only disables its own action: the screen names
 | Clear suspense | `GET inventory/inventory/clear-suspense&id=<inventory id>` (mutating GET; confirmed from the C7 bundle) |
 | Book out | `POST inventory/inventory/multi-adjust` |
 | Find an order | `GET outbound …/shipment/shipment-header?company_id=&shipment_number=` |
-| Send to pool | `GET outbound …/shipment/shipment-header/send-to-pool?id=` (200 `null` either way; read back) |
+| Send line to pool | `GET outbound …/shipment/shipment-detail/send-to-pool?id=<line id>`, the call behind Canary7's own line-level "Send to Pool". The line ids come from card 1162 `shipment_detail_ids`. Read back with `GET …/shipment/shipment-detail?shipment_header_id=&expand=leadingStatus`: each line must be at status 1, and a reply containing another order's lines is refused. The whole-order `shipment-header/send-to-pool` is never used. |
 | Hold / release | `POST outbound …/shipment/shipment-header/hold` or `/un-hold`, body = the header record (+ `hold_comment`) |
 | Ticket | proxy `POST /suspense/ticket` → Zendesk |
 | Training | proxy `POST /suspense/training` → Slack `chat.postMessage` |

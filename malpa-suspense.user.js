@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.2.4
+// @version      0.3.0
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -55,8 +55,12 @@
  *              in the RECORD's UOM. Then suspense is cleared AFTER the book-out
  *              (Zaynne, 1 Dec 2026). A failed clear is reported, never retried
  *              as a second book-out.
- *  POOL        GET outbound shipment/shipment-header/send-to-pool?id=<header id>
- *              Answers 200 null whether or not it moved: read back, must be status 1.
+ *  POOL        LINE level only (Zaynne, 1 Dec 2026): GET outbound
+ *              shipment/shipment-detail/send-to-pool?id=<line id> for this item's line(s)
+ *              (card 1162 shipment_detail_ids) - Canary7's own line-level "Send to Pool".
+ *              The rest of the order stays put. Read back with GET shipment/shipment-detail
+ *              ?shipment_header_id=&expand=leadingStatus: each line must be at status 1.
+ *              Only orders allocated to THIS inventory record are offered, none pre-ticked.
  *  HOLD        POST outbound shipment/shipment-header/hold    body = header record + hold_comment
  *  RELEASE     POST outbound shipment/shipment-header/un-hold body = header record
  *              (both measured by the portal, wms.malpasoft.com shipment-hold-client.ts)
@@ -72,7 +76,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.2.4';
+  const VERSION = '0.3.0';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -314,7 +318,9 @@
       id: r.shipment_header_id != null ? r.shipment_header_id : r.id, number: String(r.shipment_number || ''),
       companyId: r.company_id, status, statusName: r.status_name || STATUS_NAMES[status] || ('Status ' + status),
       qty: num(r.quantity), unalloc: num(r.unallocated_qty), onHold: !!Number(r.on_hold),
-      kind: r.kind || (status === 1 ? 'unallocated' : 'allocated'), created: toMs(r.created_at)
+      kind: r.kind || (status === 1 ? 'unallocated' : 'allocated'), created: toMs(r.created_at),
+      // This item's line(s) on the order (card 1162 shipment_detail_ids), for the line-level send-to-pool.
+      detailIds: String(r.shipment_detail_ids == null ? '' : r.shipment_detail_ids).split(',').map(s => s.trim()).filter(s => /^\d+$/.test(s))
     };
   }
 
@@ -360,7 +366,8 @@
   const R = {
     logs: {},                  // item code -> { at, rows, promise }
     orders: {},                // inventory id -> { at, rows, error }
-    sel: {},                   // shipment header id -> true (orders / ticket selection)
+    sel: {},                   // shipment header id -> true (ticket selection)
+    poolSel: {},               // shipment header id -> true (send-to-pool selection; starts EMPTY - the operator ticks)
     bookUnits: '', alsoTicket: false, alsoBookout: false,
     moveFilter: 'all', trainComment: '', holdComment: '',
     enrichQueue: [], enriching: false,
@@ -965,18 +972,44 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     S.busy = false; render();
   }
 
-  /** Send one order back to the pool and read it back. Sequential callers only. */
+  /** A line's status: the outbound read gives leadingStatus (number, or an object with id) or leading_status_id. */
+  function lineStatus(l) {
+    const v = l ? (l.leadingStatus != null ? l.leadingStatus : l.leading_status_id) : null;
+    return Number(v && typeof v === 'object' ? (v.id != null ? v.id : v.status_id) : v);
+  }
+  /** The order's lines, refusing an answer that ignored the shipment_header_id filter. */
+  async function readLines(headerId) {
+    const rows = await outboundGet('shipment/shipment-detail', { shipment_header_id: headerId, expand: 'leadingStatus', 'per-page': 200, page: 1 });
+    const list = Array.isArray(rows) ? rows : (rows && Array.isArray(rows.data) ? rows.data : []);
+    if (list.some(l => String(l.shipment_header_id) !== String(headerId))) throw new Error('Canary7 returned another order\'s lines - nothing was checked. Look at the order in Canary7.');
+    return list;
+  }
+
+  /**
+   * Send ONLY this item's line(s) on one order back to the pool (Zaynne, 1 Dec 2026: "we only
+   * want to send the details back to pool"); the rest of the order stays where it is.
+   * GET outbound shipment/shipment-detail/send-to-pool?id=<line id> - the call behind Canary7's
+   * own "Send to Pool" on an order's line list (main bundle, shipment_detail service). Success is
+   * each line reading back at status 1, never the 200. Sequential callers only.
+   */
   async function sendToPool(o) {
+    if (!o.detailIds || !o.detailIds.length) throw new Error('no line for this item on ' + o.number + ' - refresh and try again.');
     const h = await findHeader(o);
     if (!h) throw new Error(o.number + ' was not found in Canary7.');
     const st = Number(h.leading_status_id != null ? h.leading_status_id : h.status_id);
-    if (st === 1) return 'already';
     if (st >= 4) throw new Error(o.number + ' is ' + (STATUS_NAMES[st] || 'past picking') + ' - it cannot go back to the pool from here.');
-    await outboundGet('shipment/shipment-header/send-to-pool', { id: h.id });
-    const after = await findHeader(o);
-    const st2 = after ? Number(after.leading_status_id != null ? after.leading_status_id : after.status_id) : null;
-    if (st2 !== 1) throw new Error(o.number + ' is still ' + (STATUS_NAMES[st2] || ('status ' + st2)) + ' after sending it to the pool.');
-    o.status = 1; o.statusName = STATUS_NAMES[1]; o.kind = 'unallocated';
+    const before = await readLines(h.id);
+    const mine = o.detailIds.map(id => before.find(l => String(l.id) === String(id)));
+    if (mine.some(l => !l)) throw new Error('the ' + o.number + ' line for this item is no longer on the order - refresh.');
+    const todo = mine.filter(l => lineStatus(l) !== 1);
+    if (!todo.length) return 'already';
+    for (const l of todo) await outboundGet('shipment/shipment-detail/send-to-pool', { id: l.id });
+    const after = await readLines(h.id);
+    const stuck = todo.map(l => after.find(x => String(x.id) === String(l.id))).filter(l => !l || lineStatus(l) !== 1);
+    if (stuck.length) {
+      const s = stuck[0] ? lineStatus(stuck[0]) : null;
+      throw new Error('the ' + o.number + ' line is still ' + (STATUS_NAMES[s] || ('status ' + s)) + ' after sending it to the pool.');
+    }
     return 'moved';
   }
 
@@ -987,11 +1020,12 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       try { const r = await sendToPool(o); (r === 'already' ? already : done).push(o.number); }
       catch (e) { if (e.code === 'SESSION_EXPIRED') break; failed.push(o.number + ': ' + e.message); }
     }
-    audit('send_to_pool', row, { orders: done, already, failed });
-    R.sel = {};
+    audit('send_line_to_pool', row, { orders: done, already, failed, lines: orders.map(o => ({ order: o.number, lines: o.detailIds })) });
+    R.poolSel = {};
+    delete R.orders[row.invId];   // allocations changed: re-read the card
     const parts = [];
-    if (done.length) parts.push(done.length + ' sent to the pool (' + done.join(', ') + ')');
-    if (already.length) parts.push(already.length + ' already in the pool');
+    if (done.length) parts.push(row.itemCode + ' line sent to the pool on ' + done.length + ' order' + (done.length > 1 ? 's' : '') + ' (' + done.join(', ') + ')');
+    if (already.length) parts.push(already.length + ' line' + (already.length > 1 ? 's were' : ' was') + ' already in the pool');
     if (failed.length) setMsg('err', (parts.length ? parts.join('; ') + '. ' : '') + 'Failed - ' + failed.join(' | '));
     else setMsg('ok', parts.join('; ') + '.');
     S.busy = false; render();
@@ -1111,7 +1145,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   // ---------------------------------------------------------------------------
   function banner() { return S.msg ? '<div class="msp-banner ' + S.msg.kind + '" role="alert">' + esc(S.msg.text) + '</div>' : ''; }
 
-  const TITLES = { list: 'Suspense', orders: 'Affected orders', bookout: 'Book out', ticket: 'Ticket to client', moves: 'Last movements', training: 'Request training' };
+  const TITLES = { list: 'Suspense', orders: 'Affected orders', pool: 'Send to pool', bookout: 'Book out', ticket: 'Ticket to client', moves: 'Last movements', training: 'Request training' };
 
   function render() {
     const root = document.getElementById('msp-root');
@@ -1139,6 +1173,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     if (S.screen === 'list') return renderList(b);
     if (!S.row) { S.screen = 'list'; return renderList(b); }
     if (S.screen === 'orders') return renderOrders(b);
+    if (S.screen === 'pool') return renderPool(b);
     if (S.screen === 'bookout') return renderBookout(b);
     if (S.screen === 'ticket') return renderTicket(b);
     if (S.screen === 'moves') return renderMoves(b);
@@ -1191,16 +1226,18 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     if (o.onHold) return '<span class="msp-pill hold">On hold</span>';
     return '<span class="msp-pill ' + (o.status === 1 ? 'pool' : 'alloc') + '">' + esc(o.statusName) + '</span>';
   }
+  /** selectable: false | 'ticket' (R.sel, data-sel) | 'pool' (R.poolSel, data-psel). */
   function orderList(orders, selectable, withMenu) {
+    const sel = selectable === 'pool' ? R.poolSel : R.sel, attr = selectable === 'pool' ? 'data-psel' : 'data-sel';
     return '<div class="msp-list">' + orders.map(o =>
       '<div class="msp-lrow' + (selectable ? '' : ' msp-nosel') + '">' +
-      (selectable ? '<input type="checkbox" class="msp-check" data-sel="' + esc(o.id) + '"' + (R.sel[o.id] ? ' checked' : '') + ' aria-label="Select ' + esc(o.number) + '">' : '') +
+      (selectable ? '<input type="checkbox" class="msp-check" ' + attr + '="' + esc(o.id) + '"' + (sel[o.id] ? ' checked' : '') + ' aria-label="Select ' + esc(o.number) + '">' : '') +
       '<div class="msp-lmain"><div>' + esc(o.number) + '</div><small>' + (o.qty != null ? esc(o.qty) + ' ordered' : '') + (o.unalloc ? ' · ' + esc(o.unalloc) + ' unallocated' : '') + (o.created ? ' · ' + esc(dmyhm(o.created)) : '') + '</small></div>' +
       orderPill(o) +
       (withMenu ? '<button class="msp-dots" data-act="orderMenu" data-oid="' + esc(o.id) + '" aria-label="Actions for ' + esc(o.number) + '">' + I.dots + '</button>' : '<span></span>') +
       '</div>').join('') + '</div>';
   }
-  function selectedOrders(rows) { return (rows || []).filter(o => R.sel[o.id]); }
+  function selectedOrders(rows, sel) { const m = sel || R.sel; return (rows || []).filter(o => m[o.id]); }
 
   function renderOrders(b) {
     const row = S.row, c = ordersState(row);
@@ -1210,9 +1247,25 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     else if (!c.rows.length) h += '<div class="msp-empty">No orders are waiting on this stock.</div>';
     else {
       const alloc = c.rows.filter(o => o.kind === 'allocated'), un = c.rows.filter(o => o.kind !== 'allocated');
-      if (alloc.length) h += '<div class="msp-label">Allocated to this stock (' + alloc.length + ')</div>' + orderList(alloc, true, true);
+      if (alloc.length) h += '<div class="msp-label">Allocated to this inventory record (' + alloc.length + ')</div>' + orderList(alloc, false, true);
       if (un.length) h += '<div class="msp-label">Unable to allocate (' + un.length + ')</div>' + orderList(un, false, true);
-      h += '<div class="msp-hint">Tick allocated orders to send them back to the pool. The dots give the Shipping Enquiry actions.</div>';
+      h += '<div class="msp-hint">The dots give the Shipping Enquiry actions. To send lines back to the pool, use Send orders back to pool.</div>';
+    }
+    b.innerHTML = h;
+  }
+
+  /** Send orders back to pool: ONLY orders allocated to this inventory record, ticked by the operator. */
+  function renderPool(b) {
+    const row = S.row, c = ordersState(row);
+    let h = banner() + recordCard(row);
+    if (c.loading) h += '<div class="msp-empty">Loading allocated orders...</div>';
+    else if (!c.rows) h += '<div class="msp-banner err">' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadOrders">Try again</button>';
+    else {
+      const alloc = c.rows.filter(o => o.kind === 'allocated');
+      if (!alloc.length) h += '<div class="msp-empty">No orders are allocated to this inventory record.</div>';
+      else h += '<div class="msp-label" id="msp-pool-label">Tick the orders to send back to the pool (' + selectedOrders(alloc, R.poolSel).length + ' of ' + alloc.length + ')</div>' +
+        orderList(alloc, 'pool', false) +
+        '<div class="msp-hint">Only the ' + esc(row.itemCode) + ' line on each ticked order goes back to the pool. The rest of the order stays where it is.</div>';
     }
     b.innerHTML = h;
   }
@@ -1290,9 +1343,10 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     if (!d) return;
     const row = S.row;
     let h = '';
-    if (S.screen === 'orders' && row) {
-      const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(c.rows.filter(o => o.kind === 'allocated')).length : 0;
-      if (c && c.rows && c.rows.some(o => o.kind === 'allocated')) h = '<button class="msp-btn msp-primary" data-act="poolSelected"' + (n && !S.busy ? '' : ' disabled') + '>Send ' + n + ' to pool</button>';
+    if (S.screen === 'pool' && row) {
+      const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(c.rows.filter(o => o.kind === 'allocated'), R.poolSel).length : 0;
+      if (c && c.rows && c.rows.some(o => o.kind === 'allocated')) h = '<button class="msp-btn msp-primary" data-act="poolSelected"' + (n && !S.busy ? '' : ' disabled') + '>' +
+        (S.busy ? 'Working...' : n ? 'Send ' + n + ' line' + (n > 1 ? 's' : '') + ' to pool' : 'Tick the orders to send') + '</button>';
     } else if (S.screen === 'bookout' && row) {
       const ok = bookoutDecision(row, R.bookUnits).ok;
       const c = R.orders[row.invId], n = R.alsoTicket && c && c.rows ? selectedOrders(c.rows).length : 0;
@@ -1320,7 +1374,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
 
   const ACTIONS = [
     { act: 'openOrders', icon: 'orders', label: 'See allocated orders', sub: 'With Shipping Enquiry actions' },
-    { act: 'openPool', icon: 'pool', label: 'Send orders back to pool', sub: 'Re-allocate them from other stock' },
+    { act: 'openPool', icon: 'pool', label: 'Send orders back to pool', sub: 'Tick orders - only this item\'s line goes back' },
     { act: 'openBookout', icon: 'bookout', label: 'Book out inventory', sub: 'Enter a quantity, the rest is filled in' },
     { act: 'openTicket', icon: 'ticket', label: 'Send ticket to client', sub: 'Insufficient stock moved to back order' },
     { act: 'askClear', icon: 'clear', label: 'Clear suspense', sub: 'The stock is there - make it available' },
@@ -1347,13 +1401,14 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
         '<div class="msp-hint">' + esc(units(r, r.suspBase)) + ' goes back to available and can be allocated straight away. Only do this if the stock is physically in ' + esc(r.locCode) + '.</div>',
         '<button class="msp-btn msp-primary" data-act="doClear">Clear suspense</button>');
     } else if (sh.kind === 'confirmPool') {
-      o.innerHTML = sheetHtml('Send ' + sh.orders.length + ' to pool?', sh.orders.map(x => x.number).join(', '),
-        '<div class="msp-hint">Their pick jobs are deleted and they re-allocate on the next wave. Anything already picked for them must be put back.</div>',
-        '<button class="msp-btn msp-primary" data-act="doPool">Send to pool</button>');
+      const n = sh.orders.length;
+      o.innerHTML = sheetHtml('Send ' + n + ' line' + (n > 1 ? 's' : '') + ' to pool?', esc(r.itemCode) + ' on ' + esc(sh.orders.map(x => x.number).join(', ')),
+        '<div class="msp-hint">Only the ' + esc(r.itemCode) + ' line on ' + (n > 1 ? 'each order' : 'this order') + ' goes back to the pool and re-allocates on the next wave. The other lines stay where they are. If this line was already picked, put it back.</div>',
+        '<button class="msp-btn msp-primary" data-act="doPool">Send ' + (n > 1 ? n + ' lines' : 'line') + ' to pool</button>');
     } else if (sh.kind === 'orderMenu') {
       const ord = sh.order;
       o.innerHTML = sheetHtml(ord.number, ord.statusName + (ord.onHold ? ' · on hold' : ''), '<div class="msp-opts">' +
-        (ord.status !== 1 ? '<button class="msp-opt" data-act="orderPool">' + I.pool + '<b>Send to pool</b><span>Un-allocate so it re-allocates elsewhere</span></button>' : '') +
+        (ord.kind === 'allocated' && ord.status !== 1 ? '<button class="msp-opt" data-act="orderPool">' + I.pool + '<b>Send ' + esc(r.itemCode) + ' line to pool</b><span>Only this line - the rest of the order stays</span></button>' : '') +
         (ord.onHold ? '<button class="msp-opt" data-act="orderRelease">' + I.clear + '<b>Release hold</b><span>Back into normal processing</span></button>'
                     : '<button class="msp-opt" data-act="orderHold">' + I.ticket + '<b>Place on hold</b><span>With a comment, as in Shipping Enquiry</span></button>') +
         '</div>', '');
@@ -1401,12 +1456,9 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (act === 'closeSheet') { S.menu = null; S.sheet = null; return render(); }
       if (act === 'openOrders') return openSub('orders', el.dataset.id);
       if (act === 'openPool') {
-        openSub('orders', el.dataset.id);
-        // Pre-tick every allocated order once the card answers.
-        const row = S.row;
-        if (!row) return;
-        loadOrders(row).then(rows => { (rows || []).filter(o => o.kind === 'allocated').forEach(o => { R.sel[o.id] = true; }); render(); });
-        return;
+        // Nothing pre-ticked: the operator chooses which orders' lines go back (Zaynne, 1 Dec 2026).
+        R.poolSel = {};
+        return openSub('pool', el.dataset.id);
       }
       if (act === 'openBookout') return openSub('bookout', el.dataset.id);
       if (act === 'openTicket') {
@@ -1425,7 +1477,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (act === 'moveFilter') { R.moveFilter = el.dataset.v; return renderBody(); }
       if (act === 'poolSelected') {
         const c = R.orders[S.row.invId];
-        const orders = selectedOrders(c && c.rows ? c.rows.filter(o => o.kind === 'allocated') : []);
+        const orders = selectedOrders(c && c.rows ? c.rows.filter(o => o.kind === 'allocated') : [], R.poolSel);
         if (!orders.length) return;
         S.sheet = { kind: 'confirmPool', orders }; return render();
       }
@@ -1455,6 +1507,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const t = e.target;
     if (!t) return;
     if (t.dataset && t.dataset.sel) { if (t.checked) R.sel[t.dataset.sel] = true; else delete R.sel[t.dataset.sel]; renderDock(); refreshPickerLabel(); return; }
+    if (t.dataset && t.dataset.psel) { if (t.checked) R.poolSel[t.dataset.psel] = true; else delete R.poolSel[t.dataset.psel]; renderDock(); refreshPickerLabel(); return; }
     if (t.id === 'msp-also-ticket') { R.alsoTicket = !!t.checked; if (R.alsoTicket && S.row) loadOrders(S.row).then(rows => { if (!Object.keys(R.sel).length) (rows || []).forEach(o => { R.sel[o.id] = true; }); render(); }); return render(); }
     if (t.id === 'msp-also-bookout') { R.alsoBookout = !!t.checked; return render(); }
   }
@@ -1463,6 +1516,8 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const c = S.row && R.orders[S.row.invId];
     const lbl = document.querySelector('#msp-body .msp-label');
     if (lbl && c && c.rows && /Orders on the ticket/.test(lbl.textContent)) lbl.textContent = 'Orders on the ticket (' + selectedOrders(c.rows).length + ' of ' + c.rows.length + ')';
+    const pl = document.getElementById('msp-pool-label');
+    if (pl && c && c.rows) { const alloc = c.rows.filter(o => o.kind === 'allocated'); pl.textContent = 'Tick the orders to send back to the pool (' + selectedOrders(alloc, R.poolSel).length + ' of ' + alloc.length + ')'; }
   }
 
   function onInput(e) {
@@ -1519,7 +1574,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   // 14. DEBUG HANDLE + BOOT
   // ---------------------------------------------------------------------------
   window.__malpaSuspense = {
-    VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, toggleTheme, render, paintBadge, refreshBadge,
+    VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, toggleTheme, render, renderBody, renderDock, paintBadge, refreshBadge,
     toMs, fmtAge, ageClass, normRow, sortRows, findSuspender, classifyMove, movementRows, logWindow,
     bookoutDecision, defaultBookoutUnits, bookoutBody, normOrder, trainingPayload, ticketPayload,
     loadList, loadOrders, fetchLogs, readRecord, clearSuspense, sendToPool, bookOut, doResolve, doClear, doPool, doHold, doTraining,

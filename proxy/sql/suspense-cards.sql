@@ -3,7 +3,7 @@
 --
 -- LIVE (saved 1 Dec 2026, database 3 "Canary7 malpa"):
 --   card 1161  "Suspense - suspended inventory"   tag warehouse_id
---   card 1162  "Suspense - affected orders"       tags item_id, company_id, location_id
+--   card 1162  "Suspense - affected orders"       tags item_id, company_id, inventory_id (+ location_id fallback)
 -- Every column was checked against information_schema and both cards were run
 -- against live data before saving. They were saved to collection 69 (Claude
 -- Questions) because the Claude key cannot curate collection 83 - MOVE BOTH to
@@ -81,14 +81,18 @@ ORDER BY suspended_at, l.location_code;
 -- -----------------------------------------------------------------------------
 -- CARD 1162: "Suspense - affected orders"
 --   tags: {{item_id}} (Number, required), {{company_id}} (Number, optional),
---         {{location_id}} (Number, optional)
+--         {{inventory_id}} (Number, optional - the proxy sends it),
+--         {{location_id}} (Number, optional - older fallback, no longer sent)
 -- kind:
 --   unallocated = In Pool with this item short (the "unable to allocate" count)
---   allocated   = In Wave / Pick Pending with a child line hard-allocated
---                 (shipment_detail_child.inventory_id) to this item's stock at
---                 {{location_id}}. Measured: every Pick Pending child carries an
+--   allocated   = In Wave / Pick Pending with a line hard-allocated
+--                 (shipment_detail_child.inventory_id) to THIS inventory record
+--                 (Zaynne, 1 Dec 2026). Measured: every Pick Pending child carries an
 --                 inventory_id; In Wave children mostly do not yet, so an In Wave
---                 order appears here only once it is hard-allocated to this bin.
+--                 order appears here only once it is hard-allocated to the record.
+-- shipment_detail_ids = this item's line ids on the order (comma list). The handheld
+-- sends ONLY these lines back to the pool (shipment-detail/send-to-pool), never the
+-- whole order.
 -- -----------------------------------------------------------------------------
 SELECT
   sh.id                                    AS shipment_header_id,
@@ -99,7 +103,8 @@ SELECT
   SUM(sd.quantity - COALESCE(sd.soft_allocated_qty, 0)) AS unallocated_qty,
   sh.on_hold,
   sh.created_at,
-  CASE WHEN sh.leading_status_id = 1 THEN 'unallocated' ELSE 'allocated' END AS kind
+  CASE WHEN sh.leading_status_id = 1 THEN 'unallocated' ELSE 'allocated' END AS kind,
+  GROUP_CONCAT(DISTINCT sd.id ORDER BY sd.id) AS shipment_detail_ids
 FROM shipment_header sh
 JOIN shipment_detail sd ON sd.shipment_header_id = sh.id
 WHERE sd.item_id = {{item_id}}
@@ -113,6 +118,7 @@ WHERE sd.item_id = {{item_id}}
           FROM shipment_detail_child sdc
           JOIN inventory ai ON ai.id = sdc.inventory_id
           WHERE sdc.shipment_detail_id = sd.id
+            [[ AND sdc.inventory_id = {{inventory_id}} ]]
             [[ AND ai.location_id = {{location_id}} ]]
        ))
   )

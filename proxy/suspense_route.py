@@ -89,7 +89,8 @@ def _cfg() -> dict:
         "list_card": _env("SUSPENSE_LIST_CARD_ID", "1161"),
         "list_tags": [t for t in _env("SUSPENSE_LIST_CARD_TAGS", "warehouse_id").split(",") if t.strip()],
         "orders_card": _env("SUSPENSE_ORDERS_CARD_ID", "1162"),
-        "orders_tags": [t for t in _env("SUSPENSE_ORDERS_CARD_TAGS", "item_id,location_id,company_id").split(",") if t.strip()],
+        # inventory_id: "allocated" means allocated to THIS inventory record (card 1162, 1 Dec 2026).
+        "orders_tags": [t for t in _env("SUSPENSE_ORDERS_CARD_TAGS", "item_id,inventory_id,company_id").split(",") if t.strip()],
         "zd_subdomain": _env("ZENDESK_SUBDOMAIN", "malpa3plsupport"),
         "zd_email": _env("ZENDESK_EMAIL"),
         "zd_token": _env("ZENDESK_API_TOKEN"),
