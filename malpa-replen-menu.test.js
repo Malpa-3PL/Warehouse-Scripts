@@ -542,7 +542,7 @@ const USERS = [
   T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
   eq('NEW job: to-location empty, nothing to load', [T.S.to.id, T.S.to.code, T.S.to.isNew, T.S.to.stock], [null, '', true, []]);
   ok('no bin-contents lookup for NEW', !called('location_code=NEW').length);
-  ok('card says scan a bin', /Scan a bin/.test(sandbox.document.getElementById('mrp-body').innerHTML));
+  ok('card shows NEW as the to-location', /mrp-noloc">NEW</.test(sandbox.document.getElementById('mrp-body').innerHTML));
   T.handleScan('93999001'); T.confirmUnits();
   eq('after units: choose a bin', T.S.stage, 'bin');
   const dock2 = sandbox.document.getElementById('mrp-dock');
@@ -571,6 +571,50 @@ const USERS = [
   T.S.stage = 'bin';
   T.chooseLocation({ id: 62001, location_code: 'A4-B06-S12', check_digit: '19' }, false);
   eq('picked from the list (not scanned) on a bin step: still needs the check digit', T.S.stage, 'cd');
+
+  console.log('\n23. Units that differ from the job show in orange');
+  stubFetch({ 'get-replenishment-jobs': [ROW2], 'assign-replenishment-job': {}, 'inventory/inventory': [], 'execute-replenishment-job': {} });
+  T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  const j2 = T.S.cur;
+  ok('no chip while units match the job', /id="mrp-moving" hidden/.test(T.movingChip(j2)));
+  T.handleScan('93556610');
+  T.S.units = '12';
+  ok('12 entered against a job of 10: orange chip shows 12 EA', /id="mrp-moving" title="Units you are moving">12 EA</.test(T.movingChip(j2)));
+  T.S.units = '10';
+  ok('back to 10: chip hidden', /hidden/.test(T.movingChip(j2)));
+
+  console.log('\n24. Shared history through canary7-proxy');
+  const gm = [];
+  let teamRows = [];
+  sandbox.GM_xmlhttpRequest = (o) => {
+    gm.push(o);
+    const body = o.method === 'GET' && o.url.includes('/replen-history') ? { ok: true, rows: teamRows } : { ok: true };
+    setImmediate(() => o.onload({ status: o.method === 'POST' ? 202 : 200, responseText: JSON.stringify(body) }));
+  };
+  T.S.units = '10'; T.confirmUnits(); T.handleScan('36'); await flush(10);
+  const post = gm.filter((o) => o.method === 'POST' && o.url.endsWith('/replen-history')).slice(-1)[0];
+  ok('a saved move is posted to /replen-history', !!post);
+  const pl = post ? JSON.parse(post.data) : {};
+  eq('payload carries who, what, where and how many', [pl.status, pl.username, pl.warehouse_id, pl.item_code, pl.from_location, pl.to_location, pl.units, pl.base_qty, pl.job_qty, pl.script_version],
+     ['saved', 'me.myself', 10, 'LL-CANDLE-SM', 'A12-B03-S21', 'A1-B04-S11', 10, 10, 10, T.VERSION]);
+  ok('event_id is the handheld entry id (idempotent upsert)', pl.event_id === T.R.history[0].id);
+  ok('entry marked shared once the proxy accepted it', T.R.history[0].shared === true);
+  teamRows = [
+    { event_id: 'other-1', at: Date.now() - 60000, username: 'zach.parsons', status: 'saved', profile_name: 'Replenishment Profile', item_code: 'OC-D-SAGE', from_location: 'A14-B07-S21', to_location: 'A3-B02-S11', units: 2, uom: 'EA', base_qty: 2 },
+    { event_id: pl.event_id, at: pl.at, username: 'me.myself', status: 'saved', item_code: 'LL-CANDLE-SM', from_location: 'A12-B03-S21', to_location: 'A1-B04-S11', units: 10, uom: 'EA', base_qty: 10 },
+    { event_id: 'mine-other-device', at: Date.now() - 120000, username: 'me.myself', status: 'saved', item_code: 'X-1', from_location: 'A1', to_location: 'A2', units: 1, uom: 'EA', base_qty: 1 }
+  ];
+  await T.loadTeamHistory(); await flush();
+  const everyone = T.historyRows('everyone'), mine = T.historyRows('mine');
+  ok('Everyone includes another operator', everyone.some((r) => r.who === 'zach.parsons'));
+  ok('no duplicate of a move this device already has', everyone.filter((r) => String(r.id) === String(pl.event_id)).length === 1);
+  ok('Mine picks up my moves from another device, not other people', mine.some((r) => r.id === 'mine-other-device') && !mine.some((r) => r.who === 'zach.parsons'));
+  ok('newest first', everyone.every((r, i, a) => i === 0 || Number(a[i - 1].at) >= Number(r.at)));
+  sandbox.GM_xmlhttpRequest = (o) => setImmediate(() => o.onload({ status: 503, responseText: '{"ok":false}' }));
+  await T.loadTeamHistory(); await flush();
+  eq('proxy down: shared history unavailable, local history kept', [T.R.teamHistory, T.historyRows('mine').length > 0], [null, true]);
+  delete sandbox.GM_xmlhttpRequest;
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);

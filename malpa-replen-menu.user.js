@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.4.1
+// @version      1.5.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.4.1';
+  const VERSION = '1.5.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -163,6 +163,21 @@
           onerror: () => resolve(null), ontimeout: () => resolve(null)
         });
       } catch (_) { resolve(null); }
+    });
+  }
+
+  /** Fire-and-forget POST to canary7-proxy. Resolves true when the proxy accepted it. */
+  function proxyPost(path, body) {
+    return new Promise((resolve) => {
+      try {
+        if (typeof GM_xmlhttpRequest !== 'function') { resolve(false); return; }
+        GM_xmlhttpRequest({
+          method: 'POST', url: PROXY + path, timeout: 8000,
+          headers: { 'Content-Type': 'application/json' }, data: JSON.stringify(body),
+          onload: (r) => resolve(r.status >= 200 && r.status < 300),
+          onerror: () => resolve(false), ontimeout: () => resolve(false)
+        });
+      } catch (_) { resolve(false); }
     });
   }
 
@@ -333,6 +348,53 @@
   }
   function addHistory(e) { R.history.unshift(e); saveHistory(); }
 
+  /**
+   * Shared history: every finished move (saved / failed / check / skipped) goes to
+   * Supabase through canary7-proxy POST /replen-history. event_id is the handheld's
+   * own entry id, so a retry that turns Failed into Saved updates the same row.
+   * Fire-and-forget: the floor never waits on this, and the local copy stays.
+   */
+  function historyPayload(e) {
+    return {
+      event_id: e.id, at: e.at, warehouse_id: Number(warehouseId()), username: myUsername(),
+      profile_id: e.profileId, profile_name: e.profileName, job_instruction_id: e.jiId, job_id: e.jobId,
+      item_code: e.item, from_location: e.from, to_location: e.to, units: e.units, uom: e.uom,
+      base_qty: e.base, job_qty: e.jobQty, status: e.status, short: !!e.short, changed_location: !!e.changed,
+      note: e.note || null, error: e.error || null, script_version: VERSION
+    };
+  }
+  function shareHistory(e) {
+    if (!e || e.status === 'saving') return;
+    proxyPost('/replen-history', historyPayload(e)).then(ok => { if (ok) { e.shared = true; saveHistory(); } });
+  }
+
+  /** Today's moves for this warehouse, everyone's, from Supabase via the proxy. */
+  async function loadTeamHistory() {
+    const j = await proxyGet('/replen-history?warehouse_id=' + warehouseId() + '&limit=300');
+    R.teamHistory = j && Array.isArray(j.rows) ? j.rows : null;
+    R.teamHistoryAt = Date.now();
+    renderHistoryIfOpen();
+  }
+
+  /**
+   * Rows for the History panel. Mine = this device's entries (instant, includes
+   * moves still saving) plus anything of mine Supabase has that this device does
+   * not (another handheld, a cleared browser). Everyone = Supabase, with this
+   * device's unsent entries on top.
+   */
+  function historyRows(view) {
+    const me = (myUsername() || '').toLowerCase();
+    const local = R.history.map(x => Object.assign({ who: myUsername() || 'You', mine: true }, x));
+    const seen = new Set(local.map(x => String(x.id)));
+    const remote = (R.teamHistory || []).filter(r => !seen.has(String(r.event_id))).map(r => ({
+      id: r.event_id, at: r.at, status: r.status, profileName: r.profile_name, item: r.item_code, from: r.from_location, to: r.to_location,
+      units: r.units, uom: r.uom, base: r.base_qty, short: r.short, changed: r.changed_location, note: r.note, error: r.error,
+      who: r.username || 'Unknown', mine: String(r.username || '').toLowerCase() === me, remote: true
+    }));
+    const all = local.concat(remote).filter(x => view === 'everyone' || x.mine);
+    return all.sort((a, b) => Number(b.at) - Number(a.at));
+  }
+
   // ---------------------------------------------------------------------------
   // 5. AUDIO + HAPTICS
   // ---------------------------------------------------------------------------
@@ -437,6 +499,8 @@
 .mrp-qty{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;}
 .mrp-qty .mrp-big{font-size:18px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;}
 .mrp-qty .mrp-uom{font-weight:600;}
+.mrp-moving{background:var(--brand);color:var(--on-brand);font-weight:700;font-size:15px;border-radius:999px;padding:1px 9px;line-height:1.3;font-variant-numeric:tabular-nums;}
+.mrp-moving[hidden]{display:none;}
 .mrp-qty .mrp-base{font-family:var(--mono);font-size:10px;color:var(--muted);}
 .mrp-to.mrp-active{background:var(--brand-subtle);}
 .mrp-icon{grid-row:span 2;width:30px;height:30px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);display:grid;place-items:center;}
@@ -492,6 +556,10 @@
 .mrp-hist{position:absolute;top:48px;left:8px;right:8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 16px 40px -16px rgb(20 21 63/.35);z-index:4;max-height:70%;display:flex;flex-direction:column;}
 .mrp-hist header{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px;}
 .mrp-hist .mrp-hlist{overflow-y:auto;}
+.mrp-htabs{display:flex;gap:2px;background:var(--sunken);border-radius:6px;padding:2px;}
+.mrp-htabs button{border:0;background:none;border-radius:4px;padding:3px 10px;font-size:12px;font-weight:600;color:var(--muted);}
+.mrp-htabs button[aria-selected="true"]{background:var(--surface);color:var(--text);}
+.mrp-hsum{font-size:11px;color:var(--muted);flex:1;text-align:right;margin-right:6px;}
 .mrp-hrow{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:2px 10px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12px;align-items:center;}
 .mrp-hrow .mrp-t{font-family:var(--mono);color:var(--muted);grid-row:span 2;}
 .mrp-hrow .mrp-hm{font-family:var(--mono);font-weight:500;overflow-wrap:anywhere;}
@@ -830,6 +898,18 @@
     (S.profiles || []).forEach(p => { fetchJobs(p.id).then(() => { if (S.screen === 'profiles') render(); }).catch(() => {}); });
   }
 
+  // Team progress moves as anyone on the floor saves: re-read it every 30s while open
+  // and shortly after each of our own saves (the proxy caches 30s, Metabase is the source).
+  let _progTimer = null, _progSoon = null;
+  function startProgressPolling() {
+    if (_progTimer) return;
+    _progTimer = setInterval(() => { if (R.open) { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); } }, 30000);
+  }
+  function scheduleProgressRefresh() {
+    clearTimeout(_progSoon);
+    _progSoon = setTimeout(() => { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); }, 3000);
+  }
+
   async function loadTeamProgress() {
     const j = await proxyGet('/replen-progress?warehouse_id=' + warehouseId());
     if (j && j.profiles) { S.teamProgress = j.profiles; render(); }
@@ -978,7 +1058,7 @@
     const entry = {
       id: Date.now() + '-' + j.jiId, at: Date.now(), status: 'saving', profileId: S.profile.id, profileName: S.profile.name,
       jiId: j.jiId, jobId: j.jobId, item: j.itemCode, from: j.from.code, fromId: j.from.id, to: S.to.code, changed: S.toChanged,
-      units: n, uom: j.uom, base: params.quantity, short: n < j.qty && !!Number(S.profile.shortpick), params
+      units: n, uom: j.uom, base: params.quantity, jobQty: j.qty, short: n < j.qty && !!Number(S.profile.shortpick), params
     };
     addHistory(entry);
     try { localStorage.setItem(lastLocKey(), String(S.to.id)); } catch (_) {}
@@ -1004,6 +1084,8 @@
       else { entry.status = 'unknown'; entry.error = err.message; sound.err(); toast('Save not confirmed for ' + entry.item + '. Open History to check it.'); }
     }
     saveHistory(); render();
+    shareHistory(entry);
+    if (entry.status === 'saved') scheduleProgressRefresh();
   }
 
   /**
@@ -1018,7 +1100,7 @@
     try {
       const rows = await fetchJobs(e.profileId, true);
       const still = rows.find(r => String(r.id) === String(e.jiId));
-      if (!still || Number(still.status_id) === 3) { e.status = 'saved'; e.error = null; toast('Checked Canary7: ' + e.item + ' was already saved.'); saveHistory(); render(); return; }
+      if (!still || Number(still.status_id) === 3) { e.status = 'saved'; e.error = null; toast('Checked Canary7: ' + e.item + ' was already saved.'); saveHistory(); render(); shareHistory(e); return; }
     } catch (err) { if (err.code === 'SESSION_EXPIRED') { e.status = 'unknown'; saveHistory(); render(); return; } }
     R.chain = R.chain.then(() => commit(e));
   }
@@ -1028,8 +1110,10 @@
     const j = S.cur;
     S.sheet = null; R.userQuery = '';
     const entry = { id: Date.now() + '-s' + j.jiId, at: Date.now(), status: 'skipped', profileId: S.profile.id, profileName: S.profile.name,
-      jiId: j.jiId, item: j.itemCode, from: j.from.code, to: S.to.code, note: user ? 'Skipped, given to ' + user.name : 'Skipped, left unassigned' };
+      jiId: j.jiId, jobId: j.jobId, item: j.itemCode, from: j.from.code, to: S.to.code || 'NEW', uom: j.uom, jobQty: j.qty,
+      note: user ? 'Skipped, given to ' + user.name : 'Skipped, left unassigned' };
     addHistory(entry);
+    shareHistory(entry);
     toast(user ? 'Skipped. ' + user.name + ' now has this job.' : 'Skipped. The job is unassigned.');
     S.idx += 1; startJob();
     R.chain = R.chain.then(async () => {
@@ -1038,7 +1122,7 @@
         if (user) await apiGet('job/job/assign-job', { job_id: j.jobId, user_id: user.id });
       } catch (err) {
         entry.status = 'failed'; entry.error = (user ? 'Could not give it to ' + user.name + ': ' : 'Could not unassign: ') + err.message;
-        entry.skip = true; saveHistory(); render();
+        entry.skip = true; saveHistory(); render(); shareHistory(entry);
       }
     });
   }
@@ -1112,7 +1196,7 @@
     if (!root || root.hidden) return;
     const title = document.getElementById('mrp-title');
     title.innerHTML = headHtml();
-    document.getElementById('mrp-hist-count').textContent = R.history.filter(h => h.status === 'saved').length;
+    document.getElementById('mrp-hist-count').textContent = historyRows('mine').filter(h => h.status === 'saved').length;
     document.getElementById('mrp-hist-btn').setAttribute('aria-expanded', String(S.histOpen));
     renderBody(); renderDock(); renderFoot(); renderHistory(); renderOverlay();
     focusLater();
@@ -1193,9 +1277,9 @@
       // Choosing a to-location happens here in the dock, not in a sheet over the screen,
       // so the job stays visible above it even with the keyboard up.
       const editing = S.locEdit;
-      html = '<div class="mrp-dlabel">' + (editing ? 'Change to-location' : step + 'No to-location yet: scan any bin') + '</div>' +
+      html = '<div class="mrp-dlabel">' + (editing ? 'Change to-location' : step + 'NEW location: scan the location you put it in') + '</div>' +
         '<div class="mrp-locres" id="mrp-locres">' + locResultsHtml() + '</div>' +
-        '<div class="mrp-scanrow mrp-slim"><input id="mrp-lsearch" class="mrp-input" inputmode="none" data-kb="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Scan or type a bin" aria-label="To-location" value="' + esc(R.locQuery || '') + '">' +
+        '<div class="mrp-scanrow mrp-slim"><input id="mrp-lsearch" class="mrp-input" inputmode="none" data-kb="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Scan location" aria-label="To-location" value="' + esc(R.locQuery || '') + '">' +
         (editing ? '<button class="mrp-btn" data-act="locCancel">Cancel</button>' : '<button class="mrp-btn" data-act="locGo">Find</button>') + '</div>';
     }
     else if (S.stage === 'item') html = scanField(step + 'Scan item', 'Scan the item');
@@ -1246,6 +1330,22 @@
     if (document.activeElement === el) { el.blur(); setTimeout(() => el.focus(), 0); }
   }
 
+  /**
+   * When the units entered differ from the job, show them in orange beside the job
+   * quantity so the operator sees what they are actually moving (e.g. 11 EA [12 EA]).
+   */
+  function movingChip(j) {
+    const n = Number(S.units);
+    const show = S.stage !== 'item' && S.units !== '' && isFinite(n) && n !== j.qty;
+    return '<span class="mrp-moving" id="mrp-moving"' + (show ? '' : ' hidden') + ' title="Units you are moving">' + (show ? esc(n) + ' ' + esc(j.uom) : '') + '</span>';
+  }
+  function updateMovingChip() {
+    const el = document.getElementById('mrp-moving'), j = S.cur;
+    if (!el || !j) return;
+    const n = Number(S.units), show = S.units !== '' && isFinite(n) && n !== j.qty;
+    el.hidden = !show; el.textContent = show ? n + ' ' + j.uom : '';
+  }
+
   function renderJob(b) {
     const j = S.cur;
     const stages = jobStages();
@@ -1253,7 +1353,7 @@
     const oh = onHandFor(j);
     const stock = S.to.stock;
     const noBin = !S.to.id;
-    const stockHtml = noBin ? '<div class="mrp-stock"><div class="mrp-sempty">No home for this item yet (Canary7 says NEW). Scan any bin to put it in.</div></div>'
+    const stockHtml = noBin ? '<div class="mrp-stock"><div class="mrp-sempty">No home for this item yet. After units, scan the location you put it in, then its check digit.</div></div>'
       : stock === undefined ? '<div class="mrp-stock"><div class="mrp-sempty">Loading bin contents...</div></div>'
       : stock === null ? '<div class="mrp-stock"><div class="mrp-sempty">Could not load bin contents.</div></div>'
       : !stock.length ? '<div class="mrp-stock"><div class="mrp-sempty">Empty bin</div></div>'
@@ -1273,12 +1373,12 @@
         '<div class="mrp-leg"><div class="mrp-k">From</div><div class="mrp-loc">' + esc(j.from.code) + '</div><div class="mrp-oh">' + (oh != null ? '(' + oh + ' EA)' : '') + '</div>' +
           '<div class="mrp-sub">Job ' + (S.idx + 1) + ' of ' + S.jobs.length + ' for you</div></div>' +
         '<div class="mrp-item' + (S.stage === 'item' || S.stage === 'units' ? ' mrp-active' : '') + '"><div class="mrp-code' + (si > stages.indexOf('item') && S.flags.item ? ' mrp-done' : '') + '">' + esc(j.itemCode) + '</div>' +
-          '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-big">' + esc(j.qty) + '</span><span class="mrp-uom">' + esc(j.uom) + '</span>' +
+          '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-big">' + esc(j.qty) + '</span><span class="mrp-uom">' + esc(j.uom) + '</span>' + movingChip(j) +
           (j.factor > 1 ? '<span class="mrp-base">= ' + j.baseQty + ' EA (' + j.factor + ' per ' + esc(j.uom) + ')</span>' : '') + '</div></div>' +
         '<div class="mrp-to' + (S.stage === 'cd' || S.stage === 'lp' || S.stage === 'bin' || S.locEdit ? ' mrp-active' : '') + '"><div class="mrp-leg"><div class="mrp-k">To</div><div class="mrp-loc">' +
-          (noBin ? '<span class="mrp-noloc">Scan a bin</span>' : esc(S.to.code)) +
+          (noBin ? '<span class="mrp-noloc">NEW</span>' : esc(S.to.code)) +
           (S.toChanged ? '<span class="mrp-changed">Changed</span>' : '') + '</div><button class="mrp-icon" data-act="changeLoc" aria-label="Change to-location">' + PENCIL + '</button>' +
-          '<div class="mrp-sub">' + (noBin ? 'No to-location set' : 'In this bin now: ' + esc(stockSum)) + '</div></div>' + stockHtml + '</div>' +
+          '<div class="mrp-sub">' + (noBin ? 'No home yet' : 'In this bin now: ' + esc(stockSum)) + '</div></div>' + stockHtml + '</div>' +
       '</div>';
     const q = document.getElementById('mrp-queue');
     if (q && qScroll) q.scrollTop = qScroll;
@@ -1305,14 +1405,24 @@
     const h = document.getElementById('mrp-hist');
     h.hidden = !S.histOpen;
     if (!S.histOpen) { h.innerHTML = ''; return; }
+    const view = R.histView === 'everyone' ? 'everyone' : 'mine';
     const label = { saving: 'Saving', saved: 'Saved', failed: 'Failed', unknown: 'Check', skipped: 'Skipped' };
-    const rows = R.history.map(x => '<div class="mrp-hrow"><div class="mrp-t">' + hhmm(x.at) + '</div><div class="mrp-hm">' + esc(x.item) + ' ' + esc(x.from) + ' &rarr; ' + esc(x.to) + '</div>' +
-      '<span class="mrp-pill ' + esc(x.status) + '">' + label[x.status] + '</span><div class="mrp-sub">' + esc(x.profileName) + ' &middot; ' +
+    const list = historyRows(view);
+    const rows = list.map(x => '<div class="mrp-hrow"><div class="mrp-t">' + hhmm(x.at) + '</div><div class="mrp-hm">' + esc(x.item) + ' ' + esc(x.from) + ' &rarr; ' + esc(x.to) + '</div>' +
+      '<span class="mrp-pill ' + esc(x.status) + '">' + (label[x.status] || esc(x.status)) + '</span><div class="mrp-sub">' +
+      (view === 'everyone' ? '<b>' + esc(x.who) + '</b> &middot; ' : '') + esc(x.profileName) + ' &middot; ' +
       esc(x.note || (x.units + ' ' + x.uom + ' (' + x.base + ' EA)' + (x.short ? ', short' : '') + (x.changed ? ', to changed' : ''))) +
       (x.error ? '<br>' + esc(x.error) : '') + '</div>' +
-      ((x.status === 'failed' || x.status === 'unknown') && !x.skip ? '<button class="mrp-retry" data-act="retry" data-id="' + esc(x.id) + '">Check and retry</button>' : '') + '</div>').join('');
-    h.innerHTML = '<header><span><b>Your replens today</b> &middot; ' + R.history.filter(x => x.status === 'saved').length + ' saved</span><button class="mrp-btn mrp-ghost" data-act="hist" style="height:30px;padding:0 8px">Close</button></header>' +
-      '<div class="mrp-hlist">' + (rows || '<div class="mrp-empty">Nothing yet today. Each job you finish shows here straight away.</div>') + '</div>';
+      (!x.remote && (x.status === 'failed' || x.status === 'unknown') && !x.skip ? '<button class="mrp-retry" data-act="retry" data-id="' + esc(x.id) + '">Check and retry</button>' : '') + '</div>').join('');
+    const saved = list.filter(x => x.status === 'saved').length;
+    const shared = R.teamHistory != null;
+    const note = view === 'everyone' && !shared
+      ? '<div class="mrp-empty">Shared history is not available right now. Your own moves on this handheld are under Mine.</div>' : '';
+    h.innerHTML = '<header><div class="mrp-htabs" role="tablist">' +
+        '<button role="tab" data-act="histView" data-v="mine" aria-selected="' + (view === 'mine') + '">Mine</button>' +
+        '<button role="tab" data-act="histView" data-v="everyone" aria-selected="' + (view === 'everyone') + '">Everyone</button></div>' +
+        '<span class="mrp-hsum">' + saved + ' saved today</span><button class="mrp-btn mrp-ghost" data-act="hist" style="height:28px;padding:0 8px">Close</button></header>' +
+      '<div class="mrp-hlist">' + note + (rows || (note ? '' : '<div class="mrp-empty">Nothing yet today. Each job finished shows here straight away.</div>')) + '</div>';
   }
 
   function renderOverlay() {
@@ -1343,7 +1453,8 @@
     try {
       if (act === 'close') return closeUI();
       if (act === 'theme') return toggleTheme();
-      if (act === 'hist') { S.histOpen = !S.histOpen; return render(); }
+      if (act === 'hist') { S.histOpen = !S.histOpen; if (S.histOpen) loadTeamHistory(); return render(); }
+      if (act === 'histView') { R.histView = el.dataset.v; return renderHistory(); }
       if (act === 'reload') { S.profilesError = null; render(); return loadProfiles().then(() => { render(); prefetchAllJobs(); }); }
       if (act === 'profile') { const p = (S.profiles || []).find(x => String(x.id) === el.dataset.id); if (p) selectProfile(p); return; }
       if (act === 'queue') { S.queueOpen = !S.queueOpen; return render(); }
@@ -1398,6 +1509,7 @@
       R.unitsRaw = e.target.value;
       S.units = e.target.value.replace(/[^0-9]/g, ''); S.shortOk = false;
       const c = document.getElementById('mrp-confirm'); if (c && S.cur) c.textContent = 'Confirm ' + S.units;
+      updateMovingChip();
     } else if (id === 'mrp-usearch') {
       // Partial match as you type - re-render only the list so the field keeps focus and caret.
       R.userQuery = e.target.value;
@@ -1430,7 +1542,9 @@
       const el = focusTarget();
       if (!el || document.activeElement === el) return;
       const a = document.activeElement;
-      if (a && a !== document.body && root.contains(a) && /INPUT|TEXTAREA/.test(a.tagName)) return;
+      const typing = a && a !== document.body && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable);
+      // Someone is typing somewhere - ours or Canary7's own (e.g. "Search in Menu"): leave it alone.
+      if (typing) return;
       el.focus({ preventScroll: true });
       if (el.id === 'mrp-units' && el.select) el.select();
     }, 0);
@@ -1452,6 +1566,10 @@
       if (!S.profiles) loadProfiles().then(() => { render(); prefetchAllJobs(); });
       else if (S.screen === 'profiles') prefetchAllJobs();
       loadTeamProgress();
+      loadTeamHistory();
+      startProgressPolling();
+      // Moves saved while the proxy was unreachable: send them now (upsert, so re-sending is harmless).
+      R.history.filter(x => !x.shared && x.status !== 'saving').forEach(shareHistory);
     } catch (err) { crash(err); }
   }
 
@@ -1472,7 +1590,8 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, searchLocations
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, searchLocations,
+    historyRows, historyPayload, loadTeamHistory, movingChip
   };
 
   let _tries = 0;
