@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.0.0
+// @version      1.1.0
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -364,7 +364,13 @@
  --focus:#4f7cff;--ok-bg:#def4e6;--ok-fg:#186a3c;--warn-bg:#fbeecf;--warn-fg:#855400;--crit-bg:#fde2de;--crit-fg:#a3261a;--info-bg:#e0eafc;--info-fg:#2a4f9e;
  --mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;--font:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
  position:fixed;top:0;left:0;right:0;bottom:0;z-index:2000;background:var(--bg);color:var(--text);font:14px/1.45 var(--font);display:flex;flex-direction:column;}
+#mrp-root[data-theme="dark"]{--bg:#0f1114;--surface:#15181c;--subtle:#1a1e23;--hover:#1e2329;--sunken:#0b0d10;--border:rgb(255 255 255/.08);--border-strong:rgb(255 255 255/.16);
+ --text:#edeff2;--muted:#9ea4ad;--brand:#f5836a;--brand-hover:#ff9a84;--brand-subtle:rgb(245 131 106/.14);--brand-on-subtle:#ffb4a3;--on-brand:#0f1114;
+ --focus:#6ea8ff;--ok-bg:rgb(60 190 120/.16);--ok-fg:#86e0ab;--warn-bg:rgb(240 190 80/.16);--warn-fg:#f2cf72;--crit-bg:rgb(255 110 100/.16);--crit-fg:#ff9f9b;--info-bg:rgb(110 160 255/.16);--info-fg:#a8cbff;
+ color-scheme:dark;}
+#mrp-root{color-scheme:light;}
 #mrp-root *{box-sizing:border-box;}
+.mrp-theme{width:36px;height:36px;border:1px solid var(--border);border-radius:6px;background:var(--subtle);display:grid;place-items:center;}
 #mrp-root button{font:inherit;color:inherit;cursor:pointer;}
 #mrp-root button:focus-visible,#mrp-root input:focus-visible{outline:2px solid var(--focus);outline-offset:2px;}
 #mrp-root .mrp-mono{font-family:var(--mono);font-variant-numeric:tabular-nums;}
@@ -523,6 +529,7 @@
     root.innerHTML =
       '<div class="mrp-bar"><button class="mrp-close" data-act="hide" aria-label="Back to Canary7">&times;</button>' +
       '<div class="mrp-title" id="mrp-title">Malpa Replen</div>' +
+      '<button class="mrp-theme" data-act="theme" id="mrp-theme-btn"></button>' +
       '<button class="mrp-hist-btn" data-act="hist" id="mrp-hist-btn" aria-expanded="false">History <b id="mrp-hist-count">0</b></button></div>' +
       '<div class="mrp-body" id="mrp-body"></div>' +
       '<div class="mrp-foot" id="mrp-foot" hidden></div>' +
@@ -534,6 +541,34 @@
     root.addEventListener('keydown', onKey);
     root.addEventListener('input', onInput);
     return root;
+  }
+
+  // Light / dark. The operator's choice is remembered on this handheld; until
+  // they choose, the device's own setting decides.
+  const SUN = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+  const MOON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>';
+  function currentTheme() {
+    try { const t = localStorage.getItem('mrp_theme'); if (t === 'light' || t === 'dark') return t; } catch (_) {}
+    try { if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark'; } catch (_) {}
+    return 'light';
+  }
+  function applyTheme() {
+    const root = document.getElementById('mrp-root');
+    if (!root) return;
+    const t = currentTheme();
+    root.dataset.theme = t;
+    const b = document.getElementById('mrp-theme-btn');
+    if (b) {
+      // Show what tapping will switch TO.
+      b.innerHTML = t === 'dark' ? SUN : MOON;
+      b.setAttribute('aria-label', t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode');
+      b.setAttribute('title', t === 'dark' ? 'Light mode' : 'Dark mode');
+    }
+  }
+  function toggleTheme() {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('mrp_theme', next); } catch (_) {}
+    applyTheme();
   }
 
   let _toastT = null;
@@ -999,6 +1034,7 @@
     const act = el.dataset.act;
     try {
       if (act === 'hide') return hide();
+      if (act === 'theme') return toggleTheme();
       if (act === 'hist') { S.histOpen = !S.histOpen; return render(); }
       if (act === 'reload') { S.profilesError = null; render(); return loadProfiles().then(() => { render(); prefetchAllJobs(); }); }
       if (act === 'profile') { const p = (S.profiles || []).find(x => String(x.id) === el.dataset.id); if (p) selectProfile(p); return; }
@@ -1100,6 +1136,7 @@
       captureSessionId();
       const root = buildShell();
       root.hidden = false; R.open = true;
+      applyTheme();
       if (!R.history.length) loadHistory();
       render();
       if (!S.profiles) loadProfiles().then(() => { render(); prefetchAllJobs(); });
@@ -1130,7 +1167,7 @@
   // 15. DEBUG HANDLE + BOOT
   // ---------------------------------------------------------------------------
   window.__malpaReplenMenu = {
-    VERSION, S, R, open, hide,
+    VERSION, S, R, open, hide, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
     handleScan, confirmUnits, selectProfile, skipTo, retry
   };

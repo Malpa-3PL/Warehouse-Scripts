@@ -439,6 +439,25 @@ const USERS = [
   const live = T.R.live[9003];
   ok('no matching inventory record -> on-hand unknown (null), not 0', live === null || live === undefined, String(live));
 
+  console.log('\n17. Light / dark toggle');
+  const root = sandbox.document.getElementById('mrp-root');
+  sandbox.localStorage.setItem('mrp_theme', '');
+  T.open();
+  eq('no choice and no device setting: light', [T.currentTheme(), root.dataset.theme], ['light', 'light']);
+  ok('button offers dark mode', /M21 12.8/.test(sandbox.document.getElementById('mrp-theme-btn').innerHTML));
+  T.toggleTheme();
+  eq('toggle: dark, remembered on this handheld', [root.dataset.theme, sandbox.localStorage.getItem('mrp_theme')], ['dark', 'dark']);
+  ok('button now offers light mode', /circle/.test(sandbox.document.getElementById('mrp-theme-btn').innerHTML));
+  T.toggleTheme();
+  eq('toggle again: light', [root.dataset.theme, sandbox.localStorage.getItem('mrp_theme')], ['light', 'light']);
+  sandbox.localStorage.setItem('mrp_theme', '');
+  sandbox.matchMedia = () => ({ matches: true });
+  eq('no choice yet: follows a dark device setting', T.currentTheme(), 'dark');
+  sandbox.localStorage.setItem('mrp_theme', 'light');
+  eq('a saved choice beats the device setting', T.currentTheme(), 'light');
+  delete sandbox.matchMedia;
+  ok('dark tokens defined in the CSS', src.indexOf('#mrp-root[data-theme="dark"]{--bg:#0f1114') !== -1);
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })();

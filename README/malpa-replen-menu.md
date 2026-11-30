@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.0.0.
+Version 1.1.0.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -31,6 +31,7 @@ On the job screen:
 | **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
 | **×** (top left) | Back to Canary7 without losing anything. The job stays assigned and on screen. |
 | **History** | Today's moves on this handheld: Saving, Saved, Failed, Check, Skipped. |
+| **Sun / moon** (top bar) | Switches between light and dark mode. The choice is remembered on that handheld; until someone chooses, it follows the device's own setting. Dark uses the Malpa Portal's dark palette. |
 
 ---
 
@@ -86,10 +87,10 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED`. The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (82 at 1.1.0). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
-reassign, the 1150 empty list, and profiles with no verifications.
+reassign, the 1150 empty list, profiles with no verifications, and the light / dark toggle.
 
 Ship with the `release-userscript` skill. Bump `@version` **and** the `VERSION` constant together,
 or Tampermonkey will not update the handhelds.
