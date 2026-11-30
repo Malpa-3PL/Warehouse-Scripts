@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.3.0. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+Version 0.3.1. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
 cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
 configured. What's left: the first live book-out on MA-TRL, then release the userscript.
 
@@ -36,7 +36,7 @@ the column, like Canary7's grids. The table scrolls sideways on the TC51.
 |---|---|
 | See allocated orders | View only. The affected-orders card, split into *Allocated to this inventory record* and *Unable to allocate*. Each order has ⋮ with the Shipping Enquiry actions (send **this item's line** to pool, hold with a comment, release hold). |
 | Send orders back to pool | Its own screen. Lists **only** orders allocated to this inventory record (orders unable to allocate are already in the pool, so they are left out), each with a checkbox, **none ticked**. The operator ticks the orders, then **Send N lines to pool** asks to confirm. Only **this item's line** on each ticked order goes back to the pool; the rest of the order stays where it is (Zaynne, 1 Dec 2026). |
-| Book out inventory | Asks for a quantity only (defaults to the suspended amount). Optional **Also send a ticket to the client** with the order picker. |
+| Book out inventory | Asks for a quantity (defaults to the suspended amount) and a **required comment**. Optional **Also send a ticket to the client** with the order picker. |
 | Send ticket to client | Order picker (all ticked), **Send ticket to client**. Optional **Also book out the stock** with the quantity. |
 | Clear suspense | Confirm, then clear. |
 | Last movements | 30 days of transfers, adjustments, check-ins and replens for the item, with a filter. Rows at this location are highlighted. |
@@ -81,8 +81,8 @@ confirm on the first live run.
    the rest of the order stays put. **VERIFY on the first live send:** the line-level route is
    Canary7's own (taken from its bundle), but its live reply hasn't been captured yet. The
    read-back of the line's status decides success either way.
-7. **Book out asks only for a quantity** (Zaynne). Everything else is filled in:
-   `POST inventory/inventory/multi-adjust [{id, adjustment_type_id:"8", quantity:-n, reason_code:"Cycle Count"}]`.
+7. **Book out asks for a quantity and a required comment** (Zaynne). The comment must be at least 3 characters; the Book out button stays disabled until it is entered, and `bookOut()` refuses without one before any call. It is sent as `comment` in the multi-adjust row, the way Canary7's own Multi Inventory Adjustment screen sends it, and written to the audit log. Everything else is filled in:
+   `POST inventory/inventory/multi-adjust [{id, adjustment_type_id:"8", quantity:-n, reason_code:"Cycle Count", comment:"<operator's comment>"}]`.
    The body shape is the one the clear-vagrants skill proved live. `n` is in the record's unit and
    is capped at on-hand. The default is the suspended amount.
 8. **Book out first, then clear suspense** (Zaynne, 1 Dec 2026). After the adjust, the record is
@@ -103,12 +103,22 @@ confirm on the first live run.
 11. **Book out and ticket cross-link** (Zaynne). Each screen has a checkbox for the other. The
     book-out always runs first. A book-out that succeeds is final even if the ticket then fails;
     the screen moves to the ticket screen so only the ticket is retried, never a second book-out.
-12. **One Zendesk ticket per order** (by the build). The macro wording is per order and clients track
-    per order. A re-send for the same record and order within 24 h returns the existing ticket
-    instead of emailing the client twice (Zendesk does not de-duplicate). The ticket is built from
-    the macro (`GET /api/v2/macros/{id}/apply.json`: subject, comment, status, tags), plus the
-    requester and the tag `malpa_suspense`. Placeholders the proxy fills in the macro text:
-    `{order_number}` `{item_code}` `{description}` `{location_code}` `{company_code}` `{booked_out}`.
+12. **One Zendesk ticket per send, listing every ticked order** (Zaynne, 1 Dec 2026; the first build
+    made one per order, and two orders gave two tickets). Any order already ticketed for that record
+    in the last 24 h is reported as existing and left off, so a re-send never emails the client twice
+    (Zendesk does not de-duplicate). The ticket is built from the macro
+    (`GET /api/v2/macros/{id}/apply.json`: subject, comment, status, tags, fields), plus:
+    - **Order:** the macro's "Order:" line and subject read `{{ticket.ticket_field_20404017733913}}`.
+      The proxy sets that field to the order number(s) and also writes them into the text in place
+      of the placeholder (`SUSPENSE_ZENDESK_ORDER_FIELD_ID`).
+    - **SKU:** the macro has a bare "SKU:", and the proxy writes the item code after it.
+    - **Sender:** the comment author and submitter are the API agent, **Inventory Management**
+      (inventory@malpa3pl.com.au). Without that, Zendesk makes the *requester* the author, and the
+      first tickets went out signed by, and addressed to, the requester.
+    - the requester and organisation (decision 13), and the tag `malpa_suspense`.
+
+    Our own placeholders also work in the macro text: `{order_number}` `{item_code}`
+    `{description}` `{location_code}` `{company_code}` `{booked_out}`.
 13. **The Zendesk requester comes from Retool's `zd_company_requester` table** (Zaynne, 1 Dec 2026).
     Its `id` is the Canary7 company id (checked against `company.id` for every row). The proxy
     reads it through Metabase card **1163** on the Supabase mirror, caches it for 10 minutes and

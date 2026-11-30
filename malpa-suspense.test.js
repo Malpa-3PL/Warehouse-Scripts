@@ -290,7 +290,7 @@ const LOG_ROWS = [
   ok('bookoutDecision: capped at on-hand', /Only 4 CTN/.test(T.bookoutDecision(r2, 5).error));
   eq('bookoutDecision: base = units x factor', T.bookoutDecision(r2, 2), { ok: true, base: 12 });
   eq('defaultBookoutUnits: the suspended amount in the record UOM', [T.defaultBookoutUnits(r1), T.defaultBookoutUnits(r2)], [3, 2]);
-  eq('bookoutBody: proven multi-adjust shape, negative, record UOM', T.bookoutBody(r2, 2), [{ id: 12, adjustment_type_id: '8', quantity: -2, reason_code: 'Cycle Count' }]);
+  eq('bookoutBody: proven multi-adjust shape, negative, record UOM, tidied comment', T.bookoutBody(r2, 2, '  not   in the bin '), [{ id: 12, adjustment_type_id: '8', quantity: -2, reason_code: 'Cycle Count', comment: 'not in the bin' }]);
   const o = T.normOrder({ shipment_header_id: 9, shipment_number: 'S100', leading_status_id: 3, quantity: 2, on_hold: 0 });
   eq('normOrder: status 3 is allocated, named', [o.kind, o.statusName, o.onHold], ['allocated', 'Pick Pending', false]);
   eq('normOrder: pool is unallocated', T.normOrder({ leading_status_id: 1 }).kind, 'unallocated');
@@ -379,26 +379,30 @@ const LOG_ROWS = [
   stubFetch({ 'clear-suspense': null, 'multi-adjust': { success: true },
     'inventory/inventory': () => [{ id: 11, suspended_quantity: has('clear-suspense') ? 0 : 3, on_hand_quantity: has('multi-adjust') ? 8 : 10 }] });
   row.suspBase = 3; row.onHand = 10;
-  eq('book out 2 returns base units', await T.bookOut(row, 2), 2);
+  eq('book out 2 returns base units', await T.bookOut(row, 2, 'not in the bin'), 2);
   const order = calls.map(c => c.url.includes('clear-suspense') ? 'clear' : c.url.includes('multi-adjust') ? 'adjust' : 'read');
   eq('adjust, read back, THEN clear suspense, read back', order, ['adjust', 'read', 'clear', 'read']);
   eq('suspense cleared after the book-out', [row.suspBase, row.clearWarn], [0, null]);
   const adj = calls.find(c => c.url.includes('multi-adjust'));
-  eq('multi-adjust body carries reason "Cycle Count"', JSON.parse(adj.init.body), [{ id: 11, adjustment_type_id: '8', quantity: -2, reason_code: 'Cycle Count' }]);
+  eq('multi-adjust body carries reason "Cycle Count" and the comment', JSON.parse(adj.init.body), [{ id: 11, adjustment_type_id: '8', quantity: -2, reason_code: 'Cycle Count', comment: 'not in the bin' }]);
+  row.suspBase = 3; row.onHand = 10;
+  stubFetch({ 'multi-adjust': { success: true }, 'inventory/inventory': [{ id: 11, suspended_quantity: 3, on_hand_quantity: 10 }] });
+  ok('no comment -> refused before any call', /Enter a comment/.test(await throwsMsg(T.bookOut(row, 2))) && calls.length === 0);
+  ok('blank / too-short comment -> refused before any call', /Enter a comment/.test(await throwsMsg(T.bookOut(row, 2, '   '))) && /Enter a comment/.test(await throwsMsg(T.bookOut(row, 2, 'ok'))) && calls.length === 0);
   eq('multi-adjust is a POST with JSON', [adj.init.method, adj.init.headers['Content-Type']], ['POST', 'application/json']);
   row.suspBase = 3; row.onHand = 10;
   stubFetch({ 'clear-suspense': null, 'multi-adjust': { __status: 500, body: { code: 1201, message: 'quantity not enough' } }, 'inventory/inventory': [{ id: 11, suspended_quantity: 3, on_hand_quantity: 10 }] });
-  await throwsMsg(T.bookOut(row, 2));
+  await throwsMsg(T.bookOut(row, 2, 'not in the bin'));
   ok('adjust fails -> suspense is NOT cleared', !calls.some(c => c.url.includes('clear-suspense')));
   row.suspBase = 3; row.onHand = 10;
   stubFetch({ 'clear-suspense': null, 'multi-adjust': { success: true },
     'inventory/inventory': () => [{ id: 11, suspended_quantity: 3, on_hand_quantity: has('multi-adjust') ? 8 : 10 }] });
-  eq('clear fails after the book-out -> still returns the booked base (never a second book-out)', await T.bookOut(row, 2), 2);
+  eq('clear fails after the book-out -> still returns the booked base (never a second book-out)', await T.bookOut(row, 2, 'not in the bin'), 2);
   ok('...and says to clear suspense from the menu', /Clear suspense from the menu/.test(row.clearWarn || ''));
   row.suspBase = 0; row.onHand = 10;
   stubFetch({ 'multi-adjust': {}, 'inventory/inventory': [{ id: 11, suspended_quantity: 0, on_hand_quantity: 10 }] });
-  ok('on-hand unchanged after a 200 -> error', /expected 8/.test(await throwsMsg(T.bookOut(row, 2))));
-  ok('over on-hand is refused before any call', /Only 10/.test(await throwsMsg(T.bookOut(row, 11))));
+  ok('on-hand unchanged after a 200 -> error', /expected 8/.test(await throwsMsg(T.bookOut(row, 2, 'not in the bin'))));
+  ok('over on-hand is refused before any call', /Only 10/.test(await throwsMsg(T.bookOut(row, 11, 'not in the bin'))));
 
   console.log('\n7. Send to pool - LINE level only, line status read back');
   // Order S100 has two lines: 7001 is this item's (the card names it), 7002 is another item's.
@@ -430,6 +434,18 @@ const LOG_ROWS = [
   stubFetch(poolRoutes(3, null, 901));
   ok('line read that ignored the header filter -> refused', /another order's lines/.test(await throwsMsg(T.sendToPool(ord))) && !calls.some(c => c.url.includes('send-to-pool')));
   ok('no line id from the card -> refused, nothing sent', /no line for this item/.test(await throwsMsg(T.sendToPool(T.normOrder({ shipment_header_id: 900, shipment_number: 'S100', leading_status_id: 3 })))));
+
+  console.log('\n6b. Book-out screen requires a comment');
+  sandbox.document.getElementById('msp-root').hidden = false;
+  T.S.row = row; T.S.screen = 'bookout'; T.S.busy = false; T.R.bookUnits = '1'; T.R.bookComment = ''; T.R.alsoTicket = false;
+  T.renderBody(); T.renderDock();
+  ok('book-out screen shows a required comment field', /id="msp-bo-comment"/.test(sandbox.document.getElementById('msp-body').innerHTML) && /Comment <small>\(required\)<\/small>/.test(sandbox.document.getElementById('msp-body').innerHTML));
+  ok('book-out button disabled with no comment', /data-act="doBookout" disabled>Enter a comment to book out/.test(sandbox.document.getElementById('msp-dock').innerHTML));
+  T.R.bookComment = 'found 0 in the bin'; T.renderDock();
+  ok('book-out button enabled once a comment is typed', /data-act="doBookout">Book out 1 EA/.test(sandbox.document.getElementById('msp-dock').innerHTML));
+  T.S.screen = 'ticket'; T.R.alsoBookout = true; T.R.bookComment = ''; T.renderBody();
+  ok('ticket + "also book out" shows the comment field too', /id="msp-bo-comment"/.test(sandbox.document.getElementById('msp-body').innerHTML));
+  T.R.alsoBookout = false; T.R.bookComment = '';
 
   console.log('\n7b. Send orders back to pool screen');
   T.R.orders[row.invId] = { at: Date.now(), rows: [

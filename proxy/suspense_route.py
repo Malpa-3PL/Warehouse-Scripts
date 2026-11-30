@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import html as _html
 import json
 import logging
 import os
@@ -95,6 +96,8 @@ def _cfg() -> dict:
         "zd_email": _env("ZENDESK_EMAIL"),
         "zd_token": _env("ZENDESK_API_TOKEN"),
         "zd_macro": _env("SUSPENSE_ZENDESK_MACRO_ID"),
+        # The ticket field the macro's "Order:" line and subject read ({{ticket.ticket_field_<id>}}).
+        "zd_order_field": _env("SUSPENSE_ZENDESK_ORDER_FIELD_ID", "20404017733913"),
         # company -> requester comes from Metabase card 1163 (Retool's zd_company_requester, whose id
         # IS the Canary7 company id). The JSON file is optional and only overrides single companies.
         "zd_requesters_card": _env("SUSPENSE_ZENDESK_REQUESTERS_CARD_ID", "1163"),
@@ -411,23 +414,64 @@ def fill_tokens(text: str, ctx: dict) -> str:
     return text
 
 
-def build_ticket(macro_result: dict, requester: dict, ctx: dict) -> dict:
-    """A new ticket from GET /macros/{id}/apply's `result`, for one order.
+def fill_sku(text: str, sku: str, html: bool) -> str:
+    """The macro has a bare "SKU:" line (measured 1 Dec 2026, macro 23456101811481). Put the SKU after it,
+    once, only when nothing already follows it on that line."""
+    if not sku or not text:
+        return text
+    val = _html.escape(sku) if html else sku
+    pat = r"(SKU:)(?:\s|&nbsp;| )*(?=</p>|<br\s*/?>|</div>|$)" if html else r"(SKU:)[ \t]*(?=\r?\n|$)"
+    return re.sub(pat, lambda m: m.group(1) + " " + val, text, count=1, flags=re.M | re.I)
 
-    The macro decides the wording, status, tags and fields. We add the requester, the
-    order-specific subject if the macro has none, our placeholders, and a malpa_suspense tag.
+
+def _set_field(t: dict, field_id, value) -> None:
+    """Set a ticket custom field in both lists the apply result may carry."""
+    if not field_id:
+        return
+    fid = int(field_id) if str(field_id).isdigit() else field_id
+    for key in ("custom_fields", "fields"):
+        if key in t and not isinstance(t[key], list):
+            continue
+        lst = [f for f in (t.get(key) or []) if not (isinstance(f, dict) and str(f.get("id")) == str(fid))]
+        lst.append({"id": fid, "value": value})
+        t[key] = lst
+
+
+def build_ticket(macro_result: dict, requester: dict, ctx: dict, author_id=None, order_field=None) -> dict:
+    """ONE new ticket from GET /macros/{id}/apply's `result`, for every order in ctx['order_number'].
+
+    The macro decides the wording, status, tags and fields. We add:
+      - the order number(s) into the macro's order ticket field (its "Order:" line and subject read
+        {{ticket.ticket_field_<id>}}), AND straight into the text where that placeholder sits, so the
+        ticket reads right whether or not Zendesk renders it;
+      - the SKU after the macro's bare "SKU:";
+      - the requester from the Retool table, and the AUTHOR/SUBMITTER = the API agent (Inventory
+        Management). Without author_id Zendesk makes the requester the author, so the email went
+        out signed by, and addressed to, the requester (1 Dec 2026).
     """
     t = dict((macro_result or {}).get("ticket") or {})
     comment = dict(t.pop("comment", None) or (macro_result or {}).get("comment") or {})
+    ph = "{{ticket.ticket_field_%s}}" % order_field if order_field else None
     for key in ("body", "html_body"):
         if comment.get(key):
-            comment[key] = fill_tokens(comment[key], ctx)
+            txt = fill_tokens(comment[key], ctx)
+            if ph:
+                txt = txt.replace(ph, _html.escape(ctx["order_number"]) if key == "html_body" else ctx["order_number"])
+            comment[key] = fill_sku(txt, ctx.get("item_code") or "", key == "html_body")
     if not comment.get("body") and not comment.get("html_body"):
         comment["body"] = (f"Order {ctx['order_number']}: {ctx['item_code']} is out of stock at the warehouse, "
                            f"so the order has moved to back order.")
     comment.setdefault("public", True)
+    if author_id:
+        # Same shape as the Retool Returns app (submitter_id + assignee_id = its team agent, Malpa
+        # Returns): here the team agent is the API user, Inventory Management.
+        comment["author_id"] = author_id
+        t["submitter_id"] = author_id
+        t["assignee_id"] = author_id
     t["comment"] = comment
-    t["subject"] = fill_tokens(t.get("subject") or "Insufficient stock - order {order_number} moved to back order", ctx)
+    subject = fill_tokens(t.get("subject") or "Insufficient stock - order {order_number} moved to back order", ctx)
+    t["subject"] = subject.replace(ph, ctx["order_number"]) if ph else subject
+    _set_field(t, order_field, ctx["order_number"])
     t["tags"] = sorted(set((t.get("tags") or []) + ["malpa_suspense"]))
     for k in ("requester_id", "organization_id"):
         if requester.get(k):
@@ -437,6 +481,23 @@ def build_ticket(macro_result: dict, requester: dict, ctx: dict) -> dict:
     for k in ("id", "url", "via", "created_at", "updated_at"):
         t.pop(k, None)
     return t
+
+
+_me_cache: dict = {}
+
+
+def zd_me_id():
+    """The API agent's Zendesk user id (Inventory Management), cached. None if it can't be read."""
+    if _me_cache.get("id"):
+        return _me_cache["id"]
+    try:
+        uid = ((_zd("GET", "users/me.json") or {}).get("user") or {}).get("id")
+        if uid:
+            _me_cache["id"] = uid
+        return uid
+    except Exception as e:  # noqa: BLE001
+        log.warning("[suspense] users/me failed: %s", e)
+        return None
 
 
 def recent_ticket(inventory_id, shipment_number: str, now: float | None = None) -> int | None:
@@ -486,25 +547,31 @@ def suspense_ticket():
         log.warning("[suspense] macro read failed: %s", e)
         return jsonify(ok=False, error="could not read the Zendesk macro"), 502
 
-    out, failed = [], []
+    # ONE ticket per send, listing every order not already ticketed for this record in the last 24 h
+    # (Zaynne, 1 Dec 2026: two orders had produced two tickets).
+    out, failed, fresh = [], [], []
     for o in orders:
         num = str(o["shipment_number"]).strip()
         existing = recent_ticket(body.get("inventory_id"), num)
         if existing:
             out.append({"id": existing, "shipment_number": num, "existing": True})
-            continue
-        ctx = {"order_number": num, "item_code": body.get("item_code") or "", "description": body.get("description") or "",
+        elif num not in fresh:
+            fresh.append(num)
+    if fresh:
+        ctx = {"order_number": ", ".join(fresh), "item_code": body.get("item_code") or "", "description": body.get("description") or "",
                "location_code": body.get("location_code") or "", "company_code": body.get("company_code") or "",
                "booked_out": body.get("booked_out_base") or 0}
         try:
-            res = _zd("POST", "tickets.json", json={"ticket": build_ticket(macro, requester, ctx)})
+            ticket = build_ticket(macro, requester, ctx, author_id=zd_me_id(), order_field=c["zd_order_field"])
+            res = _zd("POST", "tickets.json", json={"ticket": ticket})
             tid = ((res or {}).get("ticket") or {}).get("id")
-            out.append({"id": tid, "shipment_number": num, "existing": False})
-            _append(TICKET_LEDGER, {"at": time.time(), "inventory_id": body.get("inventory_id"),
-                                    "shipment_number": num, "ticket_id": tid, "username": user})
-        except Exception as e:  # noqa: BLE001 - one bad order must not hide the others' results
-            log.warning("[suspense] ticket for %s failed: %s", num, e)
-            failed.append(num)
+            for num in fresh:
+                out.append({"id": tid, "shipment_number": num, "existing": False})
+                _append(TICKET_LEDGER, {"at": time.time(), "inventory_id": body.get("inventory_id"),
+                                        "shipment_number": num, "ticket_id": tid, "username": user})
+        except Exception as e:  # noqa: BLE001
+            log.warning("[suspense] ticket for %s failed: %s", ", ".join(fresh), e)
+            failed.extend(fresh)
     _append(AUDIT_LOG, {"at": time.time(), "action": "ticket_proxy", "username": user, "tickets": out, "failed": failed})
     if failed:
         return jsonify(ok=False, tickets=out, failed=failed,
