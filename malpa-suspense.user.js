@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.2.2
+// @version      0.2.3
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -72,7 +72,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.2.2';
+  const VERSION = '0.2.3';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -442,6 +442,9 @@
 .msp-tr+.msp-tr{border-top:1px solid var(--border);}
 .msp-th{min-height:28px;padding-top:0;padding-bottom:0;background:var(--subtle);font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}
 .msp-th span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+/* Headings sit over their data: Qty and Time are right-aligned numbers; Ord is a centred badge. */
+.msp-th .msp-r{text-align:right;}
+.msp-th .msp-c{text-align:center;}
 .msp-td{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;}
 /* Codes wrap rather than truncate: a cut-off location is a wrong location. */
 .msp-td.msp-loc{font-family:var(--mono);font-size:12px;font-weight:500;white-space:normal;overflow-wrap:anywhere;line-height:1.25;}
@@ -1154,7 +1157,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const now = Date.now();
     b.innerHTML = banner() + (S.listError ? '<div class="msp-banner warn">' + esc(S.listError) + ' Showing the last list.</div>' : '') +
       '<div class="msp-tscroll"><div class="msp-table" role="table" aria-label="Suspended stock">' +
-      '<div class="msp-tr msp-th" role="row"><span></span><span>Location</span><span>Item</span><span style="text-align:right">Qty</span><span>By</span><span style="text-align:right">Time</span><span title="Orders unable to allocate">Ord</span></div>' +
+      '<div class="msp-tr msp-th" role="row"><span></span><span>Location</span><span>Item</span><span class="msp-r">Qty</span><span>By</span><span class="msp-r">Time</span><span class="msp-c" title="Orders unable to allocate">Ord</span></div>' +
       S.rows.map(r => '<div class="msp-tr' + (S.menu === r.invId ? ' msp-open' : '') + '" role="row" data-act="menu" data-id="' + esc(r.invId) + '">' +
         '<button class="msp-dots" data-act="menu" data-id="' + esc(r.invId) + '" aria-label="Actions for ' + esc(r.locCode) + ' ' + esc(r.itemCode) + '">' + I.dots + '</button>' +
         '<span class="msp-td msp-loc">' + esc(r.locCode) + '</span>' +
