@@ -196,26 +196,65 @@ def test_build_ticket_from_macro():
     assert t["organization_id"] == 9 and t["requester"] == {"email": "c@x"}
 
 
-def test_ticket_one_per_order_and_deduped(app, monkeypatch, tmp_path):
+# The real macro 23456101811481 as GET /macros/{id}/apply returned it (1 Dec 2026), trimmed.
+REAL_MACRO = {"ticket": {
+    "subject": "Order {{ticket.ticket_field_20404017733913}} Inventory Issue", "status": "pending",
+    "custom_fields": [{"id": 19513272295705, "value": "inventory_error"}],
+    "fields": [{"id": 19513272295705, "value": "inventory_error"}],
+    "comment": {"public": True,
+                "html_body": "<p>Hi {{ticket.requester.first_name}}​,</p><p>&nbsp;</p><p>Unfortunately there has been an inventory error.</p>"
+                             "<p>&nbsp;</p><p>Order: {{ticket.ticket_field_20404017733913}} &nbsp;</p><p>SKU:</p><p>&nbsp;</p><p>The error has been corrected.</p>",
+                "body": "Hi {{ticket.requester.first_name}},\n\nOrder: {{ticket.ticket_field_20404017733913}}\nSKU:\n\nThe error has been corrected."}}}
+
+
+def test_ticket_fills_order_and_sku_and_is_sent_by_the_api_agent():
+    t = sr.build_ticket(REAL_MACRO, {"requester_id": 77, "organization_id": 9},
+                        {"order_number": "S1, S2", "item_code": "WBT-001"}, author_id=5049, order_field="20404017733913")
+    h, b = t["comment"]["html_body"], t["comment"]["body"]
+    assert "<p>Order: S1, S2 &nbsp;</p>" in h and "<p>SKU: WBT-001</p>" in h          # both lines filled
+    assert "Order: S1, S2\nSKU: WBT-001\n" in b
+    assert "{{ticket.ticket_field_" not in h + b + t["subject"]
+    assert t["subject"] == "Order S1, S2 Inventory Issue"
+    assert {"id": 20404017733913, "value": "S1, S2"} in t["custom_fields"]                 # field set too
+    assert {"id": 19513272295705, "value": "inventory_error"} in t["custom_fields"]        # macro's own field kept
+    assert t["comment"]["author_id"] == 5049 and t["submitter_id"] == 5049                 # NOT the requester
+    assert t["requester_id"] == 77 and t["organization_id"] == 9
+    assert "{{ticket.requester.first_name}}" in h                                           # Zendesk's own placeholder left alone
+
+
+def test_fill_sku_only_once_and_never_over_existing_text():
+    assert sr.fill_sku("<p>SKU:</p><p>SKU:</p>", "A&B", True) == "<p>SKU: A&amp;B</p><p>SKU:</p>"
+    assert sr.fill_sku("<p>SKU: already</p>", "X", True) == "<p>SKU: already</p>"
+
+
+def test_one_ticket_per_send_and_deduped(app, monkeypatch, tmp_path):
     req = tmp_path / "req.json"
     req.write_text(json.dumps({"46": {"requester_id": 77}}))
     configure(monkeypatch, ZENDESK_EMAIL="a@b", ZENDESK_API_TOKEN="t", SUSPENSE_ZENDESK_MACRO_ID="5", SUSPENSE_ZENDESK_REQUESTERS=str(req))
     monkeypatch.setattr(sr, "verify_operator", lambda *a, **k: True)
+    sr._me_cache.clear()
     created = []
 
     def zd(method, path, **kw):
         if path.startswith("macros/"):
             return {"result": {"ticket": {"comment": {"body": "Order {order_number}"}}}}
+        if path == "users/me.json":
+            return {"user": {"id": 5049, "name": "Inventory Management"}}
         created.append(kw["json"]["ticket"])
         return {"ticket": {"id": 1000 + len(created)}}
     monkeypatch.setattr(sr, "_zd", zd)
     c = app.test_client()
     body = {"company_id": 46, "inventory_id": 11, "item_code": "SKU1", "orders": [{"shipment_number": "S1"}, {"shipment_number": "S2"}]}
     j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()
-    assert j["ok"] and [t["id"] for t in j["tickets"]] == [1001, 1002]
-    assert created[0]["requester_id"] == 77 and created[0]["comment"]["body"] == "Order S1"
+    assert j["ok"] and len(created) == 1                                                 # ONE ticket for both orders
+    assert [t["id"] for t in j["tickets"]] == [1001, 1001]
+    assert created[0]["requester_id"] == 77 and created[0]["comment"]["body"] == "Order S1, S2"
+    assert created[0]["comment"]["author_id"] == 5049 and created[0]["submitter_id"] == 5049
     j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()
-    assert [t["existing"] for t in j["tickets"]] == [True, True] and len(created) == 2
+    assert [t["existing"] for t in j["tickets"]] == [True, True] and len(created) == 1
+    body["orders"].append({"shipment_number": "S3"})                                      # only the new one is ticketed
+    j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()
+    assert len(created) == 2 and created[1]["comment"]["body"] == "Order S3"
 
 
 def test_ticket_needs_a_requester_for_the_company(app, monkeypatch, tmp_path):

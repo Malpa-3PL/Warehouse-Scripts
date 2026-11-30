@@ -103,12 +103,22 @@ confirm on the first live run.
 11. **Book out and ticket cross-link** (Zaynne). Each screen has a checkbox for the other. The
     book-out always runs first. A book-out that succeeds is final even if the ticket then fails;
     the screen moves to the ticket screen so only the ticket is retried, never a second book-out.
-12. **One Zendesk ticket per order** (by the build). The macro wording is per order and clients track
-    per order. A re-send for the same record and order within 24 h returns the existing ticket
-    instead of emailing the client twice (Zendesk does not de-duplicate). The ticket is built from
-    the macro (`GET /api/v2/macros/{id}/apply.json`: subject, comment, status, tags), plus the
-    requester and the tag `malpa_suspense`. Placeholders the proxy fills in the macro text:
-    `{order_number}` `{item_code}` `{description}` `{location_code}` `{company_code}` `{booked_out}`.
+12. **One Zendesk ticket per send, listing every ticked order** (Zaynne, 1 Dec 2026; the first build
+    made one per order, and two orders gave two tickets). Any order already ticketed for that record
+    in the last 24 h is reported as existing and left off, so a re-send never emails the client twice
+    (Zendesk does not de-duplicate). The ticket is built from the macro
+    (`GET /api/v2/macros/{id}/apply.json`: subject, comment, status, tags, fields), plus:
+    - **Order:** the macro's "Order:" line and subject read `{{ticket.ticket_field_20404017733913}}`.
+      The proxy sets that field to the order number(s) and also writes them into the text in place
+      of the placeholder (`SUSPENSE_ZENDESK_ORDER_FIELD_ID`).
+    - **SKU:** the macro has a bare "SKU:", and the proxy writes the item code after it.
+    - **Sender:** the comment author and submitter are the API agent, **Inventory Management**
+      (inventory@malpa3pl.com.au). Without that, Zendesk makes the *requester* the author, and the
+      first tickets went out signed by, and addressed to, the requester.
+    - the requester and organisation (decision 13), and the tag `malpa_suspense`.
+
+    Our own placeholders also work in the macro text: `{order_number}` `{item_code}`
+    `{description}` `{location_code}` `{company_code}` `{booked_out}`.
 13. **The Zendesk requester comes from Retool's `zd_company_requester` table** (Zaynne, 1 Dec 2026).
     Its `id` is the Canary7 company id (checked against `company.id` for every row). The proxy
     reads it through Metabase card **1163** on the Supabase mirror, caches it for 10 minutes and

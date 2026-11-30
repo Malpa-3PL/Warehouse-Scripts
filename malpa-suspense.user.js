@@ -1110,7 +1110,9 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (opts.ticket) {
         if (!opts.orders.length) throw new Error('Pick at least one order for the ticket.');
         const t = await sendTicket(row, opts.orders, base);
-        notes.push(t.length ? 'Ticket ' + t.map(x => '#' + (x.id || x)).join(', ') + ' sent to ' + (row.companyCode || 'the client') + '.' : 'Ticket sent to ' + (row.companyCode || 'the client') + '.');
+        // One ticket per send now (every order on it), so list each ticket number once.
+        const ids = [...new Set(t.map(x => String(x.id || x)))];
+        notes.push(ids.length ? 'Ticket ' + ids.map(id => '#' + id).join(', ') + ' sent to ' + (row.companyCode || 'the client') + ' for ' + t.length + ' order' + (t.length > 1 ? 's' : '') + '.' : 'Ticket sent to ' + (row.companyCode || 'the client') + '.');
         audit('ticket', row, { orders: opts.orders.map(o => o.number), tickets: t });
       }
     } catch (e) {
