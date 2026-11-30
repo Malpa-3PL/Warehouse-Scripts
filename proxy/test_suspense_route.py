@@ -95,9 +95,11 @@ def test_orders_validates_and_passes_tags(app, monkeypatch):
     c = app.test_client()
     assert c.get("/suspense/orders?item_id=abc").status_code == 400
     assert c.get("/suspense/orders?company_id=1").status_code == 400
-    j = c.get("/suspense/orders?item_id=7&location_id=8&company_id=46").get_json()
+    j = c.get("/suspense/orders?item_id=7&location_id=8&inventory_id=11&company_id=46").get_json()
     assert j["rows"] == [{"shipment_number": "S1"}]
-    assert [p["target"][1][1] for p in seen["params"]] == ["item_id", "location_id", "company_id"]
+    # default tags: allocated means allocated to THIS inventory record; location_id is not sent
+    assert [p["target"][1][1] for p in seen["params"]] == ["item_id", "inventory_id", "company_id"]
+    assert [p["value"] for p in seen["params"]] == ["7", "11", "46"]
 
 
 def test_verify_operator_accepts_display_name_or_login(monkeypatch):
