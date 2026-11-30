@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.4.0
+// @version      1.4.1
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.4.0';
+  const VERSION = '1.4.1';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -1075,8 +1075,10 @@
   }
 
   /**
-   * Set the to-location. `scanned` = the operator scanned that bin's own label,
-   * which proves they are at it - so on a NEW job it replaces the check-digit scan.
+   * Set the to-location (`scanned` = picked by scanning the bin's label rather than
+   * from the typed list; kept for the log). The check digit is ALWAYS still scanned
+   * afterwards when the profile asks for it - ruled 30 Nov 2026: choosing a bin does
+   * not replace the check digit, even on a NEW job.
    */
   function chooseLocation(l, scanned) {
     const choosing = S.stage === 'bin';
@@ -1086,8 +1088,9 @@
     loadToStock();
     if (choosing) {
       if (S.to.lp) { S.stage = 'lp'; S.msg = null; render(); return; }
-      if (scanned || !S.flags.toCd) { sound.scan(); execute(); return; }
-      S.stage = 'cd'; S.msg = { kind: 'info', text: 'Now scan the check digit at ' + S.to.code + '.' }; render(); return;
+      sound.scan();
+      if (!S.flags.toCd) { execute(); return; }
+      S.stage = 'cd'; S.msg = { kind: 'info', text: (scanned ? 'Bin ' : 'Picked ') + S.to.code + '. Now scan its check digit.' }; render(); return;
     }
     S.msg = { kind: 'warn', text: 'To-location changed to ' + S.to.code + '.' + (S.stage === 'cd' ? ' Scan its check digit.' : '') };
     if (S.stage === 'lp' && !S.to.lp) S.stage = S.flags.toCd ? 'cd' : 'units';
@@ -1148,10 +1151,10 @@
   }
 
   function jobStages() {
-    // A NEW job: scanning the chosen bin's label stands in for the check digit.
+    // A NEW job adds a bin step; the check digit is still scanned after it.
     const isNew = !!(S.cur && S.cur.to.isNew);
     return ['item', 'units', 'bin', 'lp', 'cd'].filter(s => (s === 'item' && S.flags.item) || s === 'units' || (s === 'bin' && isNew) ||
-      (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd && (!isNew || S.stage === 'cd')));
+      (s === 'lp' && S.to.lp) || (s === 'cd' && S.flags.toCd));
   }
 
   /** Progress lives in the top bar on the job screen (no separate strip: the TC51 has ~480px for us). */
@@ -1229,7 +1232,7 @@
     if (res == null) return '';
     if (!res.length) return '<div class="mrp-sempty">No bin matches that.</div>';
     return res.map((l, i) => '<button class="mrp-locopt" data-act="pickLoc" data-i="' + i + '"><b class="mrp-mono">' + esc(l.location_code) + '</b><span>' +
-      (l.check_digit ? 'then scan its check digit' : 'no check digit') + '</span></button>').join('');
+      (l.check_digit ? 'then scan its check digit' : 'no check digit: scan its label') + '</span></button>').join('');
   }
   function renderLocResults() { const el = document.getElementById('mrp-locres'); if (el) el.innerHTML = locResultsHtml(); }
 
