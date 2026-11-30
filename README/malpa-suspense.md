@@ -1,0 +1,199 @@
+# malpa-suspense.user.js — Malpa Suspense
+
+A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** item to the Canary7
+sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
+**Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
+
+Version 0.2.0. **Backend live on the VM since 1 Dec 2026:** list, count and orders from Metabase
+cards 1161/1162. Zendesk tickets use requesters from card 1163, and the Slack training message is
+configured. What's left: the first live book-out on MA-TRL, then release the userscript.
+
+It uses Malpa Replen's shell, tokens, dimensions and font sizes (light and dark), with its own
+prefix (`msp-`), so both can be open at once.
+
+---
+
+## What the operator sees
+
+**The table**, longest-suspended first:
+
+| Column | Source |
+|---|---|
+| Location | Suspense card `location_code` |
+| Item | Suspense card `item_code` |
+| Qty | `suspended_quantity`, shown in the record's own unit (a carton record of 12 EA shows 2) |
+| By | Who short-picked it: card `suspended_by`, else the inventory log |
+| Time | Since suspension: `59m` → `1h 1m` → `2d 3h`. Amber after 4 h, red after a day |
+| Ord | Orders unable to allocate for that item (card `orders_unable_to_allocate`) |
+| ⋮ | The action sheet (tapping anywhere on the row opens it too) |
+
+**The action sheet:**
+
+| Action | What it does |
+|---|---|
+| See allocated orders | The affected-orders card, split into *Allocated to this stock* and *Unable to allocate*. Each order has ⋮ with the Shipping Enquiry actions (send to pool, hold with a comment, release hold). |
+| Send orders back to pool | The same screen with every allocated order pre-ticked; **Send N to pool** asks to confirm, then sends them one at a time. |
+| Book out inventory | Asks for a quantity only (defaults to the suspended amount). Optional **Also send a ticket to the client** with the order picker. |
+| Send ticket to client | Order picker (all ticked), **Send ticket to client**. Optional **Also book out the stock** with the quantity. |
+| Clear suspense | Confirm, then clear. |
+| Last movements | 30 days of transfers, adjustments, check-ins and replens for the item, with a filter. Rows at this location are highlighted. |
+| Request user training | Shows who short-picked it, an optional comment, then **Send training request** to Slack. |
+
+The badge updates every minute (sidebar and tab), and the list refreshes every minute while on screen.
+
+---
+
+## Decisions
+
+Decided with Zaynne (30 Nov 2026), or by the build where noted. **VERIFY** marks something to
+confirm on the first live run.
+
+1. **TC51 first.** Same dimensions and font sizes as Malpa Replen (44 px controls, 11–15 px text,
+   520 px max width on bigger screens). The table is a 7-column grid sized for the TC51's ~360 px
+   CSS width. Location and item codes **wrap instead of truncating**, because a cut-off location
+   is a wrong location.
+2. **Badge on the sidebar item and on the tab.** It counts suspended inventory records, comes from
+   `GET /suspense/count` (proxy cache 20 s), polls every 60 s while the page is visible, and is
+   hidden at 0 or when the proxy cannot answer.
+3. **The list comes from a Metabase card through canary7-proxy, not Canary7's API.** Canary7 has
+   no confirmed filter for `suspended_quantity > 0`, and paging through all inventory on a handheld
+   is not workable. The Metabase key stays on the VM, because this repo is public.
+4. **Suspended by = the user who short-picked it** (Zaynne). Card 1161 supplies `suspended_by`
+   from the database: the user on the job instruction closed against that inventory record at the
+   moment of suspension (confirmed 1 Dec 2026 on two live suspensions; `inventory.updated_by` is
+   *not* the picker). The card also returns `short_pick_order`, which goes into the Slack message.
+   If a row has no name, the script falls back to `logging/inventory_log/list`. That fallback is
+   confirmed too: a short pick logs `transaction_type` **"short pick"**, `direction` "from" at the bin.
+5. **Time suspended** = the short-pick instruction's time from the card, else the record's
+   `updated_at`.
+6. **Orders card: card 1162.** "Unable to allocate" = In Pool with the item short. "Allocated" =
+   In Wave or Pick Pending with a child line hard-allocated (`shipment_detail_child.inventory_id`)
+   to this item's stock **at this location**. Every Pick Pending line carries that link. Most In Wave
+   lines don't have it yet, so an In Wave order shows up only once it is hard-allocated to this bin.
+7. **Book out asks only for a quantity** (Zaynne). Everything else is filled in:
+   `POST inventory/inventory/multi-adjust [{id, adjustment_type_id:"8", quantity:-n, reason_code:"Cycle Count"}]`.
+   The body shape is the one the clear-vagrants skill proved live. `n` is in the record's unit and
+   is capped at on-hand. The default is the suspended amount.
+8. **Book out first, then clear suspense** (Zaynne, 1 Dec 2026). After the adjust, the record is
+   read back. If any of it is still suspended, clear-suspense runs and is read back too. A failed
+   clear never undoes the book-out and is never retried as a second one. The screen says the stock
+   is booked out but still suspended, and keeps the row so **Clear suspense** is one tap away.
+   **Watch on the first live book-out:** api-traps 5 says suspended units cannot be adjusted. If
+   Canary7 refuses the adjust, nothing has changed (the clear only runs after a successful
+   book-out). Set `BOOKOUT_CLEARS_SUSPENSE_FIRST = true` to go back to clearing first.
+9. **Book-out reason code is "Cycle Count"** (Zaynne). Reason id 26, class Adjustment. It is sent as
+   its text, the same way Canary7's own multi-adjust screen sends it (its option value is
+   `reason.reason_code`).
+10. **Clear suspense = `inventory/inventory/clear-suspense&id=<inventory record id>`.** Confirmed
+    1 Dec 2026 from Canary7's own app bundle: the Inventory Enquiry "Clear Suspense" action calls
+    `clearSuspense(row.id)`, which builds exactly that GET. It clears one record, not the whole
+    location. Success is still decided by reading the record back (suspended must be 0), never by
+    the 200.
+11. **Book out and ticket cross-link** (Zaynne). Each screen has a checkbox for the other. The
+    book-out always runs first. A book-out that succeeds is final even if the ticket then fails;
+    the screen moves to the ticket screen so only the ticket is retried, never a second book-out.
+12. **One Zendesk ticket per order** (by the build). The macro wording is per order and clients track
+    per order. A re-send for the same record and order within 24 h returns the existing ticket
+    instead of emailing the client twice (Zendesk does not de-duplicate). The ticket is built from
+    the macro (`GET /api/v2/macros/{id}/apply.json`: subject, comment, status, tags), plus the
+    requester and the tag `malpa_suspense`. Placeholders the proxy fills in the macro text:
+    `{order_number}` `{item_code}` `{description}` `{location_code}` `{company_code}` `{booked_out}`.
+13. **The Zendesk requester comes from Retool's `zd_company_requester` table** (Zaynne, 1 Dec 2026).
+    Its `id` is the Canary7 company id (checked against `company.id` for every row). The proxy
+    reads it through Metabase card **1163** on the Supabase mirror, caches it for 10 minutes and
+    keeps the last good copy if Metabase is down. The sentinel requester `9999` is ignored.
+    `/etc/canary7-proxy/suspense-requesters.json` is optional and overrides single companies. A
+    company missing from the table gets "add it to the Retool zd_company_requester table" and
+    nothing is sent. 73 companies were mapped at go-live.
+14. **Training goes through the Canary7 Alerts bot** (Zaynne added it to #further-training-required),
+    with `chat.postMessage` to the channel ID, not a webhook. The message names the short-picker as
+    having made a false short pick. It also gives the location, item, client, quantity and time,
+    the reporting user, and the comment.
+15. **Shipping Enquiry actions on the handheld**: send to pool, hold (with a comment) and release.
+    **Cancel and delete are left out on purpose**: they are destructive and belong on a desk.
+16. **Every write is behind an explicit tap and is verified by reading back.** Send to pool must
+    end In Pool. Hold must show `on_hold`. Book out must reduce on-hand by exactly the booked base
+    units. Clear must leave suspended at 0. Orders past Pick Pending are refused before any call.
+17. **The proxy checks who is asking before posting to Zendesk or Slack.** It requires the
+    operator's live Canary7 bearer, checked against `configuration/user` and cached for 10 minutes.
+    The reporter in the Slack message is that checked user, not what the handheld claims. Rate
+    limits: 40 ticket calls and 10 training requests per user per hour.
+18. **Audit trail.** Every action is POSTed to `/suspense/audit` as fire-and-forget, appended to
+    `suspense-audit.ndjson` on the VM.
+
+---
+
+## Backend to plug in
+
+In this order. Each missing piece only disables its own action: the screen names what is missing
+(for example *"…is not set up on the Malpa proxy yet (SUSPENSE_ORDERS_CARD_ID)"*).
+
+1. **Install the proxy route: done 1 Dec 2026** (backup `/opt/canary7-proxy/backup-20261130-214458`).
+   It is tracked in the Virtual-Machine repo, `canary7-proxy/suspense_route.py`. For a reinstall:
+   ```bash
+   cp proxy/suspense_route.py /opt/canary7-proxy/
+   ```
+   Add the following to `canary7_proxy.py` beside the other blueprints:
+   ```python
+   from suspense_route import suspense_bp
+   app.register_blueprint(suspense_bp)
+   ```
+   Then `systemctl restart canary7-proxy` and check `curl http://192.168.1.27:8790/suspense/health`.
+2. **Metabase cards: done.** Cards **1161** (suspended inventory) and **1162** (affected orders)
+   are live, and the proxy uses them by default. They sit in collection 69 (Claude Questions). The
+   proxy's key reads them there (checked live), so moving them to 83 is optional tidying.
+3. **Slack.** The channel is set by default to #further-training-required, **`C09FYB1F44D`**
+   (private). Set `SUSPENSE_SLACK_BOT_TOKEN` (the Canary7 Alerts bot's `xoxb-` token; it falls back
+   to `SLACK_BOT_TOKEN`). `not_in_channel` means the bot is not a member; `channel_not_found` means
+   the ID is wrong.
+4. **Zendesk (and the Slack token).** In the Virtual-Machine repo, run
+   `canary7-proxy\setup-suspense-secrets.ps1`. It prompts for the agent email, API token, macro
+   (searched by name; the "insufficient stock moved to back order" macro used on ticket 49737), the
+   client contacts and, optionally, the Slack bot token. It checks each one against Zendesk or
+   Slack, writes `proxy.env` and `suspense-requesters.json` on the VM (with backups, mode 600),
+   restarts the proxy, and prints `/suspense/health`. Optionally add the placeholders from
+   decision 12 to the macro text.
+5. **First live run on MA-TRL (company 46).** Short-pick a test item to create suspense, then book
+   it out from the handheld. Check that the adjust is accepted while the stock is suspended
+   (decision 8).
+6. **Release** with the `release-userscript` skill. Tampermonkey only updates the fleet on a
+   version bump.
+
+---
+
+## How it works
+
+| Step | Call |
+|---|---|
+| List / badge | proxy `GET /suspense/list` · `GET /suspense/count` → Metabase card |
+| Affected orders | proxy `GET /suspense/orders?item_id=&location_id=&company_id=` → Metabase card |
+| Suspended by · movements | `GET https://malpa.canary7.com/logging/inventory_log/list?item_code=&company_id=&start_date=&end_date=&sort=-transaction_time` (auths on `x-access-token`) |
+| Re-read a record | `GET inventory/inventory&location_code=` (prefix match, filtered on id) |
+| Clear suspense | `GET inventory/inventory/clear-suspense&id=<inventory id>` (mutating GET; confirmed from the C7 bundle) |
+| Book out | `POST inventory/inventory/multi-adjust` |
+| Find an order | `GET outbound …/shipment/shipment-header?company_id=&shipment_number=` |
+| Send to pool | `GET outbound …/shipment/shipment-header/send-to-pool?id=` (200 `null` either way; read back) |
+| Hold / release | `POST outbound …/shipment/shipment-header/hold` or `/un-hold`, body = the header record (+ `hold_comment`) |
+| Ticket | proxy `POST /suspense/ticket` → Zendesk |
+| Training | proxy `POST /suspense/training` → Slack `chat.postMessage` |
+| Audit | proxy `POST /suspense/audit` → `suspense-audit.ndjson` |
+
+Canary7 calls use the operator's own token, so Canary7's role permissions apply as usual. The floor
+role needs `clear-suspense`, `multi-adjust` and `send-to-pool`. The proxy's floor denylist does not
+apply here, because these calls go to Canary7 directly, as the handheld scripts' calls always have.
+
+## Tests
+
+```bash
+node malpa-suspense.test.js
+```
+
+```bash
+cd proxy && python -m pytest -q test_suspense_route.py
+```
+
+The first gives 76 checks on the real script source, in a stubbed DOM. The second gives 14
+checks on the proxy route with Metabase, Zendesk, Slack and Canary7 stubbed.
+
+Debug handle on the device: `window.__malpaSuspense` (state, pure functions, and `CONFIG` with the
+VERIFY constants).
