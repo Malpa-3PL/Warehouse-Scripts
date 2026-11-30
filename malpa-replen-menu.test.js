@@ -648,6 +648,23 @@ const USERS = [
   T.goBack();
   eq('Back from the location step: units', T.S.stage, 'units');
 
+  console.log('\n26. Orange quantities and the struck-through job quantity');
+  stubFetch({ 'get-replenishment-jobs': [ROW1], 'assign-replenishment-job': {}, 'execute-replenishment-job': {},
+    'inventory/inventory': (u) => u.includes('item_code=') ? [{ id: 7001, location_id: 56793, on_hand_quantity: 48 }]
+      : [{ location_id: 60001, on_hand_quantity: 6, item: { item_code: 'HB-BOT-750B', description: 'Navy' } }, { location_id: 60001, on_hand_quantity: 14, item: { item_code: 'HB-BOT-750G', description: 'Green' } }] });
+  T.R.jobCache = {}; T.R.stock = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
+  T.open();
+  const bodyH = () => sandbox.document.getElementById('mrp-body').innerHTML;
+  ok('from-location on-hand is an orange chip', /mrp-oh"><span class="mrp-qchip"[^>]*>48 EA</.test(bodyH()));
+  ok('this item in the to-location is an orange chip', /mrp-qchip" title="Already in this bin">6 EA</.test(bodyH()));
+  ok('other items in the to-location stay plain', /14 <small>EA<\/small>/.test(bodyH()));
+  ok('job quantity not struck while units match', /class="mrp-jobqty" id="mrp-jobqty"/.test(bodyH()));
+  T.handleScan('93104512'); T.S.units = '4'; T.open();
+  ok('different units: job quantity struck through, orange chip shows 4 CTN', /class="mrp-jobqty mrp-struck"/.test(bodyH()) && /id="mrp-moving" title="Units you are moving">4 CTN</.test(bodyH()));
+  T.S.units = '3'; T.open();
+  ok('back to the job quantity: line removed', /class="mrp-jobqty" id="mrp-jobqty"/.test(bodyH()));
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })();

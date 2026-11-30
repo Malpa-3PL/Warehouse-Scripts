@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds a **Malpa Replen** item to the Canary7 sidebar on the Zebra
 TC51 handhelds. It replaces Canary7's *Replenishment Job Execution* screen with a faster one.
-Version 1.6.0.
+Version 1.6.1.
 
 It does not touch Canary7's own replen screen. The older `malpa-replen.user.js` (which annotates
 that screen) can stay installed alongside it; they use different prefixes (`mrp-` here).
@@ -35,7 +35,7 @@ On the job screen:
 | **Exit** | Releases the current job (same as Canary7's Exit) and goes back to the profiles. |
 | **Malpa Replen tab** | Tap another Canary7 tab to switch away and the job waits. Tap the Malpa Replen tab (or the sidebar item) to come back to the same job. The **x** on the tab (or Esc) closes it; nothing is unassigned, and reopening resumes the same job. |
 | **History** | Today's moves, with **Mine** and **Everyone** tabs: Saving, Saved, Failed, Check, Skipped. Every finished move is sent to Supabase (`replen.moves`) through canary7-proxy `POST /replen-history`, so history survives a cleared browser and operators see each other's moves. This handheld keeps its own copy too, and resends anything the proxy missed. |
-| **Orange units** | When the units entered differ from the job (e.g. 12 against a job of 11), the entered amount shows in orange beside the job quantity. |
+| **Orange quantities** | The on-hand at the from-location and this item's quantity already in the to-location show as orange chips. When the units entered differ from the job (e.g. 12 against a job of 11), the entered amount shows as an orange chip and the job's own quantity gets a thin line through it, so it is clear the orange number is the one being moved. |
 | **Sun / moon** (top bar) | Switches between light and dark mode. The choice is remembered on that handheld; until someone chooses, it follows the device's own setting. Dark uses the Malpa Portal's dark palette. |
 
 ---
@@ -92,7 +92,7 @@ re-probing.**
 node malpa-replen-menu.test.js
 ```
 
-It must print `ALL n CHECKS PASSED` (150 at 1.6.0). The harness runs the real script in a stubbed DOM with
+It must print `ALL n CHECKS PASSED` (156 at 1.6.1). The harness runs the real script in a stubbed DOM with
 payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
 raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
 reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab
