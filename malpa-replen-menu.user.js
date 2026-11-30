@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.6.0
+// @version      1.6.1
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -73,7 +73,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.6.0';
+  const VERSION = '1.6.1';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -501,6 +501,10 @@
 .mrp-qty .mrp-uom{font-weight:600;}
 .mrp-moving{background:var(--brand);color:var(--on-brand);font-weight:700;font-size:15px;border-radius:999px;padding:1px 9px;line-height:1.3;font-variant-numeric:tabular-nums;}
 .mrp-moving[hidden]{display:none;}
+.mrp-jobqty{display:inline-flex;align-items:baseline;gap:4px;}
+/* Thin solid line through the job quantity when the operator moves a different amount (the orange chip). */
+.mrp-jobqty.mrp-struck{text-decoration:line-through;text-decoration-thickness:2px;text-decoration-color:currentColor;color:var(--muted);}
+.mrp-qchip{display:inline-block;background:var(--brand);color:var(--on-brand);font-weight:700;border-radius:999px;padding:0 7px;line-height:1.5;font-variant-numeric:tabular-nums;}
 .mrp-qty .mrp-base{font-family:var(--mono);font-size:10px;color:var(--muted);}
 .mrp-to.mrp-active{background:var(--brand-subtle);}
 .mrp-icon{grid-row:span 2;width:30px;height:30px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface);display:grid;place-items:center;}
@@ -1359,9 +1363,13 @@
    * When the units entered differ from the job, show them in orange beside the job
    * quantity so the operator sees what they are actually moving (e.g. 11 EA [12 EA]).
    */
+  function movingShown(j) {
+    const n = Number(S.units);
+    return S.stage !== 'item' && S.units !== '' && isFinite(n) && n !== j.qty;
+  }
   function movingChip(j) {
     const n = Number(S.units);
-    const show = S.stage !== 'item' && S.units !== '' && isFinite(n) && n !== j.qty;
+    const show = movingShown(j);
     return '<span class="mrp-moving" id="mrp-moving"' + (show ? '' : ' hidden') + ' title="Units you are moving">' + (show ? esc(n) + ' ' + esc(j.uom) : '') + '</span>';
   }
   function updateMovingChip() {
@@ -1369,6 +1377,9 @@
     if (!el || !j) return;
     const n = Number(S.units), show = S.units !== '' && isFinite(n) && n !== j.qty;
     el.hidden = !show; el.textContent = show ? n + ' ' + j.uom : '';
+    // The job's own quantity is struck through while a different amount is being moved.
+    const q = document.getElementById('mrp-jobqty');
+    if (q) q.classList.toggle('mrp-struck', show);
   }
 
   function renderJob(b) {
@@ -1383,7 +1394,7 @@
       : stock === null ? '<div class="mrp-stock"><div class="mrp-sempty">Could not load bin contents.</div></div>'
       : !stock.length ? '<div class="mrp-stock"><div class="mrp-sempty">Empty bin</div></div>'
       : '<div class="mrp-stock">' + stock.map(s => '<div class="mrp-srow' + (s.itemCode === j.itemCode ? ' mrp-this' : '') + '"><div class="mrp-sitem"><span>' + esc(s.itemCode) + '</span>' +
-          (s.itemCode === j.itemCode ? '<em>This item</em>' : '') + '<small>' + esc(s.desc) + '</small></div><div class="mrp-sqty">' + s.qty + ' <small>EA</small></div></div>').join('') + '</div>';
+          (s.itemCode === j.itemCode ? '<em>This item</em>' : '') + '<small>' + esc(s.desc) + '</small></div><div class="mrp-sqty">' + (s.itemCode === j.itemCode ? '<span class="mrp-qchip" title="Already in this bin">' + s.qty + ' EA</span>' : s.qty + ' <small>EA</small>') + '</div></div>').join('') + '</div>';
     const stockSum = Array.isArray(stock) ? (stock.length ? stock.length + (stock.length === 1 ? ' SKU, ' : ' SKUs, ') + stock.reduce((a, s) => a + s.qty, 0) + ' EA' : 'empty') : '...';
 
     const oldQ = document.getElementById('mrp-queue');
@@ -1395,10 +1406,10 @@
     b.innerHTML =
       (S.queueOpen ? queueHtml() : '') +
       '<div class="mrp-job">' +
-        '<div class="mrp-leg"><div class="mrp-k">From</div><div class="mrp-loc">' + esc(j.from.code) + '</div><div class="mrp-oh">' + (oh != null ? '(' + oh + ' EA)' : '') + '</div>' +
+        '<div class="mrp-leg"><div class="mrp-k">From</div><div class="mrp-loc">' + esc(j.from.code) + '</div><div class="mrp-oh">' + (oh != null ? '<span class="mrp-qchip" title="On hand at the from-location">' + oh + ' EA</span>' : '') + '</div>' +
           '<div class="mrp-sub">Job ' + (S.idx + 1) + ' of ' + S.jobs.length + ' for you</div></div>' +
         '<div class="mrp-item' + (S.stage === 'item' || S.stage === 'units' ? ' mrp-active' : '') + '"><div class="mrp-code' + (si > stages.indexOf('item') && S.flags.item ? ' mrp-done' : '') + '">' + esc(j.itemCode) + '</div>' +
-          '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-big">' + esc(j.qty) + '</span><span class="mrp-uom">' + esc(j.uom) + '</span>' + movingChip(j) +
+          '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-jobqty' + (movingShown(j) ? ' mrp-struck' : '') + '" id="mrp-jobqty"><span class="mrp-big">' + esc(j.qty) + '</span> <span class="mrp-uom">' + esc(j.uom) + '</span></span>' + movingChip(j) +
           (j.factor > 1 ? '<span class="mrp-base">= ' + j.baseQty + ' EA (' + j.factor + ' per ' + esc(j.uom) + ')</span>' : '') + '</div></div>' +
         '<div class="mrp-to' + (S.stage === 'cd' || S.stage === 'lp' || S.stage === 'bin' || S.locEdit ? ' mrp-active' : '') + '"><div class="mrp-leg"><div class="mrp-k">To</div><div class="mrp-loc">' +
           (noBin ? '<span class="mrp-noloc">NEW</span>' : esc(S.to.code)) +
