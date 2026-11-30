@@ -26,13 +26,15 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(sr, "AUDIT_LOG", str(tmp_path / "audit.ndjson"))
     monkeypatch.setattr(sr, "TICKET_LEDGER", str(tmp_path / "tickets.ndjson"))
     sr._list_cache.clear(); sr._auth_cache.clear(); sr._rate.clear()
+    sr._req_cache.update(at=0.0, map={})
     a = Flask(__name__)
     a.register_blueprint(sr.suspense_bp)
     return a
 
 
 def configure(monkeypatch, **kw):
-    base = {"METABASE_URL": "https://mb", "METABASE_API_KEY": "k", "SUSPENSE_LIST_CARD_ID": "900", "SUSPENSE_ORDERS_CARD_ID": "901"}
+    base = {"METABASE_URL": "https://mb", "METABASE_API_KEY": "k", "SUSPENSE_LIST_CARD_ID": "900", "SUSPENSE_ORDERS_CARD_ID": "901",
+            "SUSPENSE_ZENDESK_REQUESTERS_CARD_ID": ""}   # card off unless a test turns it on
     base.update(kw)
     for k, v in base.items():
         monkeypatch.setenv(k, v)
@@ -191,6 +193,32 @@ def test_ticket_needs_a_requester_for_the_company(app, monkeypatch, tmp_path):
     monkeypatch.setattr(sr, "verify_operator", lambda *a, **k: True)
     r = app.test_client().post("/suspense/ticket", json={"company_id": 46, "orders": [{"shipment_number": "S1"}]}, headers={"x-malpa-user": "j"})
     assert r.status_code == 422 and "company 46" in r.get_json()["error"]
+
+
+def test_requesters_come_from_the_retool_card(app, monkeypatch, tmp_path):
+    configure(monkeypatch, SUSPENSE_ZENDESK_REQUESTERS_CARD_ID="1163", SUSPENSE_ZENDESK_REQUESTERS=str(tmp_path / "none.json"))
+    calls = []
+    rows = [{"company_id": 82, "organization_id": "19816989127193", "requester_id": "20355690030361", "organization_name": "Rainkoat"},
+            {"company_id": 5, "organization_id": "1", "requester_id": "9999"},          # sentinel - dropped
+            {"company_id": 6, "organization_id": "1", "requester_id": ""}]              # blank - dropped
+    monkeypatch.setattr(sr, "run_card", lambda card, params: calls.append(card) or rows)
+    m = sr.requester_map(now=1000.0)
+    assert calls == ["1163"] and set(m) == {"82"}
+    assert m["82"]["requester_id"] == 20355690030361 and m["82"]["organization_id"] == 19816989127193
+    sr.requester_map(now=1000.0 + 60)
+    assert calls == ["1163"]                                   # cached for 10 minutes
+    monkeypatch.setattr(sr, "run_card", lambda card, params: (_ for _ in ()).throw(RuntimeError("down")))
+    assert "82" in sr.requester_map(now=1000.0 + sr.REQUESTERS_TTL + 1)   # last good map on failure
+
+
+def test_requester_file_overrides_the_card(app, monkeypatch, tmp_path):
+    req = tmp_path / "req.json"
+    req.write_text(json.dumps({"82": {"requester_id": 5}}))
+    configure(monkeypatch, SUSPENSE_ZENDESK_REQUESTERS_CARD_ID="1163", SUSPENSE_ZENDESK_REQUESTERS=str(req))
+    monkeypatch.setattr(sr, "run_card", lambda card, params: [{"company_id": 82, "organization_id": "7", "requester_id": "8"},
+                                                               {"company_id": 97, "organization_id": "9", "requester_id": "10"}])
+    m = sr.requester_map(now=5000.0)
+    assert m["82"] == {"requester_id": 5} and m["97"]["requester_id"] == 10
 
 
 def test_recent_ticket_window(monkeypatch, tmp_path):

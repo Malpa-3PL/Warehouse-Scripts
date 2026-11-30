@@ -1,30 +1,32 @@
 -- =============================================================================
 -- Malpa Suspense - the two Metabase cards behind canary7-proxy /suspense/*
 --
--- DRAFTS. Table and column names come from the SONAR engine's queries
--- (inventory, location, item, company, shipment_header, shipment_detail,
--- soft_allocated_qty, leading_status_id, suspended_quantity) and are believed
--- right. The ones marked VERIFY were not seen in any query in the repos -
--- check them with metabase_describe_table before saving the card.
+-- LIVE (saved 1 Dec 2026, database 3 "Canary7 malpa"):
+--   card 1161  "Suspense - suspended inventory"   tag warehouse_id
+--   card 1162  "Suspense - affected orders"       tags item_id, company_id, location_id
+-- Every column was checked against information_schema and both cards were run
+-- against live data before saving. They were saved to collection 69 (Claude
+-- Questions) because the Claude key cannot curate collection 83 - MOVE BOTH to
+-- collection 83 ("Tamper Monkey") so the proxy's Metabase key can read them.
+-- The proxy defaults to these ids; SUSPENSE_LIST_CARD_ID / SUSPENSE_ORDERS_CARD_ID
+-- in proxy.env override them. Template tags are type Number. The proxy finds
+-- columns BY NAME - keep the aliases.
 --
--- Save both as NATIVE questions in collection 83 ("Tamper Monkey"), which the
--- proxy's Metabase key can already read, then put their ids in proxy.env:
---   SUSPENSE_LIST_CARD_ID=<id>     SUSPENSE_LIST_CARD_TAGS=warehouse_id
---   SUSPENSE_ORDERS_CARD_ID=<id>   SUSPENSE_ORDERS_CARD_TAGS=item_id,location_id,company_id
--- Template tags are type Number. The proxy finds columns BY NAME - keep the aliases.
+-- How a short pick shows up in the database (measured 1 Dec 2026 on
+-- A7-B11-S206 / RK600-MIDNIGHT-S and A5-B02-S205 / SCUPT-ZIP-BDY-BLK-XL):
+--   * the picker's job_instruction against that inventory record closes with
+--     status_id = 3 within ~2 s of inventory.updated_at, updated_by = picker;
+--   * Canary7 then raises an item-less cycle-count instruction at the bin;
+--   * inventory.updated_by is NOT the picker - do not use it;
+--   * shipment_detail_child.reason_code is usually empty for these, so it can't
+--     be the source either;
+--   * the logging service records transaction_type "short pick" (direction
+--     "from" at the bin) - the handheld's fallback when the card has no name.
 -- =============================================================================
 
 
 -- -----------------------------------------------------------------------------
--- CARD 1: "Suspense - suspended inventory"     tag: {{warehouse_id}} (Number, required)
--- One row per inventory record with suspended stock. Columns the script reads:
---   inventory_id, location_id, location_code, item_id, item_code, description,
---   company_id, company_code, item_unit_of_measure_id, factor, uom,
---   suspended_quantity, on_hand_quantity, allocated_quantity, inventory_status,
---   suspended_at, suspended_by (optional), orders_unable_to_allocate
--- suspended_by may be left NULL: the handheld then reads it from the inventory
--- log (the user who short-picked). If the log is in this database too, join it
--- here instead and the handheld skips that call.
+-- CARD 1161: "Suspense - suspended inventory"   tag: {{warehouse_id}} (Number, required, default 10)
 -- -----------------------------------------------------------------------------
 SELECT
   inv.id                                   AS inventory_id,
@@ -35,16 +37,17 @@ SELECT
   i.description,
   i.company_id,
   co.company_code,
-  inv.item_unit_of_measure_id,                                   -- VERIFY column name
-  COALESCE(iuom.factor, 1)                 AS factor,            -- VERIFY table item_unit_of_measure
-  uom.name                                 AS uom,               -- VERIFY table unit_of_measure
+  inv.item_unit_of_measure_id,
+  COALESCE(iuom.factor, 1)                 AS factor,
+  uom.name                                 AS uom,
   inv.suspended_quantity,
   inv.on_hand_quantity,
   COALESCE(inv.allocated_quantity, 0)      AS allocated_quantity,
-  inv.inventory_status,                                          -- VERIFY (may be a status id)
-  inv.updated_at                           AS suspended_at,      -- unix seconds; the time the record last changed,
-                                                                 -- normally the short pick. The log time wins when found.
-  NULL                                     AS suspended_by,
+  inv.inventory_status,
+  COALESCE(sp.updated_at, inv.updated_at)  AS suspended_at,
+  u.name                                   AS suspended_by,
+  sp.updated_by                            AS suspended_by_user_id,
+  sp.reference_number                      AS short_pick_order,
   (
     SELECT COUNT(DISTINCT sh.id)
     FROM shipment_detail sd
@@ -61,26 +64,31 @@ JOIN item i       ON i.id = inv.item_id
 JOIN company co   ON co.id = i.company_id
 LEFT JOIN item_unit_of_measure iuom ON iuom.id = inv.item_unit_of_measure_id
 LEFT JOIN unit_of_measure uom       ON uom.id = iuom.unit_of_measure_id
+LEFT JOIN job_instruction sp ON sp.id = (
+  SELECT ji.id FROM job_instruction ji FORCE INDEX (fk_job_detail_from_location)
+  WHERE ji.from_location_id = inv.location_id
+    AND ji.inventory_id = inv.id
+    AND ji.status_id = 3
+    AND ji.updated_at <= inv.updated_at + 60
+  ORDER BY ji.updated_at DESC, ji.id DESC
+  LIMIT 1)
+LEFT JOIN users u ON u.id = sp.updated_by
 WHERE COALESCE(inv.suspended_quantity, 0) > 0
-  AND l.warehouse_id = {{warehouse_id}}                          -- VERIFY location.warehouse_id
-ORDER BY inv.updated_at, l.location_code;
+  AND l.warehouse_id = {{warehouse_id}}
+ORDER BY suspended_at, l.location_code;
 
 
 -- -----------------------------------------------------------------------------
--- CARD 2: "Suspense - affected orders"
+-- CARD 1162: "Suspense - affected orders"
 --   tags: {{item_id}} (Number, required), {{company_id}} (Number, optional),
---         {{location_id}} (Number, optional - see the note on `kind`)
--- One row per order. Columns the script reads:
---   shipment_header_id, shipment_number, company_id, leading_status_id,
---   quantity, unallocated_qty, on_hold, created_at, kind ('allocated' | 'unallocated')
---
--- `kind`:
---   unallocated = in the pool with this item short (the "unable to allocate" count)
---   allocated   = In Wave / Pick Pending holding this item. "Send back to pool"
---                 acts on these. Ideally only orders whose pick instruction is
---                 FROM this location: if job_instruction (VERIFY) carries
---                 from_location_id + shipment_detail_id, swap the EXISTS below
---                 in so the list is exactly the orders allocated to this record.
+--         {{location_id}} (Number, optional)
+-- kind:
+--   unallocated = In Pool with this item short (the "unable to allocate" count)
+--   allocated   = In Wave / Pick Pending with a child line hard-allocated
+--                 (shipment_detail_child.inventory_id) to this item's stock at
+--                 {{location_id}}. Measured: every Pick Pending child carries an
+--                 inventory_id; In Wave children mostly do not yet, so an In Wave
+--                 order appears here only once it is hard-allocated to this bin.
 -- -----------------------------------------------------------------------------
 SELECT
   sh.id                                    AS shipment_header_id,
@@ -99,12 +107,33 @@ WHERE sd.item_id = {{item_id}}
   AND sh.leading_status_id IN (1, 2, 3)
   AND sh.shipment_number NOT LIKE '%##%'
   AND (
-        sh.leading_status_id IN (2, 3)
-     OR (sd.quantity - COALESCE(sd.soft_allocated_qty, 0)) > 0
+       (sh.leading_status_id = 1 AND (sd.quantity - COALESCE(sd.soft_allocated_qty, 0)) > 0)
+    OR (sh.leading_status_id IN (2, 3) AND EXISTS (
+          SELECT 1
+          FROM shipment_detail_child sdc
+          JOIN inventory ai ON ai.id = sdc.inventory_id
+          WHERE sdc.shipment_detail_id = sd.id
+            [[ AND ai.location_id = {{location_id}} ]]
+       ))
   )
-  -- Location-exact version of the allocated half (VERIFY job_instruction columns):
-  -- [[ AND (sh.leading_status_id = 1 OR EXISTS (
-  --        SELECT 1 FROM job_instruction ji
-  --        WHERE ji.shipment_detail_id = sd.id AND ji.from_location_id = {{location_id}})) ]]
 GROUP BY sh.id, sh.shipment_number, sh.company_id, sh.leading_status_id, sh.on_hold, sh.created_at
 ORDER BY kind, sh.created_at;
+
+
+-- -----------------------------------------------------------------------------
+-- CARD 1163: "Suspense - Zendesk requesters"   (database 2, Gideon Supabase; no tags)
+-- Canary7 company id -> Zendesk organization + requester, from the Retool mirror.
+-- retool.zd_company_requester.id IS the Canary7 company id (checked row by row
+-- against company.id, 1 Dec 2026). Ids are 14-digit text; the proxy casts them.
+-- -----------------------------------------------------------------------------
+SELECT
+  id                AS company_id,
+  organization_id,
+  zd_requester      AS requester_id,
+  organization_name,
+  company
+FROM retool.zd_company_requester
+WHERE zd_requester IS NOT NULL
+  AND zd_requester <> ''
+  AND zd_requester <> '9999'
+ORDER BY id;

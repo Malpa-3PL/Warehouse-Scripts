@@ -290,7 +290,7 @@ const LOG_ROWS = [
   ok('bookoutDecision: capped at on-hand', /Only 4 CTN/.test(T.bookoutDecision(r2, 5).error));
   eq('bookoutDecision: base = units x factor', T.bookoutDecision(r2, 2), { ok: true, base: 12 });
   eq('defaultBookoutUnits: the suspended amount in the record UOM', [T.defaultBookoutUnits(r1), T.defaultBookoutUnits(r2)], [3, 2]);
-  eq('bookoutBody: proven multi-adjust shape, negative, record UOM', T.bookoutBody(r2, 2), [{ id: 12, adjustment_type_id: '8', quantity: -2, reason_code: '' }]);
+  eq('bookoutBody: proven multi-adjust shape, negative, record UOM', T.bookoutBody(r2, 2), [{ id: 12, adjustment_type_id: '8', quantity: -2, reason_code: 'Cycle Count' }]);
   const o = T.normOrder({ shipment_header_id: 9, shipment_number: 'S100', leading_status_id: 3, quantity: 2, on_hold: 0 });
   eq('normOrder: status 3 is allocated, named', [o.kind, o.statusName, o.onHold], ['allocated', 'Pick Pending', false]);
   eq('normOrder: pool is unallocated', T.normOrder({ leading_status_id: 1 }).kind, 'unallocated');
@@ -358,18 +358,26 @@ const LOG_ROWS = [
   ok('still suspended after a 200 -> error, not success', /still suspended/.test(await throwsMsg(T.clearSuspense(row))));
 
   console.log('\n6. Book out');
+  const has = (k) => calls.some(c => c.url.includes(k));
   stubFetch({ 'clear-suspense': null, 'multi-adjust': { success: true },
-    'inventory/inventory': (u) => calls.some(c => c.url.includes('multi-adjust')) ? [{ id: 11, suspended_quantity: 0, on_hand_quantity: 8 }] : [{ id: 11, suspended_quantity: 0, on_hand_quantity: 10 }] });
+    'inventory/inventory': () => [{ id: 11, suspended_quantity: has('clear-suspense') ? 0 : 3, on_hand_quantity: has('multi-adjust') ? 8 : 10 }] });
   row.suspBase = 3; row.onHand = 10;
   eq('book out 2 returns base units', await T.bookOut(row, 2), 2);
   const order = calls.map(c => c.url.includes('clear-suspense') ? 'clear' : c.url.includes('multi-adjust') ? 'adjust' : 'read');
-  eq('clear suspense, read back, adjust, read back', order, ['clear', 'read', 'adjust', 'read']);
+  eq('adjust, read back, THEN clear suspense, read back', order, ['adjust', 'read', 'clear', 'read']);
+  eq('suspense cleared after the book-out', [row.suspBase, row.clearWarn], [0, null]);
   const adj = calls.find(c => c.url.includes('multi-adjust'));
-  eq('multi-adjust body', JSON.parse(adj.init.body), [{ id: 11, adjustment_type_id: '8', quantity: -2, reason_code: '' }]);
+  eq('multi-adjust body carries reason "Cycle Count"', JSON.parse(adj.init.body), [{ id: 11, adjustment_type_id: '8', quantity: -2, reason_code: 'Cycle Count' }]);
   eq('multi-adjust is a POST with JSON', [adj.init.method, adj.init.headers['Content-Type']], ['POST', 'application/json']);
   row.suspBase = 3; row.onHand = 10;
-  stubFetch({ 'clear-suspense': null, 'multi-adjust': { __status: 500, body: { code: 1201, message: 'quantity not enough' } }, 'inventory/inventory': [{ id: 11, suspended_quantity: 0, on_hand_quantity: 10 }] });
-  ok('adjust fails after the clear -> says the stock is now AVAILABLE', /now shows AVAILABLE/.test(await throwsMsg(T.bookOut(row, 2))));
+  stubFetch({ 'clear-suspense': null, 'multi-adjust': { __status: 500, body: { code: 1201, message: 'quantity not enough' } }, 'inventory/inventory': [{ id: 11, suspended_quantity: 3, on_hand_quantity: 10 }] });
+  await throwsMsg(T.bookOut(row, 2));
+  ok('adjust fails -> suspense is NOT cleared', !calls.some(c => c.url.includes('clear-suspense')));
+  row.suspBase = 3; row.onHand = 10;
+  stubFetch({ 'clear-suspense': null, 'multi-adjust': { success: true },
+    'inventory/inventory': () => [{ id: 11, suspended_quantity: 3, on_hand_quantity: has('multi-adjust') ? 8 : 10 }] });
+  eq('clear fails after the book-out -> still returns the booked base (never a second book-out)', await T.bookOut(row, 2), 2);
+  ok('...and says to clear suspense from the menu', /Clear suspense from the menu/.test(row.clearWarn || ''));
   row.suspBase = 0; row.onHand = 10;
   stubFetch({ 'multi-adjust': {}, 'inventory/inventory': [{ id: 11, suspended_quantity: 0, on_hand_quantity: 10 }] });
   ok('on-hand unchanged after a 200 -> error', /expected 8/.test(await throwsMsg(T.bookOut(row, 2))));

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.1.0
+// @version      0.2.0
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -31,12 +31,11 @@
  *              filter for suspended_quantity > 0, and scanning all inventory on
  *              a handheld is not an option. The key stays on the VM (public repo).
  *  SUSPENDED BY / TIME
- *              Card columns suspended_by / suspended_at when present. Otherwise
- *              read from the inventory log (Zaynne, 30 Nov 2026: "it is in the
- *              inventory logs as the user who short picked it") - see
- *              findSuspender(). The transaction_type string for a short pick
- *              is NOT confirmed: SUSPENSE_TX is the first guess, picking at the
- *              same location is the fallback.
+ *              Card columns suspended_by / suspended_at (card 1161 joins the job
+ *              instruction closed against this record at the suspension time -
+ *              the short pick). Fallback when the card has none: the inventory
+ *              log, findSuspender(). CONFIRMED 1 Dec 2026: a short pick logs
+ *              transaction_type "short pick", direction "from" at the bin.
  *  ORDERS      canary7-proxy GET /suspense/orders?item_id=&location_id=&company_id=
  *              -> Metabase "Suspense - affected orders" card.
  *  MOVEMENTS   GET https://malpa.canary7.com/logging/inventory_log/list
@@ -46,13 +45,16 @@
  *
  *  WRITES (all on the operator's own Canary7 token, each behind an explicit tap)
  *  CLEAR       GET legacy inventory/inventory/clear-suspense  (a GET MUTATION)
- *              PARAMETER NOT CONFIRMED - CLEAR_SUSPENSE_PARAMS. The read-back
- *              decides success, never the 200.
+ *              &id=<inventory record id> - CONFIRMED 1 Dec 2026 from Canary7's own
+ *              bundle (Inventory Enquiry "Clear Suspense" calls clearSuspense(row.id)).
+ *              The read-back still decides success, never the 200.
  *  BOOK OUT    POST legacy inventory/inventory/multi-adjust
- *                [{ id: <inventory id>, adjustment_type_id: "8", quantity: -<n>, reason_code: "" }]
- *              Proven body (clear-vagrants skill, Jul 2026). quantity is in the
- *              RECORD's UOM. Suspended units cannot be adjusted (api-traps 5),
- *              so suspense is cleared first (BOOKOUT_CLEARS_SUSPENSE_FIRST).
+ *                [{ id: <inventory id>, adjustment_type_id: "8", quantity: -<n>, reason_code: "Cycle Count" }]
+ *              Body shape proven by the clear-vagrants skill (Jul 2026); reason is
+ *              sent as its text, as C7's own multi-adjust screen does. quantity is
+ *              in the RECORD's UOM. Then suspense is cleared AFTER the book-out
+ *              (Zaynne, 1 Dec 2026). A failed clear is reported, never retried
+ *              as a second book-out.
  *  POOL        GET outbound shipment/shipment-header/send-to-pool?id=<header id>
  *              Answers 200 null whether or not it moved: read back, must be status 1.
  *  HOLD        POST outbound shipment/shipment-header/hold    body = header record + hold_comment
@@ -70,7 +72,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -82,12 +84,15 @@
   const LOG_TTL = 60000;
   const MOVES_DAYS = 30;
   const BOOKOUT_ADJUSTMENT_TYPE_ID = '8';        // signed adjust - proven by clear-vagrants
-  const BOOKOUT_REASON_CODE = '';                // VERIFY: a reason C7 accepts for a book-out, if one is wanted
-  const BOOKOUT_CLEARS_SUSPENSE_FIRST = true;    // suspended units cannot be adjusted (api-traps 5)
-  /** VERIFY on the first live run - the parameter clear-suspense reads is not captured anywhere. */
+  /** Zaynne, 1 Dec 2026. C7's multi-adjust screen sends the reason's TEXT (option value = reason.reason_code);
+   *  "Cycle Count" is reason id 26, class Adjustment. */
+  const BOOKOUT_REASON_CODE = 'Cycle Count';
+  /** Zaynne, 1 Dec 2026: book out first, THEN clear suspense. */
+  const BOOKOUT_CLEARS_SUSPENSE_FIRST = false;
+  /** CONFIRMED from the C7 app bundle: inventory/inventory/clear-suspense&id=<inventory id>. */
   const CLEAR_SUSPENSE_PARAMS = (row) => ({ id: row.invId });
-  /** VERIFY: the inventory-log transaction_type of a short pick. Falls back to picking at the same bin. */
-  const SUSPENSE_TX = /short|suspen/i;
+  /** CONFIRMED 1 Dec 2026: a short pick logs transaction_type "short pick". Falls back to picking at the same bin. */
+  const SUSPENSE_TX = /^short ?pick$|suspen/i;
   const MOVE_TYPES = [
     { key: 'transfer', label: 'Transfer', re: /transfer/i },
     { key: 'adjust', label: 'Adjustment', re: /adjust/i },
@@ -228,7 +233,7 @@
       iuomId: r.item_unit_of_measure_id, factor, uom: r.uom || r.unit_of_measure || (factor > 1 ? 'x' + factor : 'EA'),
       suspBase: num(r.suspended_quantity) || 0, onHand: num(r.on_hand_quantity), allocated: num(r.allocated_quantity) || 0,
       status: r.inventory_status || 'available', batchNo: r.batch_no || null,
-      suspendedBy: r.suspended_by || null, suspendedAt: toMs(r.suspended_at),
+      suspendedBy: r.suspended_by || null, suspendedAt: toMs(r.suspended_at), shortPickOrder: r.short_pick_order || null,
       orders: num(r.orders_unable_to_allocate) || 0
     };
   }
@@ -311,7 +316,7 @@
       inventory_id: row.invId, warehouse_id: Number(warehouseId()), location_code: row.locCode, item_code: row.itemCode,
       description: row.desc, company_code: row.companyCode, company_id: row.companyId,
       suspended_qty: row.suspBase, uom: row.uom, factor: row.factor,
-      short_picked_by: row.suspendedBy || null, suspended_at: row.suspendedAt ? new Date(row.suspendedAt).toISOString() : null,
+      short_picked_by: row.suspendedBy || null, short_pick_order: row.shortPickOrder || null, suspended_at: row.suspendedAt ? new Date(row.suspendedAt).toISOString() : null,
       reported_by: myUsername(), comment: String(comment || '').trim() || null, script_version: VERSION
     };
   }
@@ -1016,6 +1021,16 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       throw new Error('Canary7 answered, but on-hand at ' + row.locCode + ' is ' + after + ' EA (expected ' + (before - d.base) + '). Check the location in Canary7.');
     }
     row.onHand = after;
+    // Clear AFTER the book-out (Zaynne). The book-out is final either way; only the clear is retried.
+    // A failed clear never throws: that would hide a book-out that went through and invite a second one.
+    row.clearWarn = null;
+    const stillSusp = rec ? Number(rec.suspended_quantity) || 0 : 0;
+    if (!cleared && stillSusp > 0) {
+      try { await clearSuspense(row); }
+      catch (e) {
+        row.clearWarn = 'Clearing suspense failed, so it is still suspended - use Clear suspense from the menu. (' + e.message + ')';
+      }
+    } else if (!cleared) row.suspBase = 0;
     return d.base;
   }
 
@@ -1034,7 +1049,8 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (opts.bookout) {
         base = await bookOut(row, opts.units);
         notes.push('Booked out ' + units(row, base) + ' at ' + row.locCode + '.');
-        audit('book_out', row, { base_qty: base, units: Number(opts.units), uom: row.uom });
+        audit('book_out', row, { base_qty: base, units: Number(opts.units), uom: row.uom, reason_code: BOOKOUT_REASON_CODE, clear_failed: row.clearWarn || null });
+        if (!row.clearWarn) audit('clear_suspense', row, { after: 'book_out' });
       }
       if (opts.ticket) {
         if (!opts.orders.length) throw new Error('Pick at least one order for the ticket.');
@@ -1044,14 +1060,16 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       }
     } catch (e) {
       failed = true;
-      if (e.code !== 'SESSION_EXPIRED') setMsg('err', (notes.length ? notes.join(' ') + ' ' : '') + e.message);
+      if (e.code !== 'SESSION_EXPIRED') setMsg('err', (notes.length ? notes.join(' ') + ' ' : '') + (base > 0 && row.clearWarn ? row.clearWarn + ' ' : '') + e.message);
     }
     S.busy = false;
     // A book-out that went through is final even if the ticket after it failed.
-    if (base > 0) dropRow(row);
+    // If the clear after it failed, keep the row so Clear suspense is one tap away.
+    if (base > 0 && !row.clearWarn) dropRow(row);
     if (!failed) {
       R.sel = {}; R.alsoTicket = false; R.alsoBookout = false;
-      setMsg('ok', notes.join(' '));
+      if (row.clearWarn) setMsg('err', notes.join(' ') + ' ' + row.clearWarn);
+      else setMsg('ok', notes.join(' '));
       if (opts.bookout) { S.screen = 'list'; S.row = null; }
     } else if (base > 0) {
       // Stay on screen so the ticket can be retried, but never book out twice.

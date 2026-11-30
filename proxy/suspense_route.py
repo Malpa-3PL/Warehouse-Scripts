@@ -84,17 +84,22 @@ def _cfg() -> dict:
     return {
         "metabase_url": _env("METABASE_URL").rstrip("/"),
         "metabase_key": _env("METABASE_API_KEY"),
-        "list_card": _env("SUSPENSE_LIST_CARD_ID"),
+        # Defaults are the live cards (saved 1 Dec 2026). They must sit in a collection the
+        # proxy's Metabase key can read (83 "Tamper Monkey").
+        "list_card": _env("SUSPENSE_LIST_CARD_ID", "1161"),
         "list_tags": [t for t in _env("SUSPENSE_LIST_CARD_TAGS", "warehouse_id").split(",") if t.strip()],
-        "orders_card": _env("SUSPENSE_ORDERS_CARD_ID"),
+        "orders_card": _env("SUSPENSE_ORDERS_CARD_ID", "1162"),
         "orders_tags": [t for t in _env("SUSPENSE_ORDERS_CARD_TAGS", "item_id,location_id,company_id").split(",") if t.strip()],
         "zd_subdomain": _env("ZENDESK_SUBDOMAIN", "malpa3plsupport"),
         "zd_email": _env("ZENDESK_EMAIL"),
         "zd_token": _env("ZENDESK_API_TOKEN"),
         "zd_macro": _env("SUSPENSE_ZENDESK_MACRO_ID"),
+        # company -> requester comes from Metabase card 1163 (Retool's zd_company_requester, whose id
+        # IS the Canary7 company id). The JSON file is optional and only overrides single companies.
+        "zd_requesters_card": _env("SUSPENSE_ZENDESK_REQUESTERS_CARD_ID", "1163"),
         "zd_requesters": _env("SUSPENSE_ZENDESK_REQUESTERS", "/etc/canary7-proxy/suspense-requesters.json"),
         "slack_token": _env("SUSPENSE_SLACK_BOT_TOKEN") or _env("SLACK_BOT_TOKEN"),
-        "slack_channel": _env("SUSPENSE_SLACK_CHANNEL"),
+        "slack_channel": _env("SUSPENSE_SLACK_CHANNEL", "C09FYB1F44D"),   # #further-training-required (private)
     }
 
 
@@ -336,6 +341,52 @@ def load_requesters(path: str) -> dict:
         return {}
 
 
+REQUESTERS_TTL = 600
+_req_lock = threading.Lock()
+_req_cache: dict = {"at": 0.0, "map": {}}
+
+
+def _zd_id(v):
+    """Zendesk ids are 14-digit numbers kept as text upstream; Zendesk wants a JSON number."""
+    s = str(v if v is not None else "").strip()
+    return int(s) if s.isdigit() else None
+
+
+def requesters_from_rows(rows: list) -> dict:
+    out = {}
+    for r in rows or []:
+        cid = str(r.get("company_id") or "").strip()
+        rid, oid = _zd_id(r.get("requester_id")), _zd_id(r.get("organization_id"))
+        if not cid or not rid or rid == 9999:
+            continue
+        entry = {"requester_id": rid}
+        if oid:
+            entry["organization_id"] = oid
+        if r.get("organization_name"):
+            entry["organization_name"] = r["organization_name"]
+        out[cid] = entry
+    return out
+
+
+def requester_map(now: float | None = None, fetch=None) -> dict:
+    """Card 1163 (cached 10 min, last good answer on failure), then the JSON file on top."""
+    now = time.time() if now is None else now
+    c = _cfg()
+    if c["zd_requesters_card"] and c["metabase_url"] and c["metabase_key"] and now - _req_cache["at"] >= REQUESTERS_TTL:
+        with _req_lock:
+            if now - _req_cache["at"] >= REQUESTERS_TTL:
+                try:
+                    rows = (fetch or (lambda: run_card(c["zd_requesters_card"], [])))()
+                    m = requesters_from_rows(rows)
+                    if m:
+                        _req_cache.update(at=now, map=m)
+                except Exception as e:  # noqa: BLE001 - keep the last good map
+                    log.warning("[suspense] requester card failed: %s", e)
+    merged = dict(_req_cache["map"])
+    merged.update(load_requesters(c["zd_requesters"]))
+    return merged
+
+
 def fill_tokens(text: str, ctx: dict) -> str:
     """Our own placeholders in the macro text. Zendesk's {{ticket.*}} placeholders are left alone."""
     for k, v in ctx.items():
@@ -407,10 +458,11 @@ def suspense_ticket():
         return jsonify(ok=False, error="no orders"), 400
     if len(orders) > MAX_ORDERS_PER_TICKET_CALL:
         return jsonify(ok=False, error=f"at most {MAX_ORDERS_PER_TICKET_CALL} orders at once"), 400
-    requester = load_requesters(c["zd_requesters"]).get(str(body.get("company_id")))
+    requester = requester_map().get(str(body.get("company_id")))
     if not requester:
-        return jsonify(ok=False, error=f"no Zendesk requester set up for company {body.get('company_id')} "
-                                         f"({body.get('company_code') or '?'}) in {c['zd_requesters']}"), 422
+        return jsonify(ok=False, error=f"no Zendesk requester for company {body.get('company_id')} "
+                                         f"({body.get('company_code') or '?'}) - add it to the Retool "
+                                         f"zd_company_requester table"), 422
     try:
         macro = (_zd("GET", f"macros/{c['zd_macro']}/apply.json") or {}).get("result") or {}
     except Exception as e:  # noqa: BLE001
@@ -455,6 +507,8 @@ def training_message(p: dict) -> dict:
         ("Client", p.get("company_code") or p.get("company_id")), ("Suspended", f"{qty} EA" if qty is not None else "?"),
         ("Suspended at", p.get("suspended_at") or "?"), ("Inventory id", p.get("inventory_id")),
     ]
+    if p.get("short_pick_order"):
+        fields.append(("Short-picked on order", p.get("short_pick_order")))
     text = f":warning: False short pick - {who} short-picked {p.get('item_code')} at {p.get('location_code')}, but the stock was there."
     blocks = [
         {"type": "section", "text": {"type": "mrkdwn", "text": text}},
@@ -516,6 +570,8 @@ def suspense_health():
         "list_card": c["list_card"] or None, "list_tags": c["list_tags"],
         "orders_card": c["orders_card"] or None, "orders_tags": c["orders_tags"],
         "zendesk": bool(c["zd_email"] and c["zd_token"]), "zendesk_macro": c["zd_macro"] or None,
-        "zendesk_requesters": len(load_requesters(c["zd_requesters"])),
+        "zendesk_requesters_card": c["zd_requesters_card"] or None,
+        "zendesk_requesters_cached": len(_req_cache["map"]),
+        "zendesk_requesters_file": len(load_requesters(c["zd_requesters"])),
         "slack": bool(c["slack_token"]), "slack_channel": c["slack_channel"] or None,
     }, cached_warehouses=sorted(_list_cache.keys()))
