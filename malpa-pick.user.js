@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.19.0
+// @version      4.19.1
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,10 @@
 (function () {
   'use strict';
 
+  // 4.19.1 - SIBP/MIBP tote check is job-aware: a tote is refused only when
+  // Canary7 has an OPEN packing job on it for an order that is not in this
+  // pick job (4.19.0 refused any tote holding stock, so the same job resumed
+  // on another device was refused its own tote).
   // 4.19.0 - Cluster: a Canary7 crash (500 code 2 "shipmentDetail on null",
   // SQLSTATE) after the move had landed no longer puts the finished pick back
   // on screen - it is re-checked for ~8s and then against the instruction's own
@@ -6158,23 +6162,52 @@
     return Object.values(State.containersByPosition || {}).some(t => String(t).toUpperCase() === key);
   }
 
-  let _toteCheckUnavailable = false;   // a 403 means this login cannot read inventory
+  let _toteCheckUnavailable = false;   // a 403 means this login cannot read jobs
+
+  // 4.19.1 - how far back to look: a tote's newest packing jobs. R018 carried
+  // 88 jobs on 1 Dec 2026; the open ones are always the newest.
+  const TOTE_JOBS_PAGE = 20;
+  const TOTE_JOBS_READ = 8;
 
   /**
-   * Does Canary7 hold stock in this tote? inventory/inventory&license_plate_no=
-   * is the tote-wide read malpa-pack uses; the filter is honoured (checked
-   * 1 Dec 2026: O048 -> its 2 stuck rows, an unknown tote -> []). FAILS OPEN -
-   * a read error never stops a pick; it is logged and the scan carries on.
+   * Is this tote attached to an IN-PROGRESS job that is not this pick job?
+   *
+   * Confirmed 1 Dec 2026 (DB + API): picking into a tote creates one packing
+   * job per order ("SIBP/MIBP/Cluster - Packing"), job_no = the order number,
+   * its instruction carrying container_number = the tote and status_id 1/2
+   * until packed (3/4 after). So "another job's items" = an open packing
+   * instruction on this tote for an order that is NOT in this pick job.
+   *   1. job/job&container_number=T&sort=-id  (filter honoured: O048 -> its
+   *      37 jobs, newest first)
+   *   2. drop jobs for this job's own orders (a resume on another device)
+   *   3. job/job-instruction&job_id=J for the newest few - any open
+   *      instruction on this tote blocks. (container_number is IGNORED as a
+   *      filter on job/job-instruction - it returns the whole table.)
+   * FAILS OPEN - a read error never stops a pick.
    */
   async function toteHasOtherStock(tote) {
     if (_toteCheckUnavailable) return { blocked: false, unknown: true };
+    const T = String(tote).toUpperCase();
+    const mine = new Set((State.allInstructions || []).map(i => String(i.reference_number || '')).filter(Boolean));
+    if (State.instruction?.reference_number) mine.add(String(State.instruction.reference_number));
+    const asArr = (d) => Array.isArray(d) ? d : (d?.items || []);
     try {
-      const data = await apiGet(`inventory/inventory&license_plate_no=${encodeURIComponent(tote)}` +
-        `&fields=id,license_plate_no,on_hand_quantity,allocated_quantity&per-page=200&page=1`);
-      const rows = (Array.isArray(data) ? data : (data?.items || []))
-        .filter(r => String(r.license_plate_no || tote).toUpperCase() === String(tote).toUpperCase());
-      const units = rows.reduce((s, r) => s + (Number(r.on_hand_quantity) || 0), 0);
-      return { blocked: units > 0, units };
+      const jobs = asArr(await apiGet(`job/job&container_number=${encodeURIComponent(tote)}` +
+        `&sort=-id&fields=id,job_no,job_type_id&per-page=${TOTE_JOBS_PAGE}&page=1`));
+      const others = jobs
+        .filter(j => j && j.id && j.id !== State.jobId && !mine.has(String(j.job_no || '')))
+        .slice(0, TOTE_JOBS_READ);
+      if (!others.length) return { blocked: false };
+      const reads = await Promise.all(others.map(j =>
+        apiGet(`job/job-instruction&job_id=${j.id}&fields=id,job_id,status_id,reference_number,container_number`)
+          .then(asArr).catch(() => [])));
+      for (const rows of reads) {
+        const hit = rows.find(r => r && r.job_id && _OPEN_STATUS.has(Number(r.status_id)) &&
+          String(r.container_number || '').toUpperCase() === T &&
+          !mine.has(String(r.reference_number || '')));
+        if (hit) return { blocked: true, jobId: hit.job_id, order: hit.reference_number };
+      }
+      return { blocked: false };
     } catch (e) {
       if (e._status === 403) _toteCheckUnavailable = true;
       console.warn('[MalpaPick] tote check failed - allowing the scan:', e.message);
@@ -6597,7 +6630,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.19.0',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.19.1',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
