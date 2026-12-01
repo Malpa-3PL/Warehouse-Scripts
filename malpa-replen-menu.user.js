@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.7.1
+// @version      1.7.2
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -74,7 +74,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.7.1';
+  const VERSION = '1.7.2';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -1009,7 +1009,7 @@
   function startProgressPolling() {
     if (_progTimer) return;
     checkForUpdate(); setInterval(checkForUpdate, 30 * 60 * 1000);
-    _progTimer = setInterval(() => { if (R.open) { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); if (ourTabActive()) syncQueue(); } }, 30000);
+    _progTimer = setInterval(() => { if (R.open) { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); if (ourTabActive()) { syncQueue(); refreshStock(); } } }, 30000);
   }
   function scheduleProgressRefresh() {
     clearTimeout(_progSoon);
@@ -1022,10 +1022,10 @@
   }
 
   /** Bin contents (base units), cached briefly; staleness-checked by the caller. */
-  function fetchStock(loc) {
+  function fetchStock(loc, force) {
     if (!loc || !loc.code) return Promise.resolve([]);
     const c = R.stock[loc.code];
-    if (c && c.rows && Date.now() - c.at < STOCK_TTL) return Promise.resolve(c.rows);
+    if (!force && c && c.rows && Date.now() - c.at < STOCK_TTL) return Promise.resolve(c.rows);
     if (c && c.promise) return c.promise;
     const p = apiGet('inventory/inventory', { location_code: loc.code, 'per-page': 100, expand: 'item' })
       .then(rows => { R.stock[loc.code] = { at: Date.now(), rows: rows || [] }; return rows || []; })
@@ -1178,19 +1178,35 @@
         const here = list.filter(r => String(r.location_id) === String(j.from.id));
         // No matching record is "unknown", not 0: fail open rather than block a move on a lookup miss.
         const total = rec ? Number(rec.on_hand_quantity) : here.length ? here.reduce((a, r) => a + (Number(r.on_hand_quantity) || 0), 0) : null;
-        R.live[j.jiId] = total != null && isFinite(total) ? total : null;
-        if (S.cur === j) softRender();
+        const v = total != null && isFinite(total) ? total : null;
+        const changed = R.live[j.jiId] !== v;
+        R.live[j.jiId] = v;
+        if (S.cur === j && changed) softRender();
       }).catch(() => {});
   }
 
-  function loadToStock() {
+  function loadToStock(force) {
     const to = S.to, j = S.cur;
-    fetchStock(to).then(rows => {
+    fetchStock(to, force).then(rows => {
       if (S.cur !== j || S.to.code !== to.code) return;   // stale
-      to.stock = rows ? binContents(rows, to.id) : null;
-      to.stockFailed = !rows;
-      softRender();
+      const next = rows ? binContents(rows, to.id) : (force && to.stock ? to.stock : null);   // a failed re-read keeps what we had
+      const changed = JSON.stringify(next) !== JSON.stringify(to.stock);
+      to.stock = next;
+      to.stockFailed = !rows && !next;
+      if (changed) softRender();
     });
+  }
+
+  /**
+   * The from and to quantities were read once, when the job opened, and went stale
+   * while the job sat on screen (1 Dec 2026: the to-bin showed 11 EA for 18+ minutes
+   * while pickers took it down to 7). Re-read both on the 30s refresh and whenever
+   * the operator comes back to this tab or the browser.
+   */
+  function refreshStock() {
+    if (!R.open || S.screen !== 'job' || !S.cur) return;
+    refreshLive(S.cur);
+    if (S.to && S.to.id) loadToStock(true);
   }
 
   function onHandFor(j) { return R.live[j.jiId] != null ? R.live[j.jiId] : j.listOnHand; }
@@ -1850,6 +1866,7 @@
       loadUsers();   // who 'me' is, so a job reassigned to someone else is spotted
       startProgressPolling();
       if (S.screen === 'job' || S.screen === 'done') syncQueue();
+      refreshStock();
       // Moves saved while the proxy was unreachable: send them now (upsert, so re-sending is harmless).
       R.history.filter(x => !x.shared && x.status !== 'saving').forEach(shareHistory);
     } catch (err) { crash(err); }
@@ -1862,8 +1879,8 @@
       '<button class="mrp-btn" data-act="exit">Back to profiles</button>';
   }
 
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(focusLater, 300); });
-  window.addEventListener('focus', () => setTimeout(focusLater, 200));
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { setTimeout(focusLater, 300); if (ourTabActive()) { refreshStock(); syncQueue(); } } });
+  window.addEventListener('focus', () => { setTimeout(focusLater, 200); if (R.open && ourTabActive()) refreshStock(); });
   setInterval(() => { if (R.open) focusLater(); }, 2500);
 
   // ---------------------------------------------------------------------------
@@ -1872,7 +1889,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, ownedBy, newerVersion, checkForUpdate, readJobsNow, claimCurrent, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, refreshStock, ownedBy, newerVersion, checkForUpdate, readJobsNow, claimCurrent, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
     historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 
