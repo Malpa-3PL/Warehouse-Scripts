@@ -146,7 +146,13 @@ scan item ─▶ onItemScan()
 
 scan tote ─▶ onContainerScan()
   ├─ validateContainerLabel() fails → "Wrong tote" (no API call)
-  ├─ cluster + tote already used elsewhere → showMultiToteModal()
+  ├─ cluster + tote on the cart for ANOTHER order's position → wrongClusterPosition():
+  │     back to the item step, item must be re-scanned (4.19.0). Same order at two
+  │     positions → showMultiToteModal()
+  ├─ SIBP/MIBP + tote not yet used in this job → toteHasOtherStock() reads
+  │     inventory/inventory&license_plate_no= ; stock found → "Please use another
+  │     tote, this tote has items attached to it already" (fails open on error)
+  ├─ cluster + Canary7 1022 (tote holds another order) → wrongClusterPosition()
   ├─ performPick() or groupPerform()   [retries once after 800ms on non-401 error]
   ├─ changeSequence()  [fire-and-forget, NOT on the final pick]
   ├─ savePickResumeState()
@@ -194,6 +200,9 @@ scan tote ─▶ onContainerScan()
 - **Job is NOT unassigned if the picker closes mid-pick.** State is saved to `sessionStorage['mpk_resume']` (8h TTL) and a Resume banner appears next open.
 - **`get-job-instructions` with no `job_id` assigns a job immediately.** Don't call it casually.
 - **Never retry a perform / group-perform / pick-short blindly (4.14+).** They are not idempotent, and a group-perform runs ~0.3-0.6s per instruction server-side (PuraU MIBP, 27 Nov 2026: 100-order groups took 46-60s). Every stock write goes through `runPerform()`: busy lock, in-flight ledger in `sessionStorage['mpk_inflight']`, and on error `reconcilePerform()` reads `get-job-instructions&job_id=` to see whether Canary7 already moved on before letting the picker scan again.
+- **A 500 from perform does not mean it failed (4.19.0).** Canary7 code 2 (`Attempt to read property "shipmentDetail" on null`) and SQLSTATE errors are thrown *after* the move commits: on cluster jobs 18 Nov-1 Dec 2026 every one checked had landed, the instruction reading done 1-2s later. `classifyPerformError()` calls these `'crash'`; `reconcileCrash()` re-reads for ~8s, then checks the instruction's own `status_id`. Numeric codes like 1022 / 1086 are real rejections (`'business'`).
+- **`advanceAfterPerform()` never repaints the instruction it just performed** (4.19.0) - a stale `get-job-instructions` read is retried, not shown as "next".
+- **Cluster picks have no loading overlay (4.19.0)** - `runPerform` passes `quiet` to `Busy` for a single cluster instruction; the card appears only past `BUSY_QUIET_MS` (6s). The lock itself is unchanged.
 - **Never disable the scan input while busy, and never drop a scan.** A disabled input loses focus, so scans vanish; 4.13 also ignored scans during a 0.3-0.5s TRANSITIONING delay after the item scan. Since 4.14 the tote screen renders immediately and every scan is caught (repeat scans during a move are swallowed by the busy lock).
 - **Summary, queue counts and job rows come from canary7-proxy on 192.168.1.27:8790** (`/pick-queues`, `/job-instructions`, Metabase cards 1145/1146). The Metabase key lives on the VM, never in this public script. If the proxy is down the script falls back to Canary7's API (slower) or shows no queue counts.
 

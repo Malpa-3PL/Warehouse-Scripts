@@ -822,6 +822,144 @@ const tick = async (k = 6) => { for (let i = 0; i < k; i++) await flush(); };
   S.jobId = 999;
   eq('a refresh for a job no longer on screen is ignored', await T.refreshProgressFromCanary7(555), false);
 
+  console.log('\n16. 4.19.0 - cluster pick: Canary7 crashes AFTER the move landed');
+  const err = (st, body) => Object.assign(new Error('x'), { _status: st, _body: body });
+  eq('code 2 (PHP "shipmentDetail on null") is a crash, not a decision',
+     T.classifyPerformError(err(500, { code: 2, message: 'Attempt to read property "shipmentDetail" on null' })), 'crash');
+  eq('SQLSTATE with no code is a crash', T.classifyPerformError(err(500, { message: 'SQLSTATE[40001]: Deadlock' })), 'crash');
+  eq('1022 wrong tote is still a business rejection', T.classifyPerformError(err(500, { code: 1022, message: 'belongs to another shipment' })), 'business');
+  eq('504 is still unknown', T.classifyPerformError(err(504, {})), 'unknown');
+
+  const K1 = CL(3508001, 2131622, '69349', 13);
+  const K2 = CL(3508002, 2131622, '69382', 9);
+  const setupCluster = () => {
+    T.Busy.end(); S.reset(); T.clearInflight();
+    S.profile = { id: 40, name: 'Group 4 Clusters' };
+    S.jobId = 2131622; S.instruction = K1;
+    S.containerPrefixes = ['P', 'R', 'O'];
+    S.containersByPosition = { 9: 'P204' };
+    S.toteContents = { P204: { tote: 'P204', pos: 9, items: [{ sku: 'X', qty: 1, ship: '69382' }] } };
+    S.allInstructions = [K1, K2];
+    S.pickProgress = { current: 5, total: 20 };
+    T.renderPickScreen(K1);
+    T.onItemScan('9300000000011');
+    reset();
+  };
+
+  // The real 30 Nov / 1 Dec pattern: 500 code 2, then Canary7 moves on a beat later.
+  let gji = 0;
+  stubFetch({
+    'job-instruction/perform': { __status: 500, __body: { code: 2, message: 'Attempt to read property "shipmentDetail" on null' } },
+    'get-job-instructions': () => (++gji <= 1 ? [K1] : [K2]),
+    'change-sequence': {},
+  });
+  setupCluster();
+  eq('item verified -> tote step', S.screen, 'SCAN_CONTAINER');
+  deferred('job-instruction/perform');
+  const pc = T.onContainerScan('R037');
+  await tick(20);
+  ok('cluster pick: lock is up...', T.Busy.isActive());
+  ok('...but NO loading overlay', !sandbox.document.getElementById('mpk-busy'));
+  release('job-instruction/perform', { __status: 500, __body: { code: 2, message: 'Attempt to read property "shipmentDetail" on null' } });
+  await pc; await tick(20);
+  eq('one perform, never retried', n('job-instruction/perform', 'POST'), 1);
+  eq('moved on to the next pick, not the finished one', S.instruction.id, K2.id);
+  eq('on the item step', S.screen, 'PICK_ITEM');
+  ok('no "nothing was moved" error', !/nothing was moved/.test(T.R.scanFb.textContent));
+  eq('tote recorded for position 13', S.containersByPosition[13], 'R037');
+
+  // Crash, and get-job-instructions keeps naming the done pick: the row status decides.
+  gji = 0;
+  stubFetch({
+    'job-instruction/perform': { __status: 500, __body: { code: 2, message: 'Attempt to read property "shipmentDetail" on null' } },
+    'get-job-instructions': () => (++gji <= 7 ? [K1] : [K2]),
+    'job/job-instruction&job_id=': [{ id: K1.id, status_id: 3, job_instruction_group_id: null }, { id: K2.id, status_id: 2, job_instruction_group_id: null }],
+    'change-sequence': {},
+  });
+  setupCluster();
+  await T.onContainerScan('R037'); await tick(30);
+  ok('instruction row read when the list lagged', n('job/job-instruction&job_id=') >= 1);
+  eq('landed -> next pick, never the finished one again', S.instruction.id, K2.id);
+
+  // Crash, and Canary7 really did NOT take it: unlock for a re-scan.
+  stubFetch({
+    'job-instruction/perform': { __status: 500, __body: { code: 2, message: 'Attempt to read property "shipmentDetail" on null' } },
+    'get-job-instructions': [K1],
+    'job/job-instruction&job_id=': [{ id: K1.id, status_id: 2, job_instruction_group_id: null }],
+  });
+  setupCluster();
+  await T.onContainerScan('R037'); await tick(30);
+  eq('not landed: back on the tote step, unlocked', [S.screen, T.Busy.isActive()], ['SCAN_CONTAINER', false]);
+  ok('says nothing was moved', /nothing was moved/.test(T.R.scanFb.textContent));
+  eq('still one perform', n('job-instruction/perform', 'POST'), 1);
+
+  console.log('\n17. 4.19.0 - wrong cluster position resets the item check');
+  stubFetch({ 'job-instruction/perform': { job_instruction: null }, 'change-sequence': {} });
+  setupCluster();
+  await T.onContainerScan('P204'); await tick();
+  eq('tote of position 9 scanned for position 13: no perform', n('job-instruction/perform', 'POST'), 0);
+  eq('back to the item step', S.screen, 'PICK_ITEM');
+  eq('item count reset', S.scanCount, 0);
+  ok('names the position the tote belongs to', /Wrong position - P204 is Position 9/.test(T.R.scanFb.textContent));
+  T._onScan('R037'); await tick(10);
+  eq('a tote scan now is refused until the item is re-scanned', n('job-instruction/perform', 'POST'), 0);
+  ok('...told to scan the ITEM first', /scan the ITEM/i.test(T.R.scanFb.textContent));
+  T._onScan('9300000000011');
+  eq('item re-verified -> tote step again', S.screen, 'SCAN_CONTAINER');
+
+  stubFetch({ 'job-instruction/perform': { __status: 500, __body: { code: 1022, message: 'This container O048 belongs to another shipment' } },
+              'get-job-instructions': [K1] });
+  setupCluster();
+  await T.onContainerScan('O048'); await tick(10);
+  eq('Canary7 refuses the cluster tote (1022) -> item step', S.screen, 'PICK_ITEM');
+  ok('...and says so', /O048 has another order in it/.test(T.R.scanFb.textContent));
+
+  console.log('\n18. 4.19.0 - SIBP/MIBP: a tote with stock already in it is refused');
+  let invCalls = 0;
+  stubFetch({
+    'inventory/inventory&license_plate_no=B197': () => { invCalls++; return [{ id: 1, license_plate_no: 'B197', on_hand_quantity: 2, allocated_quantity: 2 }]; },
+    'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
+    'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {},
+  });
+  setupGroupPick();
+  await T.onContainerScan('B197'); await tick();
+  eq('tote checked in Canary7', invCalls, 1);
+  eq('no group-perform into a tote that already holds stock', n('group-perform', 'POST'), 0);
+  ok('says "Please use another tote, this tote has items attached to it already"',
+     T.R.scanFb.textContent === 'Please use another tote, this tote has items attached to it already');
+  eq('stays on the tote step, unlocked', [S.screen, T.Busy.isActive()], ['SCAN_CONTAINER', false]);
+
+  stubFetch({
+    'inventory/inventory&license_plate_no=': [],
+    'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
+    'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {},
+  });
+  setupGroupPick();
+  await T.onContainerScan('W500'); await tick();
+  eq('empty tote -> picks as normal', n('group-perform', 'POST'), 1);
+
+  stubFetch({ 'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
+              'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {} });
+  setupGroupPick();
+  S.toteContents = { B197: { tote: 'B197', items: [{ sku: 'GUT-FIBRE-1', qty: 5, ship: '#1' }] } };
+  await T.onContainerScan('B197'); await tick();
+  eq('tote already used in THIS job is not re-checked', n('inventory/inventory'), 0);
+  eq('...and picks', n('group-perform', 'POST'), 1);
+
+  stubFetch({ 'inventory/inventory&license_plate_no=': { __status: 500, __body: {} },
+              'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
+              'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {} });
+  setupGroupPick();
+  await T.onContainerScan('B198'); await tick();
+  eq('check fails -> the pick is NOT blocked (fails open)', n('group-perform', 'POST'), 1);
+
+  stubFetch({ 'inventory/inventory&license_plate_no=': () => { invCalls++; return [{ license_plate_no: 'G100', on_hand_quantity: 1 }]; },
+              'job-instruction/perform': { job_instruction: null }, 'change-sequence': {} });
+  setupCluster();
+  invCalls = 0;
+  await T.onContainerScan('R100'); await tick();
+  eq('cluster jobs are not tote-checked', invCalls, 0);
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })().catch((e) => { console.log('HARNESS CRASH: ' + (e && e.stack || e)); process.exit(1); });
