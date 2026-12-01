@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.3.1
+// @version      0.4.0
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -76,7 +76,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.3.1';
+  const VERSION = '0.4.0';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -371,6 +371,7 @@
   };
   const R = {
     logs: {},                  // item code -> { at, rows, promise }
+    locs: {},                  // item code|company -> { at, rows, capped, promise, error } (All locations)
     orders: {},                // inventory id -> { at, rows, error }
     sel: {},                   // shipment header id -> true (ticket selection)
     poolSel: {},               // shipment header id -> true (send-to-pool selection; starts EMPTY - the operator ticks)
@@ -456,6 +457,14 @@
    Every heading and its data start at the left of the column, like Canary7's grids. */
 .msp-tr{display:grid;grid-template-columns:36px 118px 176px 64px 124px 100px 170px;gap:12px;align-items:center;padding:4px 12px 4px 0;min-height:44px;}
 .msp-tr+.msp-tr{border-top:1px solid var(--border);}
+/* All locations table: same look and left alignment as the suspense table, its own columns. */
+.msp-ltr{display:grid;grid-template-columns:128px 56px 64px 72px 76px 76px 80px;gap:12px;align-items:center;padding:4px 12px;min-height:40px;}
+.msp-ltr+.msp-ltr{border-top:1px solid var(--border);}
+.msp-ltr.msp-th{min-height:28px;}
+.msp-ltr .msp-loc small{display:block;font:400 10px var(--font);color:var(--muted);}
+.msp-ltr.msp-here{background:var(--brand-subtle);}
+.msp-ltr.msp-tot{background:var(--subtle);font-weight:600;}
+.msp-td.msp-susp{color:var(--warn-fg);}
 .msp-th{min-height:28px;padding-top:0;padding-bottom:0;background:var(--subtle);font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}
 .msp-th span{white-space:nowrap;}
 .msp-td{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;text-align:left;}
@@ -580,6 +589,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     clear: svg('<path d="M20 6 9 17l-5-5"/>'),
     moves: svg('<path d="M7 7h10l-3-3M17 17H7l3 3"/>'),
     training: svg('<path d="M22 10 12 5 2 10l10 5 10-5Z"/><path d="M6 12v5c3 2 9 2 12 0v-5"/>'),
+    locs: svg('<path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11Z"/><circle cx="12" cy="10" r="2.5"/>'),
     back: svg('<path d="M15 18l-6-6 6-6"/>', 18),
     refresh: svg('<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>', 18),
     sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>', 18),
@@ -869,6 +879,48 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     return S.rows;
   }
 
+  const LOCS_PAGE = 200;
+  /** One inventory record -> a row of the All locations table. Quantities in the record's own unit. */
+  function normLoc(r) {
+    r = r || {};
+    const iuom = r.itemUnitOfMeasure || {};
+    const factor = num(iuom.factor) && num(iuom.factor) > 0 ? num(iuom.factor) : 1;
+    const unit = (iuom.unitOfMeasure && iuom.unitOfMeasure.name) || (factor > 1 ? 'x' + factor : 'Each');
+    const u = (units, base) => (num(units) != null ? num(units) : (num(base) || 0) / factor);
+    return {
+      invId: r.id, locId: r.location_id, locCode: (r.location && r.location.location_code) || '', unit, factor,
+      onHand: u(r.onHandUnits, r.on_hand_quantity), allocated: u(r.allocatedUnits, r.allocated_quantity),
+      suspended: u(r.suspendedUnits, r.suspended_quantity), transit: (num(r.in_transit_quantity) || 0) / factor,
+      status: r.inventory_status || '', lp: r.license_plate_no || '', withUser: !!Number(r.is_with_user),
+      itemCode: r.item ? r.item.item_code : null, companyId: r.item ? r.item.company_id : null
+    };
+  }
+  /** Rows for exactly this item and client, by location. item_code may be a LIKE filter, so match exactly here. */
+  function locRows(body, row) {
+    const list = Array.isArray(body) ? body : (body && Array.isArray(body.data) ? body.data : []);
+    return list.map(normLoc)
+      .filter(l => (l.itemCode == null || String(l.itemCode) === String(row.itemCode)) && (l.companyId == null || String(l.companyId) === String(row.companyId)))
+      .sort((a, b) => String(a.locCode).localeCompare(String(b.locCode), undefined, { numeric: true }));
+  }
+  /** Every Canary7 location holding this item (Inventory Enquiry), cached briefly. */
+  function fetchLocs(row, force) {
+    const key = row.itemCode + '|' + row.companyId;
+    const c = R.locs[key];
+    if (!force && c && c.rows && Date.now() - c.at < LOG_TTL) return Promise.resolve(c.rows);
+    if (!force && c && c.promise) return c.promise;
+    const p = legacyGet('inventory/inventory', { item_code: row.itemCode, company_id: row.companyId,
+      expand: 'item,location,itemUnitOfMeasure.unitOfMeasure,onHandUnits,allocatedUnits,suspendedUnits', 'per-page': LOCS_PAGE, page: 1 })
+      .then(body => {
+        const raw = Array.isArray(body) ? body : (body && Array.isArray(body.data) ? body.data : []);
+        const rows = locRows(raw, row);
+        R.locs[key] = { at: Date.now(), rows, capped: raw.length >= LOCS_PAGE };
+        return rows;
+      })
+      .catch(e => { R.locs[key] = { error: e.message }; throw e; });
+    R.locs[key] = Object.assign({}, c || {}, { promise: p });
+    return p;
+  }
+
   /** The item's inventory log for the last MOVES_DAYS days, cached briefly. */
   function fetchLogs(row, force) {
     const key = row.itemCode + '|' + row.companyId;
@@ -1154,7 +1206,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   // ---------------------------------------------------------------------------
   function banner() { return S.msg ? '<div class="msp-banner ' + S.msg.kind + '" role="alert">' + esc(S.msg.text) + '</div>' : ''; }
 
-  const TITLES = { list: 'Suspense', orders: 'Affected orders', pool: 'Send to pool', bookout: 'Book out', ticket: 'Ticket to client', moves: 'Last movements', training: 'Request training' };
+  const TITLES = { list: 'Suspense', orders: 'Affected orders', pool: 'Send to pool', locs: 'All locations', bookout: 'Book out', ticket: 'Ticket to client', moves: 'Last movements', training: 'Request training' };
 
   function render() {
     const root = document.getElementById('msp-root');
@@ -1183,6 +1235,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     if (!S.row) { S.screen = 'list'; return renderList(b); }
     if (S.screen === 'orders') return renderOrders(b);
     if (S.screen === 'pool') return renderPool(b);
+    if (S.screen === 'locs') return renderLocs(b);
     if (S.screen === 'bookout') return renderBookout(b);
     if (S.screen === 'ticket') return renderTicket(b);
     if (S.screen === 'moves') return renderMoves(b);
@@ -1347,6 +1400,42 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     b.innerHTML = h;
   }
 
+  /** See all locations: every Canary7 location holding this item, like Inventory Enquiry. */
+  function renderLocs(b) {
+    const row = S.row, key = row.itemCode + '|' + row.companyId, c = R.locs[key];
+    let h = banner() + recordCard(row);
+    if (!c || (!c.rows && !c.error)) {
+      if (!c) fetchLocs(row).then(render).catch(render);
+      h += '<div class="msp-empty">Loading every location for ' + esc(row.itemCode) + '...</div>';
+    } else if (c.error) h += '<div class="msp-banner err">Could not read the locations: ' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadLocs">Try again</button>';
+    else if (!c.rows.length) h += '<div class="msp-empty">Canary7 has no inventory records for ' + esc(row.itemCode) + '.</div>';
+    else {
+      const n = (v) => esc(Number.isInteger(v) ? v : Math.round(v * 100) / 100);
+      const sum = (k) => c.rows.reduce((s, l) => s + (l[k] || 0) * l.factor, 0);
+      h += '<div class="msp-label">' + c.rows.length + ' location' + (c.rows.length > 1 ? 's' : '') + ' in Canary7</div>' +
+        '<div class="msp-tscroll"><div class="msp-table" role="table" aria-label="All locations for ' + esc(row.itemCode) + '">' +
+        '<div class="msp-ltr msp-th" role="row"><span>Location</span><span>Unit</span><span>On Hand</span><span>Allocated</span><span>Suspended</span><span>In Transit</span><span>Status</span></div>' +
+        c.rows.map(l => {
+          const here = String(l.invId) === String(row.invId) || l.locCode.toUpperCase() === row.locCode.toUpperCase();
+          return '<div class="msp-ltr' + (here ? ' msp-here' : '') + '" role="row">' +
+            '<span class="msp-td msp-loc">' + esc(l.locCode || '-') + (l.lp ? '<small>LP ' + esc(l.lp) + '</small>' : '') + '</span>' +
+            '<span class="msp-td">' + esc(l.unit) + '</span>' +
+            '<span class="msp-td msp-num">' + n(l.onHand) + '</span>' +
+            '<span class="msp-td msp-num">' + n(l.allocated) + '</span>' +
+            '<span class="msp-td msp-num' + (l.suspended ? ' msp-susp' : '') + '">' + n(l.suspended) + '</span>' +
+            '<span class="msp-td msp-num">' + n(l.transit) + '</span>' +
+            '<span class="msp-td">' + esc(l.withUser ? 'with user' : l.status) + '</span></div>';
+        }).join('') +
+        '<div class="msp-ltr msp-tot" role="row"><span class="msp-td">Total (EA)</span><span></span>' +
+        '<span class="msp-td msp-num">' + n(sum('onHand')) + '</span><span class="msp-td msp-num">' + n(sum('allocated')) + '</span>' +
+        '<span class="msp-td msp-num">' + n(sum('suspended')) + '</span><span class="msp-td msp-num">' + n(sum('transit')) + '</span><span></span></div>' +
+        '</div></div>' +
+        '<div class="msp-hint">Swipe sideways for more columns. Quantities are in each record\'s unit; the total is in EA. ' + esc(row.locCode) + ' is highlighted.' +
+        (c.capped ? ' Showing the first ' + LOCS_PAGE + ' records - see Inventory Enquiry for the rest.' : '') + '</div>';
+    }
+    b.innerHTML = h;
+  }
+
   function renderTraining(b) {
     const row = S.row;
     const who = row.suspendedBy && row.suspendedBy !== '?' ? row.suspendedBy : null;
@@ -1397,6 +1486,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     { act: 'openBookout', icon: 'bookout', label: 'Book out inventory', sub: 'Enter a quantity, the rest is filled in' },
     { act: 'openTicket', icon: 'ticket', label: 'Send ticket to client', sub: 'Insufficient stock moved to back order' },
     { act: 'askClear', icon: 'clear', label: 'Clear suspense', sub: 'The stock is there - make it available' },
+    { act: 'openLocs', icon: 'locs', label: 'See all locations', sub: 'Every Canary7 location holding this item, with its stock' },
     { act: 'openMoves', icon: 'moves', label: 'Last movements', sub: 'Transfer, adjustment, check in, replen - ' + MOVES_DAYS + ' days' },
     { act: 'openTraining', icon: 'training', label: 'Request user training', sub: 'False short pick, to Slack' }
   ];
@@ -1467,7 +1557,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (act === 'refresh') {
         S.msg = null;
         if (S.screen === 'list') { S.listAt = 0; render(); return loadList(true).then(render); }
-        if (S.row) { delete R.orders[S.row.invId]; delete R.logs[S.row.itemCode + '|' + S.row.companyId]; }
+        if (S.row) { delete R.orders[S.row.invId]; delete R.logs[S.row.itemCode + '|' + S.row.companyId]; delete R.locs[S.row.itemCode + '|' + S.row.companyId]; }
         return render();
       }
       if (act === 'back') return backToList();
@@ -1487,6 +1577,8 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
         loadOrders(row).then(rows => { if (!Object.keys(R.sel).length) (rows || []).forEach(o => { R.sel[o.id] = true; }); render(); });
         return;
       }
+      if (act === 'openLocs') { const r0 = rowById(el.dataset.id); if (r0) delete R.locs[r0.itemCode + '|' + r0.companyId]; return openSub('locs', el.dataset.id); }
+      if (act === 'reloadLocs') { delete R.locs[S.row.itemCode + '|' + S.row.companyId]; return render(); }
       if (act === 'openMoves') { R.moveFilter = 'all'; return openSub('moves', el.dataset.id); }
       if (act === 'openTraining') return openSub('training', el.dataset.id);
       if (act === 'askClear') { const row = rowById(el.dataset.id); if (!row) return; S.row = row; S.menu = null; S.sheet = { kind: 'confirmClear' }; return render(); }
@@ -1603,7 +1695,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, toggleTheme, render, renderBody, renderDock, paintBadge, refreshBadge,
     toMs, fmtAge, ageClass, normRow, sortRows, findSuspender, classifyMove, movementRows, logWindow,
     bookoutDecision, defaultBookoutUnits, bookoutBody, normOrder, trainingPayload, ticketPayload,
-    loadList, loadOrders, fetchLogs, readRecord, clearSuspense, sendToPool, bookOut, doResolve, doClear, doPool, doHold, doTraining,
+    loadList, loadOrders, fetchLogs, fetchLocs, normLoc, locRows, readRecord, clearSuspense, sendToPool, bookOut, doResolve, doClear, doPool, doHold, doTraining,
     CONFIG: { BOOKOUT_ADJUSTMENT_TYPE_ID, BOOKOUT_REASON_CODE, BOOKOUT_CLEARS_SUSPENSE_FIRST, CLEAR_SUSPENSE_PARAMS, SUSPENSE_TX: String(SUSPENSE_TX), MOVES_DAYS, PROXY }
   };
 

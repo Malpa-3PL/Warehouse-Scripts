@@ -447,6 +447,36 @@ const LOG_ROWS = [
   ok('ticket + "also book out" shows the comment field too', /id="msp-bo-comment"/.test(sandbox.document.getElementById('msp-body').innerHTML));
   T.R.alsoBookout = false; T.R.bookComment = '';
 
+  console.log('\n6c. See all locations');
+  // Shape of a real Inventory Enquiry record (legacy inventory/inventory with expand, 1 Dec 2026).
+  const encRec = (id, loc, item, extra) => Object.assign({ id, location_id: id + 1, on_hand_quantity: 12, allocated_quantity: 0, suspended_quantity: 0, in_transit_quantity: 0,
+    inventory_status: 'available', license_plate_no: null, is_with_user: 0, item: { item_code: item, company_id: 46 },
+    itemUnitOfMeasure: { factor: 6, unitOfMeasure: { name: 'Carton' } }, location: { location_code: loc }, onHandUnits: 2, allocatedUnits: 0, suspendedUnits: 0 }, extra || {});
+  stubFetch({ 'inventory/inventory': [
+    encRec(21, 'B2-B01-S11', 'SKU-ONE', { in_transit_quantity: 6 }),
+    encRec(11, 'A1-B01-S11', 'SKU-ONE', { suspended_quantity: 6, suspendedUnits: 1 }),
+    encRec(31, 'USER-0465-0Training6', 'SKU-ONE', { is_with_user: 1, license_plate_no: 'R166' }),
+    encRec(41, 'C1-B01-S11', 'SKU-ONE-XL')] });             // a LIKE match for another SKU - must be dropped
+  delete T.R.locs[row.itemCode + '|' + row.companyId];
+  const locs = await T.fetchLocs(row);
+  const lc = calls.find(c => c.url.includes('inventory/inventory'));
+  ok('reads Inventory Enquiry for the item + client with units expanded', /r=inventory\/inventory&item_code=SKU-ONE&company_id=46&expand=item%2Clocation%2CitemUnitOfMeasure\.unitOfMeasure%2ConHandUnits/.test(lc.url));
+  eq('only exact item matches, sorted by location', locs.map(l => l.locCode), ['A1-B01-S11', 'B2-B01-S11', 'USER-0465-0Training6']);
+  eq('quantities in the record unit (12 EA / 6 = 2 Carton; 6 EA in transit = 1)', [locs[1].onHand, locs[1].unit, locs[1].transit], [2, 'Carton', 1]);
+  T.S.row = row; T.S.screen = 'locs'; T.renderBody();
+  const locH = sandbox.document.getElementById('msp-body').innerHTML;
+  ok('full headings, in order', /<span>Location<\/span><span>Unit<\/span><span>On Hand<\/span><span>Allocated<\/span><span>Suspended<\/span><span>In Transit<\/span><span>Status<\/span>/.test(locH));
+  ok('this record\'s location highlighted', /msp-ltr msp-here" role="row"><span class="msp-td msp-loc">A1-B01-S11/.test(locH));
+  ok('suspended quantity flagged, licence plate and user stock shown', /msp-susp">1</.test(locH) && /LP R166/.test(locH) && />with user</.test(locH));
+  ok('total row in EA (36 on hand, 6 suspended, 6 in transit)', /Total \(EA\)<\/span><span><\/span><span class="msp-td msp-num">36<\/span><span class="msp-td msp-num">0<\/span><span class="msp-td msp-num">6<\/span><span class="msp-td msp-num">6</.test(locH));
+  ok('scrolls sideways like the main table', /<div class="msp-tscroll"><div class="msp-table"[^>]*>.*msp-ltr msp-th/.test(locH));
+  {
+    const root = sandbox.document.getElementById('msp-root');
+    T.S.menu = String(row.invId); T.renderOverlay ? T.renderOverlay() : T.render();
+    ok('row menu offers "See all locations"', /See all locations/.test(sandbox.document.getElementById('msp-overlay').innerHTML));
+    T.S.menu = null;
+  }
+
   console.log('\n7b. Send orders back to pool screen');
   T.R.orders[row.invId] = { at: Date.now(), rows: [
     T.normOrder({ shipment_header_id: 900, shipment_number: 'S100', company_id: 46, leading_status_id: 3, kind: 'allocated', shipment_detail_ids: '7001' }),
