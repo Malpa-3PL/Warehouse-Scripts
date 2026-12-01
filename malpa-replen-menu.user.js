@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.7.2
+// @version      1.7.3
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -74,7 +74,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.7.2';
+  const VERSION = '1.7.3';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -307,17 +307,37 @@
     return { done, skipped };
   }
 
-  /** A job-list read -> my queue: open, not handled here, not someone else's. */
+  /**
+   * A job-list read -> my queue: open, not handled here, not someone else's.
+   * Canary7 allocates, not us: get-replenishment-jobs is already scoped to the
+   * logged-in user (free jobs + jobs assigned to them), exactly what C7's own screen
+   * works from. So an assigned job in the list is mine. The only one dropped is a job
+   * we can positively see is held by another user id (a safety net, never a gate).
+   */
   function queueFrom(rows, history, myUserId) {
     const h = handledIds(history);
     return (Array.isArray(rows) ? rows : []).map(normJob).filter(j => {
       const id = String(j.jiId);
       if (j.statusId === 3 || h.done[id]) return false;
-      const mine = ownedBy(j, myUserId);
-      if (j.assignedTo != null && !mine) return false;   // someone else's (or I can't tell whose): never offered
-      if (h.skipped[id] && !mine) return false;
+      if (heldByOther(j, myUserId)) return false;
+      if (h.skipped[id] && !ownedBy(j, myUserId)) return false;   // a skipped job comes back only if positively assigned back to me
       return true;
     });
+  }
+
+  /** Assigned to a user id that is known not to be me. Unknown me -> never "other". */
+  function heldByOther(j, myUserId) {
+    return !!j && j.assignedTo != null && myUserId != null && String(j.assignedTo) !== String(myUserId);
+  }
+
+  /** Canary7 has allocated this job (it is in my list with an owner) and it is not visibly someone else's. */
+  function allocatedToMe(j, myUserId) {
+    return !!j && j.assignedTo != null && !heldByOther(j, myUserId);
+  }
+
+  /** Jobs in the list positively held by someone else (shown on the card, never offered). */
+  function heldCount(rows, myUserId) {
+    return (Array.isArray(rows) ? rows : []).map(normJob).filter(j => j.statusId !== 3 && heldByOther(j, myUserId)).length;
   }
 
   /** Is the job on screen still mine to do? 'ok' | 'done' | 'gone' (not in my list) | 'taken'. */
@@ -326,14 +346,15 @@
     if (!row) return 'gone';
     const n = normJob(row);
     if (n.statusId === 3) return 'done';
-    if (n.assignedTo != null && !ownedBy(n, myUserId) && (myUserId != null || !j.claimed)) return 'taken';
+    if (heldByOther(n, myUserId)) return 'taken';
     return 'ok';
   }
 
   /**
-   * One job, one operator - the way Canary7's own screen works. A job can be worked
-   * only once a fresh read from Canary7 shows it assigned to me (job.user_id). A free
-   * job is claimed first and then read back; a job held by anyone else never shows.
+   * One job, one operator - the way Canary7's own screen works. A free job (no
+   * job.user_id) is claimed with assign-replenishment-job and read back; a job the
+   * list already shows with an owner was allocated by Canary7 and is worked as is.
+   * ownedBy is the strict check (my id known and equal) - used only for skipped jobs.
    */
   function ownedBy(j, myUserId) {
     return myUserId != null && j && j.assignedTo != null && String(j.assignedTo) === String(myUserId);
@@ -1102,7 +1123,7 @@
   async function doSync() {
     const p = S.profile;
     if (!p || (S.screen !== 'job' && S.screen !== 'done')) return;
-    if (R.myUserId == null) { try { await loadUsers(); } catch (_) {} }
+    if (R.myUserId == null) loadUsers();   // names + a safety net only; never wait on it
     let rows;
     try { rows = await fetchJobs(p.id, true); } catch (_) { return; }   // offline: keep the queue we have
     if (S.profile !== p) return;
@@ -1143,7 +1164,7 @@
     if (n && R.myUserId == null && j.claimed && n.assignedTo != null) R.myUserId = n.assignedTo;
     if (n) j.assignedTo = n.assignedTo;
     const wasOwned = !!j.owned;
-    j.owned = !!n && ownedBy(n, R.myUserId);
+    j.owned = !!n && allocatedToMe(n, R.myUserId);
     const next = [j].concat(fresh.filter(x => String(x.jiId) !== String(j.jiId)));
     const changed = queueSig(next) !== queueSig(S.jobs.slice(S.idx)) || wasOwned !== j.owned;
     S.jobs = next; S.idx = 0;
@@ -1314,7 +1335,7 @@
       const lr = live && live.find(r => r && String(r.id) === String(entry.jiId));
       if (lr) {
         const n = normJob(lr);
-        const other = n.assignedTo != null && !ownedBy(n, R.myUserId) && R.myUserId != null;
+        const other = heldByOther(n, R.myUserId);
         if (n.statusId === 3 || other) {
           const who = other ? (R.userNames[String(n.assignedTo)] || 'someone else') : null;
           entry.status = 'failed'; entry.blocked = true;
@@ -1447,8 +1468,10 @@
   function profileCounts(p) {
     const t = S.teamProgress && S.teamProgress[String(p.id)];
     const c = R.jobCache[p.id];
-    const mine = c && c.rows ? c.rows.filter(r => Number(r.status_id) !== 3).length : null;
-    return { team: t || null, mine };
+    // Same filter as the queue, so the card never promises jobs the profile won't show.
+    const mine = c && c.rows ? queueFrom(c.rows, R.history, R.myUserId).length : null;
+    const held = c && c.rows ? heldCount(c.rows, R.myUserId) : 0;
+    return { team: t || null, mine, held };
   }
 
   function render() {
@@ -1479,7 +1502,8 @@
         const v = c.team ? pct(c.team.done, c.team.open) : null;
         return '<button class="mrp-profile" data-act="profile" data-id="' + esc(p.id) + '">' +
           '<div class="mrp-row1"><div><div class="mrp-pname">' + esc(p.name) + '</div><div class="mrp-pjt">' +
-          (c.mine == null ? 'Checking your jobs...' : c.mine ? c.mine + ' ' + (c.mine === 1 ? 'job' : 'jobs') + ' for you' : 'No jobs for you') + '</div></div>' +
+          (c.mine == null ? 'Checking your jobs...' : c.mine ? c.mine + ' ' + (c.mine === 1 ? 'job' : 'jobs') + ' for you' : 'No jobs for you') +
+          (c.held ? ' &middot; ' + c.held + ' held by others' : '') + '</div></div>' +
           (v != null ? '<div class="mrp-ppct">' + v + '%</div>' : '') + '</div>' +
           (v != null ? '<div class="mrp-barline" role="progressbar" aria-valuenow="' + v + '" aria-valuemin="0" aria-valuemax="100"><i style="width:' + v + '%"></i></div>' +
             '<div class="mrp-meta"><span><b>' + c.team.done + '</b> done today</span><span><b>' + c.team.open + '</b> open</span></div>' : '') +
@@ -1889,7 +1913,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, refreshStock, ownedBy, newerVersion, checkForUpdate, readJobsNow, claimCurrent, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, refreshStock, ownedBy, newerVersion, checkForUpdate, readJobsNow, claimCurrent, queueFrom, heldByOther, allocatedToMe, heldCount, profileCounts, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
     historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 
