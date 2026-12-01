@@ -933,6 +933,38 @@ const USERS = [
   ok('newer copy published: one-tap update banner', /9\.9\.9 is out/.test(shown) && /raw\.githubusercontent\.com\/Malpa-3PL/.test(shown), shown.slice(0, 200));
   T.R.newVersion = null; delete sandbox.GM_xmlhttpRequest;
 
+  console.log('\n31. From and to quantities stay current while a job is on screen');
+  let fromOh = 48, toQty = 11, invFail = false, invCalls = 0;
+  const inv31 = (u) => {
+    invCalls++;
+    if (invFail) return { __status: 500, body: { message: 'down' } };
+    if (u.includes('item_code=')) return [{ id: 7001, location_id: 56793, on_hand_quantity: fromOh }];
+    return [{ id: 8801, location_id: 60001, item_id: 1, on_hand_quantity: toQty, item: { item_code: 'HB-BOT-750B', description: 'Bottle' } }];
+  };
+  stubFetch({ 'get-replenishment-jobs': () => [row(Object.assign({}, R1o, { user: 500 })), ROW3], 'assign-replenishment-job': {},
+    'inventory/inventory': inv31, 'configuration/user': USERS, 'execute-replenishment-job': {} });
+  T.R.history = []; T.R.jobCache = {}; T.R.stock = {}; T.R.live = {}; T.R.myUserId = 500; T.S.msg = null;
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(12);
+  T.open(); await flush(8);
+  const body31 = () => sandbox.document.getElementById('mrp-body').innerHTML;
+  ok('job opens with the quantities of the moment', T.S.cur.jiId === 9001 && />48 EA</.test(body31()) && /1 SKU, 11 EA/.test(body31()), body31().slice(0, 300));
+  fromOh = 36; toQty = 7;   // a picker takes 4 from the to-bin, someone moves 12 out of the from-bin
+  T.refreshStock(); await flush(8);
+  ok('30s refresh re-reads both: from and to now current', />36 EA</.test(body31()) && /1 SKU, 7 EA/.test(body31()), body31().slice(0, 300));
+  ok('re-read is not served from the 30s cache', invCalls >= 4);
+  toQty = 5;
+  sandbox.document.visibilityState = 'visible';
+  (sandbox.document._docListeners.visibilitychange || []).forEach((f) => f({})); await flush(8);
+  ok('coming back to the screen re-reads too', /1 SKU, 5 EA/.test(body31()), body31().slice(0, 300));
+  invFail = true;
+  T.refreshStock(); await flush(8);
+  ok('a failed re-read keeps the last good figures (no "could not load")', /1 SKU, 5 EA/.test(body31()) && />36 EA</.test(body31()));
+  invFail = false;
+  T.handleScan('93104512');
+  const stageBefore = T.S.stage, unitsBefore = T.S.units;
+  toQty = 4; T.refreshStock(); await flush(8);
+  eq('a refresh mid-job leaves the step and entered units alone', [T.S.stage, T.S.units], [stageBefore, unitsBefore]);
+
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
 })();
