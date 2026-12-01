@@ -217,7 +217,8 @@ const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((
 
 /** Stub the network. Route by URL fragment; a value of { __status, body } returns an error response. */
 const calls = [];
-function stubFetch(routes) {
+function stubFetch(routes, keepOwners) {
+  if (!keepOwners) owners = {};   // a new stub is a fresh Canary7 unless told otherwise
   sandbox.fetch = (url) => {
     calls.push(url);
     let payload = [], status = 200;
@@ -228,9 +229,21 @@ function stubFetch(routes) {
         break;
       }
     }
+    // Canary7 keeps job ownership: a successful assign makes the job mine (user 500),
+    // unassign frees it, and every later list read shows that owner.
+    const jid = (url.match(/[&?]job_id=([^&]*)/) || [])[1];
+    if (status < 400 && jid && url.includes('assign-replenishment-job')) owners[jid] = ME;
+    if (status < 400 && jid && url.includes('job/job/unassign-job')) owners[jid] = null;
+    if (status < 400 && jid && url.includes('job/job/assign-job')) owners[jid] = Number(param(url, 'user_id'));
+    if (url.includes('get-replenishment-jobs') && Array.isArray(payload)) {
+      payload = payload.map((r) => (r && r.job && r.job.user_id == null && String(r.job_id) in owners   // a fixture's own owner is Canary7's truth
+        ? Object.assign({}, r, { job: Object.assign({}, r.job, { user_id: owners[String(r.job_id)] }) }) : r));
+    }
     return Promise.resolve({ ok: status < 400, status, text: () => Promise.resolve(JSON.stringify(payload)) });
   };
 }
+const ME = 500;
+let owners = {};   // job_id -> user id, as assigned during the test (reset with owners = {})
 const called = (frag) => calls.filter((u) => u.includes(frag));
 const param = (url, k) => { const m = new RegExp('[&?]' + k + '=([^&]*)').exec(url); return m ? decodeURIComponent(m[1]) : undefined; };
 
@@ -704,7 +717,7 @@ const USERS = [
   // pure rules
   const mixed = [ROW1, ROW2, row(Object.assign({}, R3, { status: 3 })), row(Object.assign({}, R3, { ji: 9004, job: 504, user: 291 }))];
   eq('queue: drops closed, saved-here and someone else\'s', ids(T.queueFrom(mixed, [{ jiId: 9001, status: 'saved' }], 500)), [9002]);
-  eq('queue: my id unknown -> cannot tell whose, keeps assigned jobs', ids(T.queueFrom(mixed, [], null)), [9001, 9002, 9004]);
+  eq('queue: my id unknown -> only free jobs, never an assigned one', ids(T.queueFrom(mixed, [], null)), [9001]);
   eq('queue: saving, unknown and failed all count as handled (the stock was moved)',
     ids(T.queueFrom([ROW1, ROW2, ROW3], [{ jiId: 9001, status: 'unknown' }, { jiId: 9002, status: 'failed' }], 500)), [9003]);
   eq('queue: a skip whose unassign failed is still a skip, not a save',
@@ -716,7 +729,8 @@ const USERS = [
   eq('verdict done', T.jobVerdict(jv, [row(Object.assign({}, R1, { status: 3 }))], 500), 'done');
   eq('verdict gone', T.jobVerdict(jv, [ROW3], 500), 'gone');
   eq('verdict taken', T.jobVerdict(jv, [row(Object.assign({}, R1, { user: 291 }))], 500), 'taken');
-  eq('verdict: my id unknown -> not called taken', T.jobVerdict(jv, [row(Object.assign({}, R1, { user: 291 }))], null), 'ok');
+  eq('verdict: my id unknown and not claimed by me -> taken', T.jobVerdict(jv, [row(Object.assign({}, R1, { user: 291 }))], null), 'taken');
+  eq('verdict: my id unknown but I just claimed it -> ok (that owner is me)', T.jobVerdict(Object.assign({}, jv, { claimed: true }), [row(Object.assign({}, R1, { user: 291 }))], null), 'ok');
 
   // a list read waits for saves in flight
   let liveList = [ROW1];
@@ -769,13 +783,13 @@ const USERS = [
   liveList = [];
   T.R.jobCache = {}; T.selectProfile(T.S.profile); await flush();
   eq('nothing left: done screen', T.S.screen, 'done');
-  liveList = [ROW3];
+  liveList = [ROW3]; owners = {};   // 9003 freed again in Canary7
   const a0 = called('assign-replenishment-job').length;
   await T.syncQueue(); await flush();
   eq('new job arrives: starts it and claims it', [T.S.screen, T.S.cur && T.S.cur.jiId, called('assign-replenishment-job').length - a0], ['job', 9003, 1]);
 
   // never claim a job someone else took after my list was read
-  T.R.history = []; liveList = [row(Object.assign({}, R1, { user: 291 })), ROW3];
+  T.R.history = []; owners = {}; liveList = [row(Object.assign({}, R1, { user: 291 })), ROW3];
   T.R.jobCache = { 7: { at: Date.now(), rows: [ROW1, ROW3] } };   // prefetched before Douglas took 9001
   const c0 = called('assign-replenishment-job').slice();
   T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
@@ -832,6 +846,92 @@ const USERS = [
   T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush();
   T.handleScan('93104512'); T.S.units = '3'; T.confirmUnits(); T.handleScan('47'); await flush(12);
   eq('refusal: one send only', execN, 1);
+
+  console.log('\n30. One job, one operator: workable only once Canary7 shows it as mine');
+  const R1o = { ji: 9001, job: 501, item: 'HB-BOT-750B', bc: '93104512', base: 36, factor: 12, uom: 'CTN', inv: 7001, oh: 48,
+    from: 'A17-B11-S31', fromId: 56793, to: 'A3-B02-S11', toId: 60001, cd: '47' };
+  const base30 = { 'assign-replenishment-job': {}, 'execute-replenishment-job': {}, 'inventory/inventory': [], 'configuration/user': USERS, 'job/job/unassign-job': {} };
+  let list30 = [ROW1, ROW3];
+  stubFetch(Object.assign({ 'get-replenishment-jobs': () => list30 }, base30));
+  T.R.history = []; T.R.jobCache = {}; T.R.chain = Promise.resolve(); T.R.myUserId = 500; T.S.msg = null;
+
+  // free job: claimed, read back, only then workable
+  T.R.jobCache = { 7: { at: Date.now(), rows: [ROW1, ROW3] } };
+  const realFetch = sandbox.fetch; let releaseClaim;
+  const claimGate = new Promise((r) => { releaseClaim = r; });
+  sandbox.fetch = (u) => (u.includes('assign-replenishment-job') ? claimGate.then(() => realFetch(u)) : realFetch(u));
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7));
+  await flush(8);
+  ok('before Canary7 confirms: card says it is checking', T.S.cur && T.S.cur.owned === false && /Checking this job is yours/.test(sandbox.document.getElementById('mrp-body').innerHTML));
+  T.handleScan('93104512');
+  eq('a scan before it is confirmed is refused', [T.S.stage, !!(T.S.msg && T.S.msg.checking)], ['item', true]);
+  releaseClaim(); await flush(12); sandbox.fetch = realFetch;
+  eq('claimed, read back as mine: workable', [T.S.cur.jiId, T.S.cur.owned, owners['501']], [9001, true, 500]);
+  ok('the checking message clears once confirmed', !(T.S.msg && T.S.msg.checking));
+  T.handleScan('93104512');
+  eq('now the scan is accepted', T.S.stage, 'units');
+
+  // two handhelds race for the same free job: my assign "succeeds" but Canary7 shows Douglas holds it
+  T.R.history = []; owners = {};
+  let douglasWon = false;
+  stubFetch(Object.assign({}, base30, { 'get-replenishment-jobs': () => (douglasWon ? [row(Object.assign({}, R1o, { user: 291 })), ROW3] : list30),
+    'assign-replenishment-job': (u) => { if (param(u, 'job_id') === '501') douglasWon = true; return {}; } }));
+  T.R.jobCache = {}; T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(14);
+  ok('lost the race: told Douglas has it, moved on, never workable on 9001',
+    T.S.cur.jiId === 9003 && T.S.cur.owned === true && T.R.history.every((h) => h.jiId !== 9001), T.S.cur.jiId + ' ' + (T.S.msg && T.S.msg.text));
+
+  // Canary7 refuses the claim every time: the operator is told, and cannot work it
+  owners = {};
+  stubFetch(Object.assign({}, base30, { 'get-replenishment-jobs': () => [ROW1],
+    'assign-replenishment-job': { __status: 500, body: { message: 'Job is locked', code: 1999 } } }));
+  const as0 = called('assign-replenishment-job').length;
+  T.R.jobCache = {}; T.S.msg = null; T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(16);
+  await T.syncQueue(); await flush(8);
+  ok('claim refused: not workable, operator told to skip or ask', T.S.cur.owned === false && /would not give you this job/.test(T.S.msg && T.S.msg.text), JSON.stringify([T.S.screen, T.S.cur && T.S.cur.jiId, T.S.cur && T.S.cur.owned, T.S.cur && T.S.cur.claimTries, T.S.msg, called('assign-replenishment-job').filter((u) => param(u, 'job_id') === '501').length]));
+  eq('two claim attempts, not a loop', called('assign-replenishment-job').length - as0, 2);
+
+  // a job assigned to someone else is never offered at all
+  owners = {};
+  stubFetch(Object.assign({ 'get-replenishment-jobs': () => [row(Object.assign({}, R1o, { user: 291 })), ROW3] }, base30));
+  T.R.jobCache = {}; T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(12);
+  eq("Douglas's job never appears in my queue", T.S.jobs.map((j) => j.jiId), [9003]);
+
+  // given to Douglas after I scanned it but before my save went: the save is not sent
+  owners = {}; let held = 500; let execs = 0;
+  stubFetch(Object.assign({}, base30, { 'get-replenishment-jobs': () => [row(Object.assign({}, R1o, { user: held })), ROW3],
+    'execute-replenishment-job': () => { execs++; return {}; } }));
+  T.R.history = []; T.R.jobCache = {}; T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(12);
+  eq('on 9001, mine', [T.S.cur.jiId, T.S.cur.owned], [9001, true]);
+  T.handleScan('93104512'); T.S.units = '3'; T.confirmUnits();
+  held = 291;   // supervisor reassigns while the operator walks
+  T.handleScan('47'); await flush(14);
+  const blk = T.R.history.find((h) => h.jiId === 9001);
+  eq('save not sent to Canary7', execs, 0);
+  ok('History says who has it and that the stock is not booked', blk.status === 'failed' && /gave this job to Douglas Ferreira/.test(blk.error), blk.error);
+
+  // closed by someone else before my save: not sent
+  owners = {}; let st = 1; execs = 0;
+  stubFetch(Object.assign({}, base30, { 'get-replenishment-jobs': () => [row(Object.assign({}, R1o, { user: 500, status: st })), ROW3],
+    'execute-replenishment-job': () => { execs++; return {}; } }));
+  T.R.history = []; T.R.jobCache = {}; T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(12);
+  T.handleScan('93104512'); T.S.units = '3'; T.confirmUnits(); st = 3; T.handleScan('47'); await flush(14);
+  ok('job already closed: save not sent, History says so', execs === 0 && /already done in Canary7/.test(T.R.history.find((h) => h.jiId === 9001).error));
+
+  // user list down: my id is learnt from my own claim, then the job is workable
+  owners = {};
+  stubFetch(Object.assign({ 'get-replenishment-jobs': () => [ROW1] }, base30, { 'configuration/user': { __status: 500, body: { message: 'down' } } }));
+  T.R.myUserId = null; T.R.users = null; T.R.history = []; T.R.jobCache = {};
+  T.selectProfile(T.S.profiles.find((p) => p.id === 7)); await flush(16);
+  eq('user list down: id learnt from the claim, job workable', [T.R.myUserId, T.S.cur && T.S.cur.owned], [500, true]);
+  T.R.myUserId = 500;
+
+  // update banner
+  eq('version compare', [T.newerVersion('1.7.1', '1.7.0'), T.newerVersion('1.7.0', '1.7.0'), T.newerVersion('1.6.9', '1.7.0'), T.newerVersion('1.10.0', '1.9.9')], [true, false, false, true]);
+  sandbox.GM_xmlhttpRequest = (o) => setImmediate(() => o.onload({ status: 200, responseText: '// ==UserScript==\n// @version      9.9.9\n' }));
+  T.checkForUpdate(); await flush();
+  const shown = sandbox.document.getElementById('mrp-dock').innerHTML + sandbox.document.getElementById('mrp-body').innerHTML;
+  ok('newer copy published: one-tap update banner', /9\.9\.9 is out/.test(shown) && /raw\.githubusercontent\.com\/Malpa-3PL/.test(shown), shown.slice(0, 200));
+  T.R.newVersion = null; delete sandbox.GM_xmlhttpRequest;
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
