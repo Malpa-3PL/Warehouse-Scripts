@@ -149,9 +149,12 @@ scan tote ─▶ onContainerScan()
   ├─ cluster + tote on the cart for ANOTHER order's position → wrongClusterPosition():
   │     back to the item step, item must be re-scanned (4.19.0). Same order at two
   │     positions → showMultiToteModal()
-  ├─ SIBP/MIBP + tote not yet used in this job → toteHasOtherStock() reads
-  │     inventory/inventory&license_plate_no= ; stock found → "Please use another
-  │     tote, this tote has items attached to it already" (fails open on error)
+  ├─ SIBP/MIBP + tote not yet used in this job → toteHasOtherStock() (4.19.1):
+  │     job/job&container_number= (newest 20) → drop jobs for this job's own orders
+  │     → job/job-instruction&job_id= for up to 8; an OPEN (status 1/2) packing
+  │     instruction on this tote for another order → "Please use another tote,
+  │     this tote has items attached to it already" (fails open on error).
+  │     NB container_number is ignored as a filter on job/job-instruction.
   ├─ cluster + Canary7 1022 (tote holds another order) → wrongClusterPosition()
   ├─ performPick() or groupPerform()   [retries once after 800ms on non-401 error]
   ├─ changeSequence()  [fire-and-forget, NOT on the final pick]

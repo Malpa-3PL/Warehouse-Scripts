@@ -914,51 +914,66 @@ const tick = async (k = 6) => { for (let i = 0; i < k; i++) await flush(); };
   eq('Canary7 refuses the cluster tote (1022) -> item step', S.screen, 'PICK_ITEM');
   ok('...and says so', /O048 has another order in it/.test(T.R.scanFb.textContent));
 
-  console.log('\n18. 4.19.0 - SIBP/MIBP: a tote with stock already in it is refused');
-  let invCalls = 0;
-  stubFetch({
-    'inventory/inventory&license_plate_no=B197': () => { invCalls++; return [{ id: 1, license_plate_no: 'B197', on_hand_quantity: 2, allocated_quantity: 2 }]; },
-    'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
-    'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {},
-  });
+  console.log('\n18. 4.19.1 - SIBP/MIBP: a tote attached to ANOTHER in-progress job is refused');
+  // Shapes confirmed live 1 Dec 2026: job/job&container_number=O048 -> packing
+  // job 2117382, job_no B-88456; its instruction open (status 1) on O048.
+  const GP = { 'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
+               'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {} };
+  const jobsOn = (list) => ({ 'job/job&container_number=': list });
+  const instrOf = (map) => ({ 'job/job-instruction&job_id=': (url) => map[/job_id=(\d+)/.exec(url)[1]] || [] });
+
+  stubFetch(Object.assign({}, GP, jobsOn([{ id: 2117382, job_no: 'B-88456', job_type_id: 126 }, { id: 1606242, job_no: '52308', job_type_id: 126 }]),
+    instrOf({ 2117382: [{ id: 3489493, job_id: 2117382, status_id: 1, reference_number: 'B-88456', container_number: 'B300' }],
+              1606242: [{ id: 1, job_id: 1606242, status_id: 4, reference_number: '52308', container_number: 'B300' }] })));
   setupGroupPick();
-  await T.onContainerScan('B197'); await tick();
-  eq('tote checked in Canary7', invCalls, 1);
-  eq('no group-perform into a tote that already holds stock', n('group-perform', 'POST'), 0);
+  await T.onContainerScan('B300'); await tick();
+  ok('asked Canary7 which jobs the tote is on, newest first',
+     calls.some(c => c.url.includes('job/job&container_number=B300') && c.url.includes('sort=-id')));
+  eq('no group-perform into a tote on another open job', n('group-perform', 'POST'), 0);
   ok('says "Please use another tote, this tote has items attached to it already"',
      T.R.scanFb.textContent === 'Please use another tote, this tote has items attached to it already');
   eq('stays on the tote step, unlocked', [S.screen, T.Busy.isActive()], ['SCAN_CONTAINER', false]);
 
-  stubFetch({
-    'inventory/inventory&license_plate_no=': [],
-    'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
-    'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {},
-  });
+  stubFetch(Object.assign({}, GP, jobsOn([{ id: 1606242, job_no: '52308' }]),
+    instrOf({ 1606242: [{ id: 1, job_id: 1606242, status_id: 3, reference_number: '52308', container_number: 'W500' }] })));
   setupGroupPick();
   await T.onContainerScan('W500'); await tick();
-  eq('empty tote -> picks as normal', n('group-perform', 'POST'), 1);
+  eq('tote whose old jobs are all closed -> picks', n('group-perform', 'POST'), 1);
 
-  stubFetch({ 'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
-              'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {} });
+  stubFetch(Object.assign({}, GP, jobsOn([{ id: 2200001, job_no: '#134589' }]),
+    instrOf({ 2200001: [{ id: 9, job_id: 2200001, status_id: 1, reference_number: '#134589', container_number: 'B197' }] })));
+  setupGroupPick();
+  await T.onContainerScan('B197'); await tick();
+  eq('open job for THIS job\'s own order (resume on another device) -> not even read', n('job/job-instruction&job_id='), 0);
+  eq('...and picks', n('group-perform', 'POST'), 1);
+
+  stubFetch(Object.assign({}, GP, jobsOn([{ id: 2117382, job_no: 'B-88456' }]),
+    instrOf({ 2117382: [{ id: 3489493, job_id: 2117382, status_id: 1, reference_number: 'B-88456', container_number: 'R018' }] })));
+  setupGroupPick();
+  await T.onContainerScan('B300'); await tick();
+  eq('an open instruction on a DIFFERENT tote does not block', n('group-perform', 'POST'), 1);
+
+  stubFetch(Object.assign({}, GP, jobsOn([])));
+  setupGroupPick();
+  await T.onContainerScan('W501'); await tick();
+  eq('fresh tote, no jobs -> picks', n('group-perform', 'POST'), 1);
+
+  stubFetch(GP);
   setupGroupPick();
   S.toteContents = { B197: { tote: 'B197', items: [{ sku: 'GUT-FIBRE-1', qty: 5, ship: '#1' }] } };
   await T.onContainerScan('B197'); await tick();
-  eq('tote already used in THIS job is not re-checked', n('inventory/inventory'), 0);
+  eq('tote already used in THIS job on this device is not re-checked', n('job/job&container_number='), 0);
   eq('...and picks', n('group-perform', 'POST'), 1);
 
-  stubFetch({ 'inventory/inventory&license_plate_no=': { __status: 500, __body: {} },
-              'group-perform': { job_instruction: { id: I2.id, job_instruction_group_id: 75832 } },
-              'get-job-instructions': [I2], 'get-job-instruction-groups': [{ units: 40, updated_at: 2 }], 'change-sequence': {} });
+  stubFetch(Object.assign({}, GP, { 'job/job&container_number=': { __status: 500, __body: {} } }));
   setupGroupPick();
   await T.onContainerScan('B198'); await tick();
   eq('check fails -> the pick is NOT blocked (fails open)', n('group-perform', 'POST'), 1);
 
-  stubFetch({ 'inventory/inventory&license_plate_no=': () => { invCalls++; return [{ license_plate_no: 'G100', on_hand_quantity: 1 }]; },
-              'job-instruction/perform': { job_instruction: null }, 'change-sequence': {} });
+  stubFetch({ 'job/job&container_number=': [{ id: 1, job_no: 'X' }], 'job-instruction/perform': { job_instruction: null }, 'change-sequence': {} });
   setupCluster();
-  invCalls = 0;
   await T.onContainerScan('R100'); await tick();
-  eq('cluster jobs are not tote-checked', invCalls, 0);
+  eq('cluster jobs are not tote-checked', n('job/job&container_number='), 0);
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
