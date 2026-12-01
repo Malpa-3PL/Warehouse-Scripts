@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.18.6
+// @version      4.19.0
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,14 @@
 (function () {
   'use strict';
 
+  // 4.19.0 - Cluster: a Canary7 crash (500 code 2 "shipmentDetail on null",
+  // SQLSTATE) after the move had landed no longer puts the finished pick back
+  // on screen - it is re-checked for ~8s and then against the instruction's own
+  // status. Single cluster picks lock without the loading overlay (it appears
+  // only if a move runs past 6s). A wrong cluster position (tote on the cart
+  // for another order, or Canary7 1022) sends the picker back to re-scan the
+  // item. SIBP/MIBP: a tote new to the job that Canary7 says already holds
+  // stock is refused ("Please use another tote, ...").
   // 4.18.6 - The "x / 51 picks" counter comes from Canary7 (job_instruction
   // status_id: picks done + 1) on every job load / resume, not a device tally
   // that reset to 1 and drifted (showed 30 / 51 with 9 done).
@@ -1467,6 +1475,7 @@
 
   const _INFLIGHT_KEY = 'mpk_inflight';
   const BUSY_CHECK_MS = 75000;   // after this, offer "Check with Canary7" (100-order groups take ~60s)
+  const BUSY_QUIET_MS = 6000;    // 4.19.0: a quiet (cluster) write shows the card only after this
 
   function saveInflight(rec) {
     try { sessionStorage.setItem(_INFLIGHT_KEY, JSON.stringify({ ...rec, at: Date.now() })); } catch (_) {}
@@ -1560,6 +1569,10 @@
       this.active = {
         kind, title, detail: opts.detail || '', startedAt: Date.now(),
         estMs: opts.estMs || 0, ignored: 0, done: false,
+        // 4.19.0 - quiet: the lock without the overlay (cluster picks answer
+        // in ~1-2s). Only a write still running after BUSY_QUIET_MS gets the
+        // full "Please wait" card, so a slow one is still never silent.
+        quiet: !!opts.quiet,
       };
       this._onCheck = opts.onCheck || null;
       State._busyKind = kind;
@@ -1608,6 +1621,10 @@
     _render() {
       const host = this._host();
       if (!host || !this.active) return;
+      if (this.active.quiet) {
+        if (!this.active.done) setScanFeedback(this.active.title + '...', 'dim');
+        return;
+      }
       let el = document.getElementById('mpk-busy');
       if (!el) {
         el = document.createElement('div');
@@ -1658,6 +1675,12 @@
       const a = this.active;
       if (!a) return;
       const t = Date.now() - a.startedAt;
+      if (a.quiet) {
+        if (a.done || t < BUSY_QUIET_MS) return;
+        a.quiet = false;            // taking a while: show the full card now
+        this._render();
+        return;
+      }
       const fill  = document.getElementById('mpk-busy-fill');
       const track = document.getElementById('mpk-busy-track');
       const left  = document.getElementById('mpk-busy-left');
@@ -5515,13 +5538,73 @@
    * 'unknown'  - network failure, 502/503/504, or a 5xx with no code: the
    *              server may still be working on it, so verify patiently.
    */
+  // 'crash'  - (4.19.0) Canary7 threw INSIDE the request: code 2 is its catch-
+  //            all ('Attempt to read property "shipmentDetail" on null'), and
+  //            SQLSTATE deadlock / SAVEPOINT errors. NOT a decision. Measured
+  //            from the error log, 18 Nov - 1 Dec 2026, cluster profiles: all
+  //            16 code-2 performs checked had in fact landed - the instruction
+  //            reads done 1-2s after the 500. 4.18 called that 'business',
+  //            checked once straight away, saw the old instruction and put the
+  //            finished pick back on screen ("it fails at 70% and shows the
+  //            same pick again, but it is already done").
+  const _CRASH_CODES = new Set([2]);
+  const _CRASH_MSG = /SQLSTATE|Attempt to (read|assign)|on null|Undefined (index|variable|offset|array key)/i;
+
   function classifyPerformError(err) {
     const st = err && err._status;
-    const code = err && err._body && typeof err._body.code === 'number';
+    const body = (err && err._body) || {};
+    const code = typeof body.code === 'number' ? body.code : null;
     if (!st) return 'unknown';                                 // fetch threw
-    if (code) return 'business';
-    if (st === 502 || st === 503 || st === 504 || st >= 500) return 'unknown';
+    if (st === 502 || st === 503 || st === 504) return 'unknown';
+    if (st >= 500 && ((code !== null && _CRASH_CODES.has(code)) || _CRASH_MSG.test(String(body.message || '')))) return 'crash';
+    if (code !== null) return 'business';
+    if (st >= 500) return 'unknown';
     return 'business';
+  }
+
+  /**
+   * 4.19.0 - the instruction row itself: has Canary7 marked it (or its whole
+   * group) done? status_id 1/2 = open, 3 = done (see _OPEN_STATUS). Uses the
+   * job list read that the pick counter already relies on. Returns null when
+   * the row cannot be read - callers treat that as "don't know".
+   */
+  async function instructionDoneInC7(instr) {
+    const jobId = instr?.job_id || State.jobId;
+    if (!jobId) return null;
+    const rows = await fetchJobInstructions(jobId, { apiOnly: true });
+    const gid = instr.job_instruction_group_id;
+    const mine = (rows || []).filter(r => gid ? r.job_instruction_group_id === gid : r.id === instr.id);
+    if (!mine.length || mine.some(r => r.status_id === undefined || r.status_id === null)) return null;
+    return mine.every(r => !_OPEN_STATUS.has(Number(r.status_id)));
+  }
+
+  // Waits before each "where is the job now?" read after a crash (~8s total).
+  const CRASH_CHECK_WAITS_MS = [0, 1500, 2500, 4000];
+
+  async function reconcileCrash(instr) {
+    Busy.update('Checking with Canary7', { indeterminate: true });
+    let last = { landed: false };
+    for (const wait of CRASH_CHECK_WAITS_MS) {
+      if (wait) await _sleep(wait);
+      try {
+        const v = await verifyPerformLanded(instr);
+        if (v.landed) return v;
+        last = v;
+      } catch (e) {
+        if (e.message?.includes('Session expired')) throw e;
+      }
+    }
+    // get-job-instructions can lag the commit; the instruction row is the truth.
+    try {
+      if (await instructionDoneInC7(instr)) {
+        // `next` left undefined: advanceAfterPerform reads the current
+        // instruction itself and will not repaint the one just done.
+        return { landed: true, next: undefined };
+      }
+    } catch (e) {
+      if (e.message?.includes('Session expired')) throw e;
+    }
+    return last;
   }
 
   /**
@@ -5549,6 +5632,7 @@
 
   async function reconcilePerform(instr, err) {
     const kind = classifyPerformError(err);
+    if (kind === 'crash') return reconcileCrash(instr);
     const deadline = Date.now() + (kind === 'business' ? 0 : RECONCILE_WINDOW_MS);
     const attempts = kind === 'business' ? 1 : Math.ceil(RECONCILE_WINDOW_MS / 5000);
     let last = { landed: false };
@@ -5587,6 +5671,10 @@
     Busy.start('perform', opts.title || 'Moving items to container', {
       detail: opts.detail || '',
       estMs,
+      // 4.19.0 - a single cluster pick answers in ~1-2s: no overlay, just the
+      // lock (Busy escalates to the card if it runs long).
+      quiet: opts.quiet != null ? !!opts.quiet
+        : (!!instr.cluster_position_id && !instr.job_instruction_group_id),
       // Manual "Check status" while the request is STILL pending. It can
       // complete the pick if Canary7 has clearly moved on; it never
       // unlocks a re-scan while the original request is outstanding.
@@ -5651,6 +5739,7 @@
       clearInflight();
       Busy.end();
       State.screen = opts.backTo || 'SCAN_CONTAINER';
+      if (opts.onFail) { try { if (opts.onFail(err)) return; } catch (_) {} }
       _showPerformError(err);
       return;
     }
@@ -5704,11 +5793,30 @@
     Busy.update('Loading next pick');
     if (nextHint?.job_instruction_group_id) prefetchGroupRecord(nextHint.job_instruction_group_id);
 
+    // 4.19.0 - a read that still names the instruction (or group) just done is
+    // stale, not "next": Canary7 can lag its own commit by a second or two.
+    const isPrev = (x) => !!x && (x.id === prev.id ||
+      (!!prev.job_instruction_group_id && x.job_instruction_group_id === prev.job_instruction_group_id));
+    if (isPrev(nextHint)) nextHint = null;
+
     let nextInstr = null;
-    for (let i = 0; i < 3 && !nextInstr; i++) {
-      if (i > 0) await _sleep(800);
-      try { nextInstr = await fetchNextInstruction(nextHint); }
-      catch (e) { if (e.message?.includes('Session expired')) { Busy.end(); return; } }
+    let stale = null;
+    for (let i = 0; i < 6 && !nextInstr; i++) {
+      if (i > 0) await _sleep(i < 3 ? 800 : 1500);
+      try {
+        const got = await fetchNextInstruction(nextHint);
+        if (isPrev(got)) stale = got; else { nextInstr = got; if (got) stale = null; }
+        if (!got && !stale && i >= 2) break;     // 3 empty reads: nothing left (as 4.18)
+      } catch (e) { if (e.message?.includes('Session expired')) { Busy.end(); return; } }
+    }
+    if (!nextInstr && stale) {
+      // Canary7 still names the pick it has just accepted after ~6s. Show
+      // it, but say so; a re-scan goes through the normal perform + reconcile.
+      State.instruction = stale;
+      Busy.end();
+      renderPickScreen(stale, prev, clusterPos);
+      setScanFeedback('Canary7 is still catching up - this pick may already be done. Check the tote.', 'warn');
+      return;
     }
     // Never fall back to `prev` here - repainting the instruction that was
     // just performed is how a duplicate perform starts.
@@ -5936,6 +6044,16 @@
         pos => String(pos) !== String(clusterPos) &&
                State.containersByPosition[pos]?.toUpperCase() === label.toUpperCase()
       );
+      // 4.19.0 - a tote that is on the cart for ANOTHER order's position is a
+      // wrong-position scan: start this pick again from the item, so the
+      // picker re-checks both what they hold and where it goes. Only a tote
+      // already holding THIS order (same shipment at two positions) still
+      // gets the multi-tote question.
+      if (conflictPos && !toteShipments(label).has(String(instr.reference_number || ''))) {
+        wrongClusterPosition(instr,
+          `Wrong position - ${label} is Position ${conflictPos}. Scan the item again, then Position ${clusterPos}'s tote`);
+        return;
+      }
       if (conflictPos) {
         // While the question is open, scans are answered, not acted on.
         State.screen = 'TOTE_CONFIRM';
@@ -5954,6 +6072,23 @@
       Audio.chime('error');
       Voice.error('Group quantity unavailable');
       return;
+    }
+
+    // 4.19.0 - SIBP/MIBP: a tote new to this job must be empty in Canary7.
+    if (isSibpMibp(instr) && !toteUsedInThisJob(label)) {
+      Busy.start('loading', 'Checking tote', { quiet: true });
+      let verdict;
+      try { verdict = await toteHasOtherStock(label); }
+      finally { Busy.end(); }
+      if (State.instruction !== instr || State.screen !== 'SCAN_CONTAINER') return;
+      if (verdict && verdict.blocked) {
+        setScanFeedback('Please use another tote, this tote has items attached to it already', 'err');
+        Audio.chime('error');
+        Voice.error('Use another tote');
+        if (navigator.vibrate) navigator.vibrate([60, 30, 60]);
+        setTimeout(() => R.scanIn?.focus(), 100);
+        return;
+      }
     }
 
     // scanCount is in DISPLAY units; C7 wants raw eaches.
@@ -5979,7 +6114,72 @@
       call: () => isGroup
         ? groupPerform(instr, label, pickQty)
         : performPick(instr, label, pickQty),
+      // 4.19.0 - Canary7 refusing a cluster tote (1022: it holds another
+      // order) is a wrong-position scan: re-verify the item, then the tote.
+      onFail: (err) => {
+        if (!clusterPos || !isToteRejected(err)) return false;
+        wrongClusterPosition(instr,
+          `${label} has another order in it - scan the item again, then Position ${clusterPos}'s tote`);
+        return true;
+      },
     });
+  }
+
+  // -- 4.19.0: wrong cluster position / SIBP-MIBP tote checks ----------------
+
+  function isToteRejected(err) {
+    const msg = String(err?.message || '');
+    return err?._body?.code === 1022 || msg.includes('belongs to another shipment');
+  }
+
+  /** Wrong cluster tote: throw away the item verification and start the pick again. */
+  function wrongClusterPosition(instr, msg) {
+    State.scanCount = 0;
+    State._pendingContainer = null;
+    renderPickScreen(instr);
+    setScanFeedback(msg, 'err');
+    Audio.chime('error');
+    Voice.error('Wrong position. Scan the item again');
+    if (navigator.vibrate) navigator.vibrate([60, 30, 60, 30, 60]);
+    setTimeout(() => R.scanIn?.focus(), 100);
+  }
+
+  /** SIBP / MIBP: grouped picks, or a profile named for them. */
+  function isSibpMibp(instr) {
+    return !!instr?.job_instruction_group_id || /\b(SIBP|MIBP)\b/i.test(State.profile?.name || '');
+  }
+
+  /** Has this device already put anything from this job into the tote? */
+  function toteUsedInThisJob(tote) {
+    const key = String(tote || '').toUpperCase();
+    if (!key) return false;
+    if ((State.toteContents || {})[key]) return true;
+    if (State.lastTote && String(State.lastTote.tote || '').toUpperCase() === key) return true;
+    return Object.values(State.containersByPosition || {}).some(t => String(t).toUpperCase() === key);
+  }
+
+  let _toteCheckUnavailable = false;   // a 403 means this login cannot read inventory
+
+  /**
+   * Does Canary7 hold stock in this tote? inventory/inventory&license_plate_no=
+   * is the tote-wide read malpa-pack uses; the filter is honoured (checked
+   * 1 Dec 2026: O048 -> its 2 stuck rows, an unknown tote -> []). FAILS OPEN -
+   * a read error never stops a pick; it is logged and the scan carries on.
+   */
+  async function toteHasOtherStock(tote) {
+    if (_toteCheckUnavailable) return { blocked: false, unknown: true };
+    try {
+      const data = await apiGet(`inventory/inventory&license_plate_no=${encodeURIComponent(tote)}` +
+        `&fields=id,license_plate_no,on_hand_quantity,allocated_quantity&per-page=200&page=1`);
+      const rows = (Array.isArray(data) ? data : (data?.items || []))
+        .filter(r => String(r.license_plate_no || tote).toUpperCase() === String(tote).toUpperCase());
+      const units = rows.reduce((s, r) => s + (Number(r.on_hand_quantity) || 0), 0);
+      return { blocked: units > 0, units };
+    } catch (e) {
+      if (e._status === 403) _toteCheckUnavailable = true;
+      console.warn('[MalpaPick] tote check failed - allowing the scan:', e.message);
+      return { blocked: false, unknown: true };
+    }
   }
 
   // -- Qty numpad overlay (floats over pick screen) -------------------------
@@ -6397,7 +6597,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.18.6',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.19.0',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
@@ -6406,7 +6606,7 @@
     showOurs, hideOurs, syncTabs, restoreOtherPanels,
     getToken, hasToken: () => !!getToken(),
     // v4.14.0 - offline harness (malpa-pick.test.js)
-    Busy, Rate, progressAt, runPerform, loadQueueStats, paintQueueStats, renderProfileSelect, orderProfiles, fetchJobInstructionsFast, showCartPositions, closeCart, recordToteContents, cartSlots, toteColour, lastPickBannerHtml, verifyPerformLanded, classifyPerformError, reconcilePerform,
+    Busy, Rate, progressAt, runPerform, loadQueueStats, paintQueueStats, renderProfileSelect, orderProfiles, fetchJobInstructionsFast, showCartPositions, closeCart, recordToteContents, cartSlots, toteColour, lastPickBannerHtml, verifyPerformLanded, classifyPerformError, reconcilePerform, instructionDoneInC7, isToteRejected, wrongClusterPosition, isSibpMibp, toteUsedInThisJob, toteHasOtherStock,
     reconcileInflightOnEntry, loadInflight, saveInflight, clearInflight,
     fetchJobInstructions, countPickActions, prefetchGroupRecord, loadGroupRecordIfNeeded,
     get groupCache() { return _groupCache; },
