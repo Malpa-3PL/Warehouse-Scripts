@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.7.0
+// @version      1.7.1
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -11,6 +11,7 @@
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
 // @connect      192.168.1.27
+// @connect      raw.githubusercontent.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -73,7 +74,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.7.0';
+  const VERSION = '1.7.1';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -312,8 +313,8 @@
     return (Array.isArray(rows) ? rows : []).map(normJob).filter(j => {
       const id = String(j.jiId);
       if (j.statusId === 3 || h.done[id]) return false;
-      const mine = myUserId != null && j.assignedTo != null && String(j.assignedTo) === String(myUserId);
-      if (myUserId != null && j.assignedTo != null && !mine) return false;   // someone else's now
+      const mine = ownedBy(j, myUserId);
+      if (j.assignedTo != null && !mine) return false;   // someone else's (or I can't tell whose): never offered
       if (h.skipped[id] && !mine) return false;
       return true;
     });
@@ -325,8 +326,17 @@
     if (!row) return 'gone';
     const n = normJob(row);
     if (n.statusId === 3) return 'done';
-    if (myUserId != null && n.assignedTo != null && String(n.assignedTo) !== String(myUserId)) return 'taken';
+    if (n.assignedTo != null && !ownedBy(n, myUserId) && (myUserId != null || !j.claimed)) return 'taken';
     return 'ok';
+  }
+
+  /**
+   * One job, one operator - the way Canary7's own screen works. A job can be worked
+   * only once a fresh read from Canary7 shows it assigned to me (job.user_id). A free
+   * job is claimed first and then read back; a job held by anyone else never shows.
+   */
+  function ownedBy(j, myUserId) {
+    return myUserId != null && j && j.assignedTo != null && String(j.assignedTo) === String(myUserId);
   }
 
   /** Partial, case-insensitive match on any word of name or username. */
@@ -547,6 +557,8 @@
 .mrp-loc{font-family:var(--mono);font-size:15px;font-weight:500;overflow-wrap:anywhere;}
 .mrp-oh{font-family:var(--mono);font-size:10px;color:var(--muted);text-align:right;grid-row:span 2;}
 .mrp-sub{font-size:10px;color:var(--muted);}
+.mrp-checking{color:var(--warn,#d97706);font-weight:600;}
+.mrp-update{display:block;text-decoration:underline;}
 .mrp-changed{font:600 11px var(--font);color:var(--warn-fg);background:var(--warn-bg);border-radius:999px;padding:1px 6px;margin-left:6px;vertical-align:middle;}
 .mrp-item{padding:6px 8px;background:var(--subtle);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:grid;gap:3px;}
 .mrp-item.mrp-active{background:var(--brand-subtle);border-color:var(--brand);}
@@ -942,16 +954,21 @@
   function startLocationId() { try { const v = localStorage.getItem(lastLocKey()); if (v && /^\d+$/.test(v)) return v; } catch (_) {} return 'null'; }
 
   /** The operator's job list for a profile. Cached so tapping a profile is instant. */
+  /** One list read, straight to Canary7 (no cache, no waiting on saves). */
+  function readJobsNow(profileId) {
+    return apiGet('inventory/replenishment-detail/get-replenishment-jobs', {
+      profile_id: profileId, location_id: startLocationId(), expand: JOB_EXPAND, 'per-page': 400, page: 1
+    }).then(rows => (Array.isArray(rows) ? rows : []))
+      .catch(err => { if (Number(err.c7code) === 1150) return []; throw err; });
+  }
+
   async function fetchJobs(profileId, force) {
     const c = R.jobCache[profileId];
     if (!force && c && c.rows && Date.now() - c.at < JOBS_TTL) return c.rows;
     if (!force && c && c.promise) return c.promise;
     // Wait for saves and skips still on their way to Canary7: a list read before they
     // land still shows those jobs open (1 Dec 2026: a just-saved job came back with 0 on hand).
-    const p = Promise.resolve(R.chain).catch(() => {}).then(() => apiGet('inventory/replenishment-detail/get-replenishment-jobs', {
-      profile_id: profileId, location_id: startLocationId(), expand: JOB_EXPAND, 'per-page': 400, page: 1
-    })).then(rows => (Array.isArray(rows) ? rows : []))
-      .catch(err => { if (Number(err.c7code) === 1150) return []; throw err; })
+    const p = Promise.resolve(R.chain).catch(() => {}).then(() => readJobsNow(profileId))
       .then(rows => { R.jobCache[profileId] = { at: Date.now(), rows }; return rows; })
       .finally(() => { if (R.jobCache[profileId]) delete R.jobCache[profileId].promise; });
     R.jobCache[profileId] = Object.assign({}, c || {}, { promise: p });
@@ -965,8 +982,33 @@
   // Team progress moves as anyone on the floor saves: re-read it every 30s while open
   // and shortly after each of our own saves (the proxy caches 30s, Metabase is the source).
   let _progTimer = null, _progSoon = null;
+  /**
+   * Tampermonkey checks for updates about once a day, so a release can take a day to
+   * reach the floor (1 Dec 2026: 132 of 136 events still from 1.6.1). Compare with
+   * the published copy and offer a one-tap update.
+   */
+  const RAW_URL = 'https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-replen-menu.user.js';
+  function newerVersion(a, b) {
+    const x = String(a || '').split('.').map(Number), y = String(b || '').split('.').map(Number);
+    for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); }
+    return false;
+  }
+  function checkForUpdate() {
+    try {
+      if (typeof GM_xmlhttpRequest !== 'function') return;
+      GM_xmlhttpRequest({
+        method: 'GET', url: RAW_URL + '?t=' + Date.now(), timeout: 8000,
+        onload: (r) => {
+          const m = /@version\s+([0-9.]+)/.exec(String(r.responseText || ''));
+          if (m && newerVersion(m[1], VERSION)) { R.newVersion = m[1]; softRender(); }
+        }
+      });
+    } catch (_) {}
+  }
+
   function startProgressPolling() {
     if (_progTimer) return;
+    checkForUpdate(); setInterval(checkForUpdate, 30 * 60 * 1000);
     _progTimer = setInterval(() => { if (R.open) { loadTeamProgress(); if (S.histOpen) loadTeamHistory(); if (ourTabActive()) syncQueue(); } }, 30000);
   }
   function scheduleProgressRefresh() {
@@ -1020,7 +1062,7 @@
       const rows = await fetchJobs(p.id);
       S.jobs = queueFrom(rows, R.history, R.myUserId);
       S.idx = 0;
-      startJob();   // starts a fresh list read too, so a prefetched list is checked straight away
+      startJob();   // not workable until the fresh read in startJob confirms it is mine   // starts a fresh list read too, so a prefetched list is checked straight away
     } catch (e) {
       if (e.code === 'SESSION_EXPIRED') return;
       S.screen = 'profiles'; S.msg = { kind: 'err', text: 'Could not load jobs: ' + e.message }; sound.err(); render();
@@ -1032,6 +1074,7 @@
     S.sheet = null;
     if (!j) { S.screen = 'done'; S.cur = null; render(); return; }
     S.cur = j; S.screen = 'job';
+    j.owned = false;   // workable only once the fresh read below shows it is mine
     // A NEW to-location starts empty: no bin, no contents, and the operator scans one.
     S.to = j.to.isNew ? { id: null, code: '', cd: null, lp: false, isNew: true, stock: [] } : Object.assign({}, j.to);
     S.toChanged = false; S.locEdit = false; R.locQuery = ''; R.locResults = null; R.locSubmitted = false;
@@ -1059,6 +1102,7 @@
   async function doSync() {
     const p = S.profile;
     if (!p || (S.screen !== 'job' && S.screen !== 'done')) return;
+    if (R.myUserId == null) { try { await loadUsers(); } catch (_) {} }
     let rows;
     try { rows = await fetchJobs(p.id, true); } catch (_) { return; }   // offline: keep the queue we have
     if (S.profile !== p) return;
@@ -1093,28 +1137,37 @@
       S.msg = { kind: 'warn', text }; sound.warn(); render();
       return;
     }
-    const row = fresh.find(x => String(x.jiId) === String(j.jiId));
-    if (row) j.assignedTo = row.assignedTo;
+    const live = rows.find(x => x && String(x.id) === String(j.jiId));
+    const n = live ? normJob(live) : null;
+    // I claimed it and Canary7 now shows an owner: that is me (how my id is learnt if the user list failed).
+    if (n && R.myUserId == null && j.claimed && n.assignedTo != null) R.myUserId = n.assignedTo;
+    if (n) j.assignedTo = n.assignedTo;
+    const wasOwned = !!j.owned;
+    j.owned = !!n && ownedBy(n, R.myUserId);
     const next = [j].concat(fresh.filter(x => String(x.jiId) !== String(j.jiId)));
-    const changed = queueSig(next) !== queueSig(S.jobs.slice(S.idx));
+    const changed = queueSig(next) !== queueSig(S.jobs.slice(S.idx)) || wasOwned !== j.owned;
     S.jobs = next; S.idx = 0;
+    if (j.owned && S.msg && S.msg.checking) S.msg = null;
     if (changed) softRender();
-    claimCurrent();
+    if (!j.owned) claimCurrent();
   }
 
-  /** Claim the job on screen if nobody holds it (checked against a fresh read first). */
+  /**
+   * Claim the job on screen if nobody holds it, then read it back: it is only
+   * workable once Canary7 shows it as mine. Two tries, then the operator is told.
+   */
   function claimCurrent() {
     const j = S.cur;
     if (S.screen !== 'job' || !j || j.assignedTo != null || j.claiming) return;
-    j.claiming = true;
+    if ((j.claimTries || 0) >= 2) {
+      S.msg = { kind: 'warn', text: 'Canary7 would not give you this job. Skip it, or ask your supervisor to assign it to you.' };
+      softRender(); return;
+    }
+    j.claiming = true; j.claimTries = (j.claimTries || 0) + 1;
     apiGet('inventory/replenishment-detail/assign-replenishment-job', { job_id: j.jobId })
-      .then(() => { j.assignedTo = R.myUserId != null ? R.myUserId : 'me'; })
-      .catch(err => {
-        if (err.code === 'SESSION_EXPIRED' || S.cur !== j) return;
-        S.msg = { kind: 'warn', text: 'Could not assign this job to you (' + err.message + '). Someone may have taken it. Skip it if so.' };
-        render();
-      })
-      .finally(() => { j.claiming = false; });
+      .then(() => { j.claimed = true; })
+      .catch(err => { if (err.code === 'SESSION_EXPIRED') return; console.warn(TAG, 'claim', j.jobId, err.message); })
+      .finally(() => { j.claiming = false; if (S.cur === j) syncQueue(); });   // read it back either way
   }
 
   function refreshLive(j) {
@@ -1146,6 +1199,7 @@
     const v = String(raw || '').trim();
     if (!v || S.screen !== 'job' || !S.cur) return;
     const j = S.cur;
+    if (!j.owned) { notYours(); return; }
     if (S.stage === 'item') {
       if (itemMatches(j, v)) { S.stage = 'units'; S.msg = null; sound.scan(); }
       else { S.msg = { kind: 'err', text: 'Wrong item. You scanned ' + v + '. This job needs ' + j.itemCode + '.' }; sound.err(); }
@@ -1209,9 +1263,15 @@
     render();
   }
 
+  function notYours() {
+    S.msg = { kind: 'info', checking: true, text: 'Checking with Canary7 that this job is yours. Wait a moment, then scan again.' };
+    sound.err(); render(); syncQueue();
+  }
+
   /** Commit in the background (serialised), move to the next job now. */
   function execute() {
     const j = S.cur, n = Number(S.units);
+    if (!j.owned) { notYours(); return; }
     if (!S.to.id) { S.stage = 'bin'; S.msg = { kind: 'err', text: 'Scan a bin to move this stock to first.' }; sound.err(); render(); return; }
     const params = executeParams(j, S.to, n, S.profile.id, S.container);
     const entry = {
@@ -1232,6 +1292,22 @@
   async function commit(entry) {
     entry.status = 'saving'; saveHistory(); renderHistoryIfOpen();
     try {
+      // Last check, straight from Canary7: never save a job that is now closed or someone else's.
+      let live = null;
+      try { live = await readJobsNow(entry.profileId); } catch (e) { if (e.code === 'SESSION_EXPIRED') throw e; }
+      const lr = live && live.find(r => r && String(r.id) === String(entry.jiId));
+      if (lr) {
+        const n = normJob(lr);
+        const other = n.assignedTo != null && !ownedBy(n, R.myUserId) && R.myUserId != null;
+        if (n.statusId === 3 || other) {
+          const who = other ? (R.userNames[String(n.assignedTo)] || 'someone else') : null;
+          entry.status = 'failed'; entry.blocked = true;
+          entry.error = other ? 'Not saved: Canary7 gave this job to ' + who + ' before your save. The stock you moved is not booked - tell your supervisor.'
+            : 'Not saved: this job was already done in Canary7. The stock you moved is not booked - tell your supervisor.';
+          sound.err(); toast(entry.item + ': not saved, the job is no longer yours.');
+          saveHistory(); render(); shareHistory(entry); return;
+        }
+      }
       console.log(TAG, 'execute', JSON.stringify(entry.params));
       for (let attempt = 0; ; attempt++) {
         try { await apiGet('inventory/replenishment-detail/execute-replenishment-job', entry.params); break; }
@@ -1370,7 +1446,10 @@
     focusLater();
   }
 
-  function banner() { return S.msg ? '<div class="mrp-banner ' + S.msg.kind + '" role="alert">' + esc(S.msg.text) + '</div>' : ''; }
+  function banner() {
+    const upd = R.newVersion ? '<a class="mrp-banner info mrp-update" href="' + RAW_URL + '" target="_blank" rel="noopener">Malpa Replen ' + esc(R.newVersion) + ' is out (you have ' + VERSION + '). Tap here to update, then reload.</a>' : '';
+    return upd + (S.msg ? '<div class="mrp-banner ' + S.msg.kind + '" role="alert">' + esc(S.msg.text) + '</div>' : '');
+  }
 
   function renderBody() {
     const b = document.getElementById('mrp-body');
@@ -1546,7 +1625,7 @@
       (S.queueOpen ? queueHtml() : '') +
       '<div class="mrp-job">' +
         '<div class="mrp-leg"><div class="mrp-k">From</div><div class="mrp-loc">' + esc(j.from.code) + '</div><div class="mrp-oh">' + (oh != null ? '<span class="mrp-qchip" title="On hand at the from-location">' + oh + ' EA</span>' : '') + '</div>' +
-          '<div class="mrp-sub">Job ' + (S.idx + 1) + ' of ' + S.jobs.length + ' for you</div></div>' +
+          '<div class="mrp-sub">' + (j.owned ? 'Job ' + (S.idx + 1) + ' of ' + S.jobs.length + ' for you' : '<span class="mrp-checking">Checking this job is yours...</span>') + '</div></div>' +
         '<div class="mrp-item' + (S.stage === 'item' || S.stage === 'units' ? ' mrp-active' : '') + '"><div class="mrp-code' + (si > stages.indexOf('item') && S.flags.item ? ' mrp-done' : '') + '">' + esc(j.itemCode) + '</div>' +
           '<div class="mrp-desc">' + esc(j.desc) + '</div><div class="mrp-qty"><span class="mrp-jobqty' + (movingShown(j) ? ' mrp-struck' : '') + '" id="mrp-jobqty"><span class="mrp-big">' + esc(j.qty) + '</span> <span class="mrp-uom">' + esc(j.uom) + '</span></span>' + movingChip(j) +
           (j.factor > 1 ? '<span class="mrp-base">= ' + j.baseQty + ' EA (' + j.factor + ' per ' + esc(j.uom) + ')</span>' : '') + '</div></div>' +
@@ -1793,7 +1872,7 @@
   window.__malpaReplenMenu = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, syncTabs, toggleTheme, currentTheme,
     verifFlags, normJob, itemMatches, cdMatches, unitsDecision, executeParams, binContents, receiversFrom, filterUsers, pct, isBusinessError,
-    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
+    handleScan, confirmUnits, selectProfile, skipTo, retry, isNoLocation, chooseLocation, hasSelection, softRender, isDeadlock, ownedBy, newerVersion, checkForUpdate, readJobsNow, claimCurrent, queueFrom, jobVerdict, handledIds, syncQueue, fetchJobs, loadUsers, execute, searchLocations,
     historyRows, historyPayload, loadTeamHistory, movingChip, goBack, prevStage
   };
 
