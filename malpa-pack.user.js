@@ -12166,14 +12166,14 @@ color: #b91c1c;
   //  footer Shipment value, the footer Last shipment button and the title-bar
   //  order badge. The number is always shown too: colour is never the only cue.
   //
-  //  ┌──────────────────────────────────────────────────────────────────────┐
-  //  │ DIGIT_COLOURS (D1) — CONFIRM WITH ZAYNNE BEFORE RELEASE.             │
-  //  │ Known: 1 = orange, 2 = blue. Digits set to null show no colour.      │
-  //  └──────────────────────────────────────────────────────────────────────┘
+  //  DIGIT_COLOURS (D1): 1 = orange and 2 = blue were set by Zaynne; the rest
+  //  were chosen on 3 Dec 2026 to be ten clearly different colours (no white or
+  //  grey, which read as "no colour" on the footer). Change here only; the
+  //  footer legend is drawn from this table. null = no colour.
   // ═════════════════════════════════════════════════════════════════════════════
   const DIGIT_COLOURS = Object.freeze({
-    '0': null, '1': 'orange', '2': 'blue', '3': null, '4': null,
-    '5': null, '6': null, '7': null, '8': null, '9': null,
+    '0': 'black', '1': 'orange', '2': 'blue',  '3': 'green', '4': 'red',
+    '5': 'purple', '6': 'yellow', '7': 'pink', '8': 'teal',  '9': 'brown',
   });
   var DC = (() => {
     // Background + text pairs; every text colour is ≥ 4.5:1 on its background.

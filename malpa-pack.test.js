@@ -310,6 +310,9 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   ok('every DIGIT_COLOURS value is null or a known palette colour',
     Object.values(T.DIGIT_COLOURS).every((v) => v === null || !!T.DC.PALETTE[v]));
   eq('DIGIT_COLOURS covers 0-9', Object.keys(T.DIGIT_COLOURS).sort().join(''), '0123456789');
+  eq('every digit has a colour', Object.values(T.DIGIT_COLOURS).filter(Boolean).length, 10);
+  eq('no two digits share a colour', new Set(Object.values(T.DIGIT_COLOURS)).size, 10);
+  eq('ends in 0 -> black', T.DC.colourFor('321640'), 'black');
   const sw = doc.createElement('strong');
   T.DC.paint(sw, '11'); eq('paint sets the colour', sw.dataset.digitColour, 'orange');
   T.DC.paint(sw, 'A'); eq('paint clears it for a letter', sw.dataset.digitColour, undefined);

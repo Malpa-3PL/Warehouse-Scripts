@@ -85,7 +85,7 @@
     a shipment number colours the footer Shipment value, the Last shipment button and the
     title-bar order badge (`DC`, `DIGIT_COLOURS`; a letter = no colour). Footer version now
     comes from `VERSION`.
-  - Offline tests: `node malpa-pack.test.js` (82 checks).
+  - Offline tests: `node malpa-pack.test.js` (85 checks).
 
 Still open (not in v5): part-packed guard (F1), item barcode in the tote box (F3), PF
 overlap watch ignoring `logging/*` (F5), multi-box card wording (F6). See handover §9.5.
