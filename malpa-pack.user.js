@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Malpa Pack v5
 // @namespace    https://malpa.canary7.com
-// @version      5.1.13
+// @version      5.2.0
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
 // @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
-// @description  5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
+// @description  5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
@@ -52,7 +52,7 @@
 // ═════════════════════════════════════════════════════════════════════════════
 const __NL = (function () {
   'use strict';
-  const VERSION = '5.1.13';
+  const VERSION = '5.2.0';
   const ORIG = {
     fetch: (typeof fetch === 'function') ? fetch : null,
     gm: (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : undefined,
@@ -102,10 +102,13 @@ const __NL = (function () {
     // Two pack scripts on one page = two sidebars and double scans. Check now and again later.
     const check = () => {
       try {
-        // The normal malpa-pack's handle reports '3.9.2'; this build's reports '3.9.2-nl.x'.
+        // 5.2.0 — compare the handle by identity, not by version string. This used
+        // to flag any handle whose VERSION lacked '-nl'; from 5.0 the version has
+        // no '-nl', so every desk was told its OWN script was a second one. Our
+        // handle carries the same Session object attach() was given; another pack
+        // script's handle (which overwrites ours on window) carries its own.
         const h = UW && UW.__malpaPack;
-        const v = h ? String(h.VERSION || '') : '';
-        if (h && v && v.indexOf('-nl') === -1) { stats.twoPackScripts = true; updateBadge(); }
+        if (h && MP && MP.Session && h.Session !== MP.Session) { stats.twoPackScripts = true; updateBadge(); }
       } catch (_) {}
     };
     check();
@@ -2457,7 +2460,8 @@ const __NL = (function () {
   }
 
   async function fetchPackingProfiles() {
-    return apiGet('configuration/shipment-packing-profile&per-page=100&page=1');
+    // v5.2.0 — expand=jobTypes: the job types each profile packs (JT, wrong-profile popup).
+    return apiGet('configuration/shipment-packing-profile&per-page=100&page=1&expand=jobTypes');
   }
 
   async function fetchContainerTypes() {
@@ -6743,7 +6747,7 @@ color: #b91c1c;
       <span class="mp-fi">Container <strong id="mp-f-cont">—</strong></span>
       <span class="mp-fi-sep">|</span>
       <span class="mp-fi">Shipment <strong id="mp-f-ship">—</strong></span>
-      <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack 5.1.13</span>`;
+      <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack 5.2.0</span>`;
 
     layout.append(left, right);
     const finaliseOverlay = h('div', { cls: 'mp-finalise-overlay' });
@@ -7424,8 +7428,20 @@ color: #b91c1c;
     if (!g.proceed) return false;
     containerNo = g.target;
     const seqBefore = EP.seq();
-    try { return await _onLoadToteNl7(containerNo, opts); }
+    let result;
+    try { result = await _onLoadToteNl7(containerNo, opts); }
     finally { EP.endLoad(seqBefore); }
+    // v5.2.0 (JT) — the tote's job was someone else's and has just been moved to
+    // this operator: load it again, once, as if it had never been assigned.
+    if (result === JT.RETRY) {
+      const seq2 = EP.seq();
+      try { result = await _onLoadToteNl7(containerNo, { ...opts, _jtRetry: true }); }
+      finally { EP.endLoad(seq2); }
+      const note = JT.takeNote();
+      if (note) EventLog.ok(note);
+      if (result === JT.RETRY) result = false;
+    }
+    return result;
   }
 
   async function _onLoadToteNl7(containerNo, opts = {}) {
@@ -7579,6 +7595,7 @@ color: #b91c1c;
       }
 
       renderShipCard();
+      JT.noteLoaded(containerNo, _currentJobId, Session.profile);   // v5.2.0 — background: flags a mixed-job-type tote
       // Items rendered here; also re-rendered in _revealPackingUI for safety
       renderItems('');
       if (!EP.activeLoad()) beep('ok'); // NETLOG nl.7: early packing beeps once, when the item box is ready
@@ -7617,6 +7634,18 @@ color: #b91c1c;
       perfMark('tote load to packing ready', t0, containerNo);
       return true;
     } catch (err) {
+      // v5.2.0 (JT) — "Shipment not ready for packing": not an error for the
+      // operator. Neutral bookshelf popup, no red status, no unassign alert.
+      if (JT.isNotReady(err)) {
+        renderItems('');
+        R.toteBtn.disabled = false;
+        if (R.profSel) R.profSel.disabled = false;
+        if (R.locBtn)  R.locBtn.disabled  = false;
+        if (R.locIn)   R.locIn.disabled   = false;
+        JT.showNotReady(containerNo);
+        return false;
+      }
+
       // v3.6.0 — before reporting a load failure, ask whether this container is
       // simply past packing. Hooked HERE rather than at the empty-GPC check so
       // it covers both shapes of "won't load": GPC returning nothing, and GPC
@@ -7634,6 +7663,19 @@ color: #b91c1c;
         if (R.locBtn)  R.locBtn.disabled  = false;
         if (R.locIn)   R.locIn.disabled   = false;
         return true;
+      }
+
+      // v5.2.0 (JT) — someone else's job (take it, once) or the wrong profile
+      // for this tote's job type (popup). Anything else: the old path below.
+      const jt = await JT.handleLoadFailure(err, containerNo, opts);
+      if (jt === JT.RETRY) return JT.RETRY;
+      if (jt === true) {
+        renderItems('');
+        R.toteBtn.disabled = false;
+        if (R.profSel) R.profSel.disabled = false;
+        if (R.locBtn)  R.locBtn.disabled  = false;
+        if (R.locIn)   R.locIn.disabled   = false;
+        return false;
       }
 
       setStatus(`Load error: ${err.message}`, 'err');
@@ -8954,6 +8996,10 @@ color: #b91c1c;
     // Preserve the shipment number across consign — only overwrite when a new
     // shipment loads. Store before clearing so the badge stays correct.
     const _lastShipmentNo = ShipmentCache.shipmentHeader?.shipment_number || null;
+
+    // v5.2.0 (JT) — a tote holding a job type this profile can't pack: once its
+    // last packable order is closed, tell the operator what to do with it.
+    try { JT.afterShipment(ShipmentCache.sourceContainerNo, _currentJobId, postCloseCallsReady); } catch (_) {}
 
     // Preserve profile + location — only clear shipment/container state
     Session.containerType     = null;
@@ -10595,7 +10641,7 @@ color: #b91c1c;
 
     function blocked() {
       if (!viewUp()) return 'view';
-      if (document.querySelector('.mp-popup-overlay, .mp-multitote-overlay, .mp-nl7-fail-overlay, .mp-nl8-tote-overlay, .mp-nl8-abort-overlay, .mp-nl9-confirm-overlay, .mp-uc-overlay')) return 'popup';
+      if (document.querySelector('.mp-popup-overlay, .mp-multitote-overlay, .mp-nl7-fail-overlay, .mp-nl8-tote-overlay, .mp-nl8-abort-overlay, .mp-nl9-confirm-overlay, .mp-uc-overlay, .mp-jt-overlay')) return 'popup';
       try { if (typeof PF !== 'undefined' && PF.alertOpen()) return 'pf-alert'; } catch (_) {}
       const list = R.profSel && R.profSel._list;
       if (list && list.style.display !== 'none') return 'profile-list';
@@ -11799,6 +11845,348 @@ color: #b91c1c;
     return { matches, reclaim, release, wasReleased };
   })();
 
+  // ═════════════════════════════════════════════════════════════════════════════
+  //  v5.2.0 — JT: what to do when a tote scan does not load
+  //
+  //  Three get-pack-container failures used to end in a red "Load error" with
+  //  nothing the operator could act on:
+  //
+  //   1. "Shipment not ready for packing" → a neutral popup: put the tote and
+  //      its contents on the bookshelf. Nothing is assigned; if Canary7 left a
+  //      packing job for this tote on this operator it is quietly unassigned.
+  //      "Moved to bookshelf" puts the screen back to scan-a-tote.
+  //   2. The tote's packing job belongs to another user → unassign it from them
+  //      and assign it to this operator, ONCE per job id (remembered 24 h in
+  //      localStorage, so two stations can never tug-of-war over it), then load
+  //      the tote again as if it had never been assigned.
+  //   3. The tote holds open packing jobs this profile cannot pack ("Job does
+  //      not exist for this container") → popup naming the profile and the job
+  //      type. A tote with two job types: the one this profile can't pack is
+  //      flagged at load, and the popup comes up once the last shipment of the
+  //      packable type is closed.
+  //
+  //  Confirmed read-only against warehouse 10 on 1 Dec 2026:
+  //   - configuration/shipment-packing-profile&expand=jobTypes → the job types
+  //     each profile packs, e.g. Default Packing Profile (7) = 66,124,125,126,127.
+  //   - job/job&close=1&container_number=X binds (a made-up tote returns 0 rows).
+  //     expand=job_type gives job_type.job_class_id (4 = packing); expand=user
+  //     gives user.name.
+  //  The exact wording Canary7 uses for "assigned to another user" was never
+  //  captured, so case 2 is decided from the job's user_id, not the message.
+  // ═════════════════════════════════════════════════════════════════════════════
+  var JT = (() => {
+    const log = (e, d) => { try { if (typeof __NL !== 'undefined' && __NL) __NL.event(e, d); } catch (_) {} };
+    const NOT_READY_RE = /not ready for pack/i;
+    const NO_JOB_RE = /does not exist|no job/i;
+    const TAKEN_KEY = 'mp_jt_taken_v1';
+    const TAKEN_MS = 24 * 60 * 60 * 1000;
+    const RETRY = Object.freeze({ jtRetry: true });
+    const pending = new Map();   // tote -> true: holds job types this profile can't pack
+    let open = null;             // { ov, keys } while a JT popup is on screen
+    let lastTakeNote = null;
+
+    // ── once-per-job memory for case 2 ───────────────────────────────────────
+    function readTaken() {
+      try {
+        const o = JSON.parse(localStorage.getItem(TAKEN_KEY) || '{}') || {};
+        const now = Date.now(); const out = {};
+        for (const [k, t] of Object.entries(o)) if (now - Number(t) < TAKEN_MS) out[k] = Number(t);
+        return out;
+      } catch (_) { return {}; }
+    }
+    function wasTaken(jobId) { return !!readTaken()[String(jobId)]; }
+    function markTaken(jobId) {
+      try { const o = readTaken(); o[String(jobId)] = Date.now(); localStorage.setItem(TAKEN_KEY, JSON.stringify(o)); } catch (_) {}
+    }
+
+    // ── job / profile helpers ────────────────────────────────────────────────
+    function isPackJob(j) {
+      const t = j && j.job_type;
+      if (!t) return false;
+      if (t.job_class_id != null) return Number(t.job_class_id) === 4;
+      return /pack/i.test(String(t.name || ''));
+    }
+    function typeName(j) { return String((j && j.job_type && j.job_type.name) || `job type ${j && j.job_type_id}`).trim(); }
+    function ownerName(j) { return String((j && j.user && (j.user.name || j.user.username)) || `user ${j && j.user_id}`).trim(); }
+    function profileTypeIds(profile) {
+      const a = profile && profile.jobTypes;
+      return Array.isArray(a) ? a.map(t => Number(t && t.id)).filter(Boolean) : null;
+    }
+    /** true / false, or null when the profile's job types were not loaded. */
+    function canPack(profile, typeId) {
+      const ids = profileTypeIds(profile);
+      return ids ? ids.includes(Number(typeId)) : null;
+    }
+    function distinctTypes(jobs) {
+      const m = new Map();
+      for (const j of jobs) {
+        const id = Number(j.job_type_id);
+        if (!m.has(id)) m.set(id, { id, name: typeName(j) });
+      }
+      return [...m.values()];
+    }
+    function isNotReady(err) { return NOT_READY_RE.test(String((err && err.message) || err || '')); }
+
+    async function totePackJobs(containerNo) {
+      const data = await apiGet(
+        `job/job&expand=job_type,user&per-page=50&page=1` +
+        `&fields=id,job_type_id,user_id,job_no,created_at,job_type,user` +
+        `&close=1&container_number=${encodeURIComponent(containerNo)}`);
+      const rows = Array.isArray(data) ? data : (data?.items || []);
+      return rows.filter(isPackJob);
+    }
+
+    /**
+     * Pure. What a get-pack-container failure means, given the tote's open jobs.
+     *   { kind: 'not_ready' }            case 1
+     *   { kind: 'take', job }            case 2, first time for this job
+     *   { kind: 'taken_before', job }    case 2, already taken once — leave it
+     *   { kind: 'wrong_profile', types } case 3
+     *   { kind: 'none' }                 none of these: the old error path
+     */
+    function decide({ message, jobs = [], profile = null, me = null, taken = () => false }) {
+      const msg = String(message || '');
+      if (NOT_READY_RE.test(msg)) return { kind: 'not_ready' };
+      const pack = (jobs || []).filter(isPackJob);
+      if (!pack.length) return { kind: 'none' };
+      const packable = pack.filter(j => canPack(profile, j.job_type_id) !== false);
+      if (!packable.length) return { kind: 'wrong_profile', types: distinctTypes(pack) };
+      // A packable job held by someone else. Never an unowned one or one of
+      // ours: those are not what stopped the load.
+      const others = packable
+        .filter(j => j.user_id != null && Number(j.user_id) !== Number(me))
+        .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
+      if (me && others.length) {
+        const fresh = others.find(j => !taken(j.id));
+        return fresh ? { kind: 'take', job: fresh } : { kind: 'taken_before', job: others[0] };
+      }
+      // Profile job types unknown (the expand failed) and C7 says "no job" while
+      // packing jobs exist: the profile is the likeliest cause, so say that.
+      if (profileTypeIds(profile) === null && NO_JOB_RE.test(msg)) return { kind: 'wrong_profile', types: distinctTypes(pack) };
+      return { kind: 'none' };
+    }
+
+    // ── popup ────────────────────────────────────────────────────────────────
+    function closePopup() {
+      if (!open) return;
+      try { document.removeEventListener('keydown', open.keys, true); } catch (_) {}
+      try { open.ov.remove(); } catch (_) {}
+      open = null;
+    }
+
+    /** Mouse only: every key is swallowed while it is up, so a scanner's Enter
+     *  can neither dismiss it nor land a tote number behind it. */
+    function popup({ tone = 'neutral', icon, title, html, buttons }) {
+      closePopup();
+      const colour = tone === 'error' ? '#b91c1c' : '#475569';
+      const ov = document.createElement('div');
+      ov.className = 'mp-jt-overlay';
+      ov.setAttribute('role', 'dialog');
+      Object.assign(ov.style, { position: 'fixed', inset: '0', background: 'rgba(15,23,42,.55)', zIndex: '2147483600',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'system-ui,sans-serif' });
+      const card = document.createElement('div');
+      card.className = `mp-jt-card mp-jt-${tone}`;
+      Object.assign(card.style, { background: tone === 'error' ? '#fff' : '#f8fafc', border: `5px solid ${colour}`,
+        borderRadius: '12px', padding: '26px 30px', maxWidth: '640px', width: 'calc(100% - 32px)', color: '#1e293b',
+        boxShadow: '0 24px 60px rgba(0,0,0,.35)' });
+      card.innerHTML =
+        `<div style="font-size:44px;line-height:1;margin-bottom:10px;text-align:center">${icon}</div>` +
+        `<div class="mp-jt-title" style="font-size:26px;font-weight:800;color:${colour};margin-bottom:12px;text-align:center">${esc5(title)}</div>` +
+        `<div class="mp-jt-body" style="font-size:19px;line-height:1.45">${html}</div>`;
+      const row = document.createElement('div');
+      Object.assign(row.style, { display: 'flex', gap: '12px', marginTop: '20px', flexWrap: 'wrap' });
+      buttons.forEach((b, i) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `mp-jt-btn mp-jt-btn-${i}`;
+        btn.textContent = b.label;
+        Object.assign(btn.style, { flex: '1 1 200px', padding: '16px 18px', fontSize: '20px', fontWeight: '800', borderRadius: '6px',
+          cursor: 'pointer', border: `2px solid ${colour}`, background: i === 0 ? colour : '#fff', color: i === 0 ? '#fff' : colour });
+        btn.addEventListener('click', () => { closePopup(); try { b.onClick && b.onClick(); } catch (e) { log('jt_btn_err', { error: e.message }); } });
+        row.append(btn);
+      });
+      card.append(row);
+      ov.append(card);
+      const keys = ev => { if (ev.key === 'Tab') return; ev.preventDefault(); ev.stopPropagation(); };
+      document.addEventListener('keydown', keys, true);
+      document.body.appendChild(ov);
+      open = { ov, keys };
+      return ov;
+    }
+
+    /** Back to the neutral scan-a-tote state. No error, nothing assigned. */
+    function backToScan(note) {
+      try {
+        _currentJobId = null;
+        if (R.unassignBtn) {
+          R.unassignBtn.disabled = true;
+          R.unassignBtn.classList.remove('mp-unassign-alert');
+          R.unassignBtn.title = 'No job loaded — scan a tote first';
+          R.unassignBtn.textContent = '⛔ Unassign Job';
+        }
+        clearRetainedToteNumber();
+        if (R.toteIn) R.toteIn.value = '';
+        renderItems('');
+        if (R.toteBtn) R.toteBtn.disabled = false;
+        if (R.profSel) R.profSel.disabled = false;
+        if (R.locBtn)  R.locBtn.disabled  = false;
+        if (R.locIn)   R.locIn.disabled   = false;
+        Session.phase = Workflow.usesItemInitiatedFlow() ? 'SIBP_ITEM_SCAN' : 'SCAN_TOTE';
+        setStatus(note || 'Scan a tote to begin.', 'idle');
+        revealToteScan();
+      } catch (e) { log('jt_reset_err', { error: e.message }); }
+    }
+
+    // ── case 1: not ready for packing ────────────────────────────────────────
+    function showNotReady(containerNo) {
+      const tote = String(containerNo || '').trim();
+      log('jt_not_ready', { tote });
+      setStatus(`Tote ${tote}: shipment not ready for packing — move it to the bookshelf.`, 'idle');
+      try { beep('warn'); } catch (_) {}
+      releaseMine(tote);
+      popup({
+        tone: 'neutral', icon: '📚', title: 'Shipment not ready for packing',
+        html: `Place tote <b>${esc5(tote)}</b> and all of its contents on the <b>bookshelf</b>.<br><br>` +
+              `It is not ready to be packed yet. Nothing has been assigned to you.`,
+        buttons: [{ label: '📚 Moved to bookshelf', onClick: () => {
+          EventLog.ok(`Tote ${tote}: not ready for packing — moved to the bookshelf.`);
+          log('jt_not_ready_done', { tote });
+          backToScan('Scan a tote to begin.');
+        } }],
+      });
+    }
+
+    /** "Should not assign": hand back any packing job on this tote that Canary7
+     *  left on this operator. Background, best effort, never shown as an error. */
+    async function releaseMine(tote) {
+      const me = currentOperatorWmsId();
+      if (!me || !tote) return;
+      try { if (unassignBlockedReason()) return; } catch (_) {}
+      try {
+        const mine = (await totePackJobs(tote)).filter(j => Number(j.user_id) === me);
+        for (const j of mine) {
+          try { await unassignJob(j.id); } catch (e) { if (!/already unassigned/i.test(String(e.message))) throw e; }
+          try { JR.release(j.id); } catch (_) {}
+          log('jt_not_ready_released', { tote, job: j.id });
+        }
+      } catch (e) { log('jt_not_ready_release_err', { tote, error: e.message }); }
+    }
+
+    // ── case 3: wrong profile ────────────────────────────────────────────────
+    function showWrongProfile(containerNo, types, profile) {
+      const tote = String(containerNo || '').trim();
+      const pName = (profile && profile.name) || 'the selected profile';
+      const names = types.map(t => t.name);
+      log('jt_wrong_profile', { tote, profile: profile && profile.id, types: types.map(t => t.id) });
+      setStatus(`Tote ${tote}: ${pName} can't pack ${names.join(' / ')}.`, 'err');
+      try { beep('err'); } catch (_) {}
+      const html = types.length === 1
+        ? `The profile you have selected (<b>${esc5(pName)}</b>) can not be used to pack job type (<b>${esc5(names[0])}</b>).<br><br>` +
+          `Please change profile, or hand tote <b>${esc5(tote)}</b> to another user packing this job type.`
+        : `Tote <b>${esc5(tote)}</b> holds <b>${types.length}</b> job types: ${names.map(n => `<b>${esc5(n)}</b>`).join(' and ')}.<br><br>` +
+          `The profile you have selected (<b>${esc5(pName)}</b>) can not be used to pack any of them.<br><br>` +
+          `Change to a profile for one job type, or hand the tote to another user packing these job types. ` +
+          `When the first job type is finished you will be told what to do with the rest.`;
+      popup({
+        tone: 'error', icon: '⛔', title: 'Wrong packing profile', html,
+        buttons: [
+          { label: '🔄 Change profile', onClick: () => {
+            backToScan('Choose a packing profile, then scan the tote again.');
+            try { if (R.profSel && R.profSel._list) { R.profSel._list.style.display = ''; R.profSel._btn.classList.add('open'); } } catch (_) {}
+          } },
+          { label: '🤝 Hand tote to another packer', onClick: () => {
+            EventLog.ok(`Tote ${tote}: handed to another packer (${names.join(' / ')}).`);
+            backToScan('Scan a tote to begin.');
+          } },
+        ],
+      });
+    }
+
+    /** After a failed tote load (and after the consign-pending check).
+     *  Returns RETRY (job moved to this operator — load again), true (popup up),
+     *  or false (not ours — run the old error path). */
+    async function handleLoadFailure(err, containerNo, opts = {}) {
+      const tote = String(containerNo || '').trim();
+      if (!tote) return false;
+      let jobs;
+      try { jobs = await totePackJobs(tote); }
+      catch (e) { log('jt_lookup_err', { tote, error: e.message }); return false; }
+      const me = currentOperatorWmsId();
+      const d = decide({ message: err && err.message, jobs, profile: Session.profile, me, taken: wasTaken });
+      log('jt_decide', { tote, kind: d.kind, job: d.job && d.job.id, types: d.types && d.types.map(t => t.id) });
+
+      if (d.kind === 'take') {
+        if (opts._jtRetry) return false;
+        const job = d.job, from = ownerName(job);
+        markTaken(job.id);                       // before the calls: a failure must not loop
+        setStatus(`Tote ${tote}: job is assigned to ${from} — moving it to you…`, 'loading');
+        try {
+          try { await unassignJob(job.id); } catch (e) { if (!/already unassigned/i.test(String(e.message))) throw e; }
+          await assignJobToUser(job.id, me);
+        } catch (e) {
+          EventLog.err(`Could not move job ${job.id} from ${from} to you: ${e.message}`);
+          log('jt_take_err', { tote, job: job.id, error: e.message });
+          return false;
+        }
+        lastTakeNote = `Tote ${tote}: job ${job.id} was assigned to ${from} — moved to you.`;
+        log('jt_take_ok', { tote, job: job.id, from: job.user_id });
+        return RETRY;
+      }
+      if (d.kind === 'taken_before') {
+        EventLog.err(`Tote ${tote}: job ${d.job.id} was already taken from another packer once and is now with ${ownerName(d.job)} again — not taking it twice. Check with a supervisor.`);
+        return false;
+      }
+      if (d.kind === 'wrong_profile') {
+        pending.delete(tote);
+        showWrongProfile(tote, d.types, Session.profile);
+        return true;
+      }
+      return false;
+    }
+
+    /** Called by the load wrapper after a retry, so the note survives the
+     *  EventLog.clear() a new load does. */
+    function takeNote() { const n = lastTakeNote; lastTakeNote = null; return n; }
+
+    // ── mixed totes: flag at load, tell them after the last packable order ───
+    async function noteLoaded(containerNo, jobId, profile) {
+      const tote = String(containerNo || '').trim();
+      if (!tote || profileTypeIds(profile) === null) return;
+      try {
+        const jobs = await totePackJobs(tote);
+        const others = distinctTypes(jobs.filter(j => Number(j.id) !== Number(jobId) && canPack(profile, j.job_type_id) === false));
+        if (!others.length) { pending.delete(tote); return; }
+        pending.set(tote, true);
+        const names = others.map(t => t.name).join(' and ');
+        log('jt_mixed_tote', { tote, profile: profile.id, types: others.map(t => t.id) });
+        EventLog.ok(`⚠ Tote ${tote} also holds ${names}, which ${profile.name} can't pack. Pack this order first.`);
+        flashNote(`⚠ Tote ${tote} also holds ${names}, which ${profile.name} can't pack. Pack this order first — you'll be told what to do with the tote after.`, 'warn', 15000);
+      } catch (e) { log('jt_mixed_err', { tote, error: e.message }); }
+    }
+
+    async function afterShipment(containerNo, finishedJobId, ready) {
+      const tote = String(containerNo || '').trim();
+      if (!tote || !pending.has(tote)) return;
+      try { await Promise.race([Promise.resolve(ready).catch(() => {}), new Promise(r => setTimeout(r, 15000))]); } catch (_) {}
+      const profile = Session.profile;
+      try {
+        const jobs = (await totePackJobs(tote)).filter(j => Number(j.id) !== Number(finishedJobId));
+        if (jobs.some(j => canPack(profile, j.job_type_id) !== false)) return;   // more for this profile in the tote
+        pending.delete(tote);
+        if (!jobs.length) return;
+        if (open || ['CHOOSE_BOX', 'PACKING', 'CLOSING'].includes(Session.phase) || Session.outboundContainer) return;
+        showWrongProfile(tote, distinctTypes(jobs), profile);
+      } catch (e) { log('jt_after_err', { tote, error: e.message }); }
+    }
+
+    return {
+      RETRY, decide, isNotReady, canPack, isPackJob, totePackJobs,
+      showNotReady, showWrongProfile, handleLoadFailure, takeNote, noteLoaded, afterShipment,
+      backToScan, closePopup, wasTaken, markTaken,
+      get open() { return !!open; }, get pending() { return pending; },
+    };
+  })();
+
   // ── SG: a box with stock in it can't be walked away from ──────────────────────
   var SG = (() => {
     const log = (e, d) => { try { if (typeof __NL !== 'undefined' && __NL) __NL.event(e, d); } catch (_) {} };
@@ -12891,8 +13279,8 @@ color: #b91c1c;
       // 10–11 Sep, so anyone checking the running build was told the wrong
       // answer with total confidence. GM_info is absent in the Node test
       // harness, hence the literal fallback.
-      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.1.13',
-      Session, ShipmentCache, SourceToteCache, Workflow, get R() { return R; }, EventLog, PF, EP, FK, LV, TG, SL, AB, CF, FIN, JR, SG, OB, UC,
+      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.2.0',
+      Session, ShipmentCache, SourceToteCache, Workflow, get R() { return R; }, EventLog, PF, EP, FK, LV, TG, SL, AB, CF, FIN, JR, JT, SG, OB, UC,
       unassignBlockedReason, syncUnassignBusy, flashNote, showMultiToteModal, renderShipCard, unitsInCurrentBox, refuseEmptyBoxClose, onCartonConfirmScan, showClosePrompt, updateCloseButtonReady, ExpectedCartonCache, PK, PT,
       // v3.7.0 — error log internals, so the pipeline can be inspected from
       // the console on a bench instead of guessed at from null columns.
