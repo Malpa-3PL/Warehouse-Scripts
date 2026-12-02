@@ -51,6 +51,42 @@
   - After a hand-off the status line says "Last order NOT finished — it has gone to
     Exceptions" instead of "✓ Shipment complete".
 
+- **v5.3.0 (3 Dec 2026, bench test findings):**
+  - **Tote-load failures are never silent.** `setStatus()` and the Event Console have been
+    invisible since 5.1.4, so several failure paths ended on a blank "No Container Loaded".
+    Now every one ends in a popup (`JT.showLoadFailed`, `JT.showTakenBefore`,
+    `JT.showConsignRefusal`). `tryConsignPendingContainer` no longer swallows a *source*
+    tote that failed GPC (to_container not 1, not Consigning Pending): it returns false so
+    `JT.handleLoadFailure` decides.
+  - **Wrong profile + another packer's job** (`JT.decide` kind `wrong_profile_other_user`):
+    the job is **unassigned only** (never assigned to this packer), then the wrong-profile
+    popup says who it was released from. Not released if it was already released once in
+    24 h, if that shipment has an open outbound box (the other packer is packing it), or if
+    that can't be checked (fail closed). Job → shipment: pack `job_no` is the shipment number.
+  - **BO — between-orders guard.** Armed at `FIN.begin` (last unit of order A). For 8 s
+    after order B loads, or until the first unit is counted to B, a scan that matches a line
+    of A is not counted: a red mouse-only popup asks "for the NEXT order" or "extra item".
+    Covers EP's held-scan replay (several held scans are asked about one by one). SIBP is
+    not guarded. On Cluster (no auto-advance) an item scanned into the tote field after the
+    close becomes a failed tote load, which now shows a popup instead of nothing.
+  - **MP — Tools → ⚠ Mispick….** Shows this order's lines (needed vs scanned), what is in
+    the tote now, and the cart positions from the pick job's instructions (position → order →
+    tote → SKUs). *Continue packing* or *Call a supervisor*. The latter locks the desk:
+    a full-screen overlay, every key goes to a supervisor-code buffer, saved in
+    `localStorage.mp_mispick_lock_v1` so a refresh restores it (per desk, not per packer).
+    A supervisor code opens the review: **Correct error** → `AB.run()` (Exceptions hand-off +
+    error label; reloads the tote first if the page was refreshed) or **False error** →
+    unlock and carry on. Outcomes go to NetLog (`mispick_*`) and the packed-orders list.
+    Supervisor codes are SHA-256 hashes in `SUPERVISOR_CODES` (a deterrent, not security:
+    the script is public). Make one on any desk: `__malpaPack.mispickHash('MPSUP-NAME-XXXX')`.
+  - **Footer.** *Last shipment ▴* opens the breakdown of the last order this desk finished
+    (`LS`, `localStorage.mp_last_shipment_v1`, survives refresh): order ref, client, time,
+    pack time, boxes, tracking, SKU/qty. *Colours ▸* shows the 0–9 legend. The last digit of
+    a shipment number colours the footer Shipment value, the Last shipment button and the
+    title-bar order badge (`DC`, `DIGIT_COLOURS`; a letter = no colour). Footer version now
+    comes from `VERSION`.
+  - Offline tests: `node malpa-pack.test.js` (82 checks).
+
 Still open (not in v5): part-packed guard (F1), item barcode in the tote box (F3), PF
 overlap watch ignoring `logging/*` (F5), multi-box card wording (F6). See handover §9.5.
 
