@@ -175,6 +175,7 @@ function MutationObserverStub() {}
 MutationObserverStub.prototype.observe = function () {};
 MutationObserverStub.prototype.disconnect = function () {};
 
+const longTimers = [];
 const sandbox = {
   console, document: documentStub,
   localStorage: memStore(), sessionStorage: memStore(),
@@ -185,7 +186,9 @@ const sandbox = {
   fetch: () => Promise.reject(new Error('no network in harness')),
   // Timers fire on the next macrotask so the script's sleeps/retries resolve
   // without real waiting; intervals (busy clock, focus poll) stay inert.
-  setTimeout: (fn) => { setImmediate(() => { try { fn(); } catch (e) {} }); return 0; },
+  // Network deadlines (>= 20s) never fire here unless a test fires them itself.
+  setTimeout: (fn, ms) => { if (ms >= 20000) { longTimers.push(fn); return 0; }
+    setImmediate(() => { try { fn(); } catch (e) {} }); return 0; },
   clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
   addEventListener: () => {}, removeEventListener: () => {},
   encodeURIComponent, URL, Date, Math, JSON, Number, String, Array, Object, Boolean, Error, Map, Set,
@@ -974,6 +977,64 @@ const tick = async (k = 6) => { for (let i = 0; i < k; i++) await flush(); };
   setupCluster();
   await T.onContainerScan('R100'); await tick();
   eq('cluster jobs are not tote-checked', n('job/job&container_number='), 0);
+
+  console.log('\n21. 4.19.2 - null UoM barcodes, 1118, tote length, network deadline');
+  {
+    T.Busy.end(); S.reset(); T.clearInflight();
+    // Lou Lou job 2158876: itemUnitOfMeasure is null on the instruction.
+    const LOU = { item_code: '19NB038BLK-XS/S.MS', itemUnitOfMeasures: [{ id: 12409, factor: 1,
+      itemUnitOfMeasureReference: [{ reference: '2000575019894' }, { reference: '19NB038BLK-XS/S' }] }] };
+    const louInstr = () => ({ id: 3550782, item: LOU, itemUnitOfMeasure: null, fromLocation: { location_code: 'A8-B03-S801' } });
+    S.instruction = louInstr();
+    ok('null UoM: default EAN accepted', T.verifyItem('2000575019894'));
+    ok('null UoM: secondary reference accepted', T.verifyItem('19NB038BLK-XS/S'));
+    ok('null UoM: SKU still accepted', T.verifyItem('19NB038BLK-XS/S.MS'));
+    ok('null UoM: unrelated barcode refused', !T.verifyItem('9300000000011'));
+    const CTN = { item_code: 'X1', itemUnitOfMeasures: [
+      { id: 1, factor: 1, itemUnitOfMeasureReference: [{ reference: '111' }] },
+      { id: 2, factor: 6, itemUnitOfMeasureReference: [{ reference: '666' }] }] };
+    S.instruction = { id: 1, item: CTN, itemUnitOfMeasure: null };
+    ok('null UoM, multi-UoM item: each barcode accepted', T.verifyItem('111'));
+    ok('null UoM, multi-UoM item: carton barcode still refused', !T.verifyItem('666'));
+    S.instruction = { id: 1, item: CTN, itemUnitOfMeasure: { id: 2, factor: 6 } };
+    ok('carton UoM: each barcode still refused', !T.verifyItem('111'));
+    ok('carton UoM: carton barcode accepted', T.verifyItem('666'));
+
+    S.instruction = louInstr();
+    T.renderPickScreen(S.instruction);
+    T.onItemScan('9399999999999');
+    ok('wrong item says what was scanned', /scanned 9399999999999/.test(T.R.scanFb.textContent), T.R.scanFb.textContent);
+
+    T._showPerformError(Object.assign(new Error('Outbound Status flow is not set for the current order'), { _body: { code: 1118 } }));
+    ok('1118 explained as an already-picked duplicate, not "nothing was moved"',
+       /already picked/.test(T.R.scanFb.textContent) && !/nothing was moved/.test(T.R.scanFb.textContent));
+
+    S.containerTypes = [{ container_number_prefix: 'B', container_number_length: 4 },
+                        { container_number_prefix: 'B150-', container_number_length: 8 },
+                        { container_number_prefix: 'W', container_number_length: 4 }];
+    S.containerPrefixes = ['B', 'B150-', 'W'];
+    ok('B183 is a tote', T.validateContainerLabel('B183'));
+    ok('B150-001 is a carton', T.validateContainerLabel('B150-001'));
+    ok('B0C7CWYPD2 (an item barcode) is not a tote', !T.validateContainerLabel('B0C7CWYPD2'));
+    ok('www.veritroo.com is not a tote', !T.validateContainerLabel('www.veritroo.com'));
+    ok('B75 (too short) is not a tote', !T.validateContainerLabel('B75'));
+
+    // A fetch that never answers must time out, be logged, and reject.
+    const logged = [];
+    sandbox.GM_xmlhttpRequest = (o) => { logged.push(JSON.parse(o.data)); };
+    longTimers.length = 0;
+    stubFetch({ 'never-answers': [] }); deferred('never-answers');
+    reset();
+    let rejected = null;
+    const p = T.apiGet('never-answers').catch(e => { rejected = e; });
+    await tick();
+    eq('a pending GET armed one deadline', longTimers.length, 1);
+    longTimers.splice(0).forEach(fn => fn());
+    await p; await tick();
+    ok('...which rejects the call when it fires', !!rejected && /did not answer/.test(rejected.message), rejected && rejected.message);
+    ok('...and the timeout reaches the error log', logged.some(r => /did not answer/.test(r.response_message) && r.request_method === 'GET'));
+    delete sandbox.GM_xmlhttpRequest;
+  }
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);

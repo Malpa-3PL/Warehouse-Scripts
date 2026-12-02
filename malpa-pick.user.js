@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Pick
 // @namespace    https://malpa.canary7.com
-// @version      4.19.1
+// @version      4.19.2
 // @description  Picking interface for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pick.user.js
@@ -15,6 +15,15 @@
 (function () {
   'use strict';
 
+  // 4.19.2 - An item's own barcodes are accepted when Canary7 sends the
+  // instruction with itemUnitOfMeasure: null (4.19.1 then took ONLY the SKU
+  // text, so the default EAN read "Wrong item"); "Wrong item" now shows what
+  // was scanned. Canary7 code 1118 ("Outbound Status flow is not set") is
+  // explained as an already-picked duplicate instruction instead of "scan
+  // again". Item barcodes are refused as totes locally using the container
+  // type's number length. Every Canary7 call has a deadline (30s read, 120s
+  // write) - a stalled request no longer spins for minutes - and timeouts,
+  // network drops and slow (>10s) moves now reach the error log.
   // 4.19.1 - SIBP/MIBP tote check is job-aware: a tote is refused only when
   // Canary7 has an OPEN packing job on it for an order that is not in this
   // pick job (4.19.0 refused any tote holding stock, so the same job resumed
@@ -1164,9 +1173,42 @@
   // opts.withMeta (v4.14.0): resolve { data, pageCount } instead of the bare
   // body, reading C7's x-pagination-page-count header. Null pageCount means the
   // header was not exposed - callers treat that as "one page".
+  // 4.19.2 - every Canary7 call now has a deadline. Until now a fetch on a
+  // TC51 whose Wi-Fi stalled mid-request simply never settled: the busy card
+  // crept on for minutes ("takes forever and then shorts out"), and none of
+  // it reached the error log because only HTTP errors were reported. A
+  // timed-out perform is an 'unknown' result, so runPerform still asks
+  // Canary7 whether it landed before letting the picker scan again.
+  const GET_TIMEOUT_MS  = 30000;
+  const POST_TIMEOUT_MS = 120000;   // group-perform measured at up to 60s
+
+  async function _fetchWithDeadline(url, init, ms, method) {
+    const started = Date.now();
+    const ac = (typeof AbortController === 'function') ? new AbortController() : null;
+    let timer = null;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { ac && ac.abort(); } catch (_) {}
+        reject(Object.assign(new Error(`Canary7 did not answer in ${Math.round(ms / 1000)}s`), { _timeout: true }));
+      }, ms);
+    });
+    try {
+      return await Promise.race([fetch(url, ac ? Object.assign({}, init, { signal: ac.signal }) : init), deadline]);
+    } catch (e) {
+      // No HTTP answer at all (timeout, dropped Wi-Fi). Log it - these were invisible.
+      const err = e && e._timeout ? e : new Error(`Network error: ${(e && e.message) || e}`);
+      err._status = null; err._url = url; err._method = method;
+      err._elapsedMs = Date.now() - started;
+      reportPickError(err);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function apiGet(path, opts) {
     await waitForSession();
-    const res = await fetch(API_BASE + path, { method: 'GET', headers: mkHeaders() });
+    const res = await _fetchWithDeadline(API_BASE + path, { method: 'GET', headers: mkHeaders() }, GET_TIMEOUT_MS, 'GET');
     if (res.status === 401) {
       _showSessionExpired();
       throw new Error('Session expired');
@@ -1192,11 +1234,11 @@
 
   async function apiPost(path, data) {
     await waitForSession();
-    const res = await fetch(API_BASE + path, {
+    const res = await _fetchWithDeadline(API_BASE + path, {
       method: 'POST',
       headers: mkHeaders(),
       body: JSON.stringify(data),
-    });
+    }, POST_TIMEOUT_MS, 'POST');
     if (res.status === 401) {
       _showSessionExpired();
       throw new Error('Session expired');
@@ -1298,6 +1340,8 @@
           scan_count:     State.scanCount ?? null,
           progress:       State.pickProgress || null,
           response_code:  (body && typeof body.code === 'number') ? body.code : null,
+          // 4.19.2 - timeouts / network drops / slow performs carry how long it took.
+          elapsed_ms:     err._elapsedMs ?? null,
         },
       };
 
@@ -5351,6 +5395,22 @@
     // Fallback: accept item_code (universal identifier, always scannable)
     if (instr.item?.item_code?.toLowerCase() === key) return true;
 
+    // 4.19.2 - Canary7 hands back itemUnitOfMeasure: null on some instructions
+    // (seen 2026-12-03 on Lou Lou cluster job 2158876, every row). 4.19.1 then
+    // skipped every barcode on the item and accepted ONLY the SKU text, so the
+    // item's default EAN was refused as "Wrong item". With no UoM to go on,
+    // accept the references of the item's each-level UoM(s) - factor 1, or the
+    // only UoM the item has - but still never a carton/inner barcode.
+    if (!requiredUomId || !(instr.item?.itemUnitOfMeasures || []).some(u => u.id === requiredUomId)) {
+      const uoms = instr.item?.itemUnitOfMeasures || [];
+      const eachUoms = uoms.length === 1 ? uoms : uoms.filter(u => Number(u.factor || 1) === 1);
+      for (const u of eachUoms) {
+        for (const r of (u.itemUnitOfMeasureReference || [])) {
+          if (r.reference && r.reference.toLowerCase() === key) return true;
+        }
+      }
+    }
+
     return false;
   }
 
@@ -5383,7 +5443,19 @@
         .map(ct => (ct.container_number_prefix || '').toUpperCase())
         .filter(Boolean);
     }
-    return State.containerPrefixes.some(prefix => upper.startsWith(prefix));
+    // 4.19.2 - the prefix alone let item barcodes through as totes: the error
+    // log shows "Container Number www.veritroo.com / B0C7CWYPD2 / Lilac is not
+    // equal to the default Container Type Length" - a full perform round trip
+    // (and a red error) for something we can refuse instantly. When Canary7
+    // gives the type a container_number_length, the label must match it.
+    if (!State.containerPrefixes.some(prefix => upper.startsWith(prefix))) return false;
+    const types = (State.containerTypes || []).filter(ct =>
+      ct.container_number_prefix && upper.startsWith(String(ct.container_number_prefix).toUpperCase()));
+    if (!types.length) return true;          // no type detail to check against
+    return types.some(ct => {
+      const len = Number(ct.container_number_length) || 0;
+      return !len || upper.length === len;
+    });
   }
 
   // -- Fetch next instruction - try cache first, then API -------------------
@@ -5633,6 +5705,8 @@
   // therefore usually means "still working", so keep checking for up to
   // RECONCILE_WINDOW_MS before letting the picker scan again.
   const RECONCILE_WINDOW_MS = 120000;
+  // A single pick normally answers in 1-2s; anything over this per order is logged.
+  const SLOW_PERFORM_MS = 10000;
 
   async function reconcilePerform(instr, err) {
     const kind = classifyPerformError(err);
@@ -5750,7 +5824,16 @@
 
     if (!settle()) return;
     // Teach the estimator - only from a direct answer, never a reconcile.
-    if (Busy.active) Rate.learn(opts.orders || 1, Date.now() - Busy.active.startedAt, extraMs);
+    if (Busy.active) {
+      const took = Date.now() - Busy.active.startedAt;
+      Rate.learn(opts.orders || 1, took, extraMs);
+      // 4.19.2 - a move that worked but took a long time is the "takes
+      // forever" report; log it so it can be measured, not guessed at.
+      if (took > Math.max(SLOW_PERFORM_MS, (opts.orders || 1) * 1500)) {
+        reportPickError(Object.assign(new Error(`SLOW perform: ${Math.round(took / 1000)}s (${opts.orders || 1} order(s))`),
+          { _status: 200, _method: 'POST', _url: 'slow-perform', _elapsedMs: took }));
+      }
+    }
     const isJobDone     = result?.job_instruction === null;
     const isClusterDone = result?.is_cluster_job === true && isJobDone;
     await onLanded(result?.job_instruction, isJobDone, isClusterDone, null);
@@ -5761,6 +5844,13 @@
     if (msg.includes('belongs to another shipment') || msg.includes('1022')) {
       setScanFeedback('That tote belongs to another shipment - use a different tote', 'err');
       Voice.error('Wrong tote');
+    } else if (err?._body?.code === 1118 || /Outbound Status flow is not set/i.test(msg)) {
+      // 4.19.2 - code 1118 is not a broken flow on the device: it is what
+      // Canary7 says when this instruction's order line has ALREADY been
+      // picked (a duplicate instruction - e.g. the order was allocated twice,
+      // job 2158876 on 2026-12-03). Re-scanning can never succeed.
+      setScanFeedback('Canary7 says this line is already picked (duplicate pick). Put the item back and tell your supervisor - scanning again will not work.', 'err');
+      Voice.error('Already picked. Tell your supervisor');
     } else if (msg.includes('Less Units Picking')) {
       setScanFeedback('Canary7 wants the whole group in one go - pick all units, or use Short Pick', 'err');
       Voice.error('Pick all units');
@@ -5903,7 +5993,9 @@
         if (navigator.vibrate) navigator.vibrate([40, 40, 40]);
         return;
       }
-      setScanFeedback('Wrong item - scan again', 'err');
+      // 4.19.2 - show what was scanned: "wrong item" on the right product is
+      // only diagnosable from the floor if we can see the barcode it read.
+      setScanFeedback(`Wrong item (scanned ${barcode.trim()}) - scan again`, 'err');
       Audio.chime('error');
       Voice.error('Wrong item');
       if (navigator.vibrate) navigator.vibrate([60, 30, 60]);
@@ -6630,7 +6722,7 @@
     // '4.10.0' on a 4.10.1 file, so anyone checking the running build was told
     // the wrong answer. GM_info is absent in the Node test harness, hence the
     // literal fallback.
-    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.19.1',
+    VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '4.19.2',
     reportPickError,
     currentOperatorName,
     ERROR_LOG_URL,
@@ -6645,6 +6737,7 @@
     get groupCache() { return _groupCache; },
     isSameResumeJob, adoptSavedCart, pickProgressFromRows, applyCanary7Progress, refreshProgressFromCanary7, toteForPosition, pruneStaleCart, _resumePickFromState, savePickResumeState, loadPickResumeState,
     _onScan, onItemScan, onContainerScan, renderPickScreen, renderContainerScan,
+    verifyItem, validateContainerLabel, _showPerformError, apiGet, apiPost,
     renderJobSummary, onAcceptJob, onStartPicking, onShortPickConfirm, injectCSS,
   };
 
