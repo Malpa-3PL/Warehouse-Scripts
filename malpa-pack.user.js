@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Malpa Pack v5
 // @namespace    https://malpa.canary7.com
-// @version      5.3.1
+// @version      5.3.2
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
 // @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
-// @description  5.3.1 = Mispick, its supervisor lock and the footer colour legend switched off (flags, code kept); fixes the 5.3.0 open crash. 5.3 = tote-load failures always shown (wrong profile + another packer's job releases it) / between-orders extra-scan guard / Tools → Mispick with supervisor lock / footer Last shipment + last-digit colours. 5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
+// @description  5.3.2 = the between-orders extra-item question only after an order loads by itself (retained tote), for 3 s (was 8 s, and on every load). 5.3.1 = Mispick, its supervisor lock and the footer colour legend switched off (flags, code kept); fixes the 5.3.0 open crash. 5.3 = tote-load failures always shown (wrong profile + another packer's job releases it) / between-orders extra-scan guard / Tools → Mispick with supervisor lock / footer Last shipment + last-digit colours. 5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
@@ -52,7 +52,7 @@
 // ═════════════════════════════════════════════════════════════════════════════
 const __NL = (function () {
   'use strict';
-  const VERSION = '5.3.1';
+  const VERSION = '5.3.2';
   const ORIG = {
     fetch: (typeof fetch === 'function') ? fetch : null,
     gm: (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : undefined,
@@ -719,7 +719,7 @@ const __NL = (function () {
   'use strict';
   // 5.3.0: the main IIFE's own version. `VERSION` inside the NetLog IIFE above is not
   // in scope here; referencing it from buildUI threw ReferenceError on open.
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.1';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.2';
   // 5.3.1 — feature flags. The code stays in the script; false only turns it off.
   const SHOW_DIGIT_LEGEND = false;  // footer "Colours ▸" legend (the digit colouring itself stays on)
   const MISPICK_ENABLED   = false;  // Tools → ⚠ Mispick…
@@ -7600,7 +7600,7 @@ color: #b91c1c;
       }
 
       ShipmentCache.loadFromGPC(containers);
-      try { BO.noteLoaded(); } catch (_) {} // 5.3.0 — between-orders window starts now
+      try { BO.noteLoaded(!!opts.auto); } catch (_) {} // 5.3.0 — between-orders window starts now (5.3.2: auto loads only)
       ShipmentCache.sourceContainerNo = containerNo;
       TG.noteLoad(containerNo); // NETLOG nl.8
       _shipmentGen++; // v3.3.80 — a new shipment is now active
@@ -11633,10 +11633,17 @@ color: #b91c1c;
   //  A scan that does not match A passes straight through (no friction).
   //  Disarmed by the first unit counted to B, or WINDOW_MS after B loaded.
   //  EP's replay goes through onScan, so held scans are checked too.
+  //
+  //  5.3.2 — only when B loaded BY ITSELF (the retained tote's next order). A
+  //  packer who scans the next tote has moved on on purpose, and B's first
+  //  item was popping the "extra item" question whenever B shared a SKU with
+  //  A. A tote the packer loads disarms the guard. The window after an
+  //  automatic load is 3 s (was 8 s): long enough for the unit scanned in the
+  //  same breath as A's last, short enough not to catch B's own first item.
   // ═════════════════════════════════════════════════════════════════════════════
   var BO = (() => {
     const log = (e, d) => { try { if (typeof __NL !== 'undefined' && __NL) __NL.event(e, d); } catch (_) {} };
-    const WINDOW_MS = 8000;              // after order B is on screen
+    const WINDOW_MS = 3000;              // after order B is on screen (5.3.2: was 8000)
     const STALE_MS = 15 * 60 * 1000;     // A finished this long ago: forget it
     let armed = null;                    // { shipNo, tracks, t, bShip, bAt, done }
     let asking = false;
@@ -11651,10 +11658,13 @@ color: #b91c1c;
       armed = { shipNo, tracks: ShipmentCache.allItems.slice(), t: now(), bShip: null, bAt: null, done: false };
       log('bo_arm', { shipmentNo: shipNo, lines: armed.tracks.length });
     }
-    /** Called when a tote load puts a shipment on screen. */
-    function noteLoaded() {
+    /** Called when a tote load puts a shipment on screen. auto = the retained
+     *  tote's next order loaded by itself; anything else the packer loaded. */
+    function noteLoaded(auto) {
       const s = curShip();
-      if (armed && !armed.done && s && s !== armed.shipNo && armed.bShip !== s) { armed.bShip = s; armed.bAt = now(); }
+      if (!armed || armed.done || !s || s === armed.shipNo) return;
+      if (!auto) { armed.done = true; log('bo_disarm_manual_load', { a: armed.shipNo, b: s }); return; }
+      if (armed.bShip !== s) { armed.bShip = s; armed.bAt = now(); }
     }
     function active() {
       if (!armed || armed.done) return false;
