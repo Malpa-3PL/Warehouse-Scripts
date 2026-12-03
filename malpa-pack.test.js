@@ -46,6 +46,9 @@ function makeEl(tag) {
       if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
       c.parentNode = this; return c;
     },
+    prepend(...cs) { cs.reverse().forEach((c) => { c = typeof c === 'string' ? textNode(c) : c; if (c.parentNode) c.parentNode.removeChild(c); this.children.unshift(c); c.parentNode = this; }); },
+    before(...cs) { const p = this.parentNode; if (p) cs.forEach((c) => p.insertBefore(typeof c === 'string' ? textNode(c) : c, this)); },
+    after(...cs) { const p = this.parentNode; if (!p) return; let ref = this.nextSibling; cs.forEach((c) => { c = typeof c === 'string' ? textNode(c) : c; if (ref) p.insertBefore(c, ref); else p.appendChild(c); }); },
     get firstChild() { return this.children[0] || null; },
     get nextSibling() { const p = this.parentNode; if (!p) return null; return p.children[p.children.indexOf(this) + 1] || null; },
     get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === documentStub; },
@@ -66,7 +69,11 @@ function makeEl(tag) {
       ((this._listeners && this._listeners[type]) || []).slice().forEach((f) => f.call(this, ev));
     },
     click() { this._fire('click'); },
-    focus() {}, blur() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+    focus() {}, blur() {}, closest() { return null; },
+    _attrs: null,
+    setAttribute(k, v) { (this._attrs || (this._attrs = {}))[k] = String(v); if (k === 'id') this.id = String(v); else if (k === 'class') this.className = String(v); },
+    getAttribute(k) { return this._attrs && k in this._attrs ? this._attrs[k] : null; },
+    insertAdjacentHTML(_pos, html) { this._html += String(html); parseStub(html).forEach((c) => this.appendChild(c)); },
     querySelector(sel) { return findIn(this, sel); },
     querySelectorAll(sel) { return findAllIn(this, sel); },
     contains(n) { let hit = false; walk(this, (e) => { if (e === n) hit = true; }); return hit || n === this; },
@@ -230,6 +237,29 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   eq('VERSION constant matches @version', (/const VERSION = '([\d.]+)'/.exec(src) || [])[1], '5.3.0');
   eq('debug handle fallback VERSION', T.VERSION, '5.3.0');
   ok('footer version is not hard-coded any more', !/Malpa Pack 5\.\d\.\d<\/span>/.test(src));
+
+  console.log('\n1b. The pack screen actually builds');
+  // 5.3.0 shipped with `${VERSION}` in buildUI while VERSION lived only in the NetLog
+  // IIFE: a ReferenceError on open that no check caught. Build the real UI here.
+  // The bits of Canary7's page buildUI hangs off; without the tab bar it returns early.
+  const c7Page = (d) => {
+    const sb = d.createElement('div'); sb.className = 'sidebar'; d.body.appendChild(sb);
+    const bar = d.createElement('ul'); bar.className = 'nav nav-tabs'; d.body.appendChild(bar);
+  };
+  c7Page(doc);
+  let buildErr = null;
+  try { T.buildUI(); } catch (e) { buildErr = e; }
+  ok('buildUI runs without throwing', !buildErr, buildErr && (buildErr.name + ': ' + buildErr.message));
+  ok('buildUI mounted the pack view (did not bail early)', !!doc.getElementById('mp-tab-view'));
+  const foot = doc.querySelector('.mp-foot');
+  ok('footer shows the running version', !!foot && /Malpa Pack 5\.3\.0/.test(foot.innerHTML));
+  ({ T, sandbox, doc } = boot());
+  c7Page(doc);
+  T.openPack();
+  const errBox = doc.body.children.find((c) => /\[MalpaPack Error\]/.test(c.textContent || ''));
+  ok('openPack shows no error box', !errBox, errBox && errBox.textContent.slice(0, 160));
+  ok('openPack mounted the pack view', !!doc.getElementById('mp-tab-view'));
+  ({ T, sandbox, doc } = boot());   // fresh page for the rest
 
   console.log('\n2. JT.decide');
   const D = (o) => T.JT.decide(Object.assign({ me: 182, taken: () => false }, o));

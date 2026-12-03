@@ -717,6 +717,9 @@ const __NL = (function () {
 
 (function () {
   'use strict';
+  // 5.3.0: the main IIFE's own version. `VERSION` inside the NetLog IIFE above is not
+  // in scope here; referencing it from buildUI threw ReferenceError on open.
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.0';
   // NETLOG: route this script's network + console through the recorder above.
   const fetch = __NL.fetch;
   const GM_xmlhttpRequest = __NL.gm;
@@ -14228,10 +14231,11 @@ color: #b91c1c;
       // 10–11 Sep, so anyone checking the running build was told the wrong
       // answer with total confidence. GM_info is absent in the Node test
       // harness, hence the literal fallback.
-      VERSION: (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.0',
+      VERSION,
       Session, ShipmentCache, SourceToteCache, Workflow, get R() { return R; }, EventLog, PF, EP, FK, LV, TG, SL, AB, CF, FIN, JR, JT, SG, OB, UC,
       // 5.3.0 — between-orders guard, Mispick, footer Last shipment + digit colours
       BO, MP, LS, DC, DIGIT_COLOURS, onScan, onLoadTote, updateFooter,
+      buildUI, openPack,   // so the harness builds the real UI and a ReferenceError there fails the tests
       mispickHash: (code) => MP.sha256(code),   // make a SUPERVISOR_CODES entry on any desk
       unassignBlockedReason, syncUnassignBusy, flashNote, showMultiToteModal, renderShipCard, unitsInCurrentBox, refuseEmptyBoxClose, onCartonConfirmScan, showClosePrompt, updateCloseButtonReady, ExpectedCartonCache, PK, PT,
       // v3.7.0 — error log internals, so the pipeline can be inspected from
