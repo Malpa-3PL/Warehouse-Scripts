@@ -56,7 +56,9 @@
   IIFE). Adds feature flags at the top of the main IIFE; the code stays, `false` only
   turns it off: `SHOW_DIGIT_LEGEND = false` (no footer "Colours" legend; the digit
   colouring on the Shipment value, Last shipment button and order badge stays) and
-  `MISPICK_ENABLED = false` (no Tools → Mispick; a leftover `mp_mispick_lock_v1` is cleared
+  `MISPICK_ENABLED = false` (no Tools → Mispick) and `SUPERVISOR_CONFIRM_ENABLED = false`
+  (Mispick "Call a supervisor" becomes "Report mispick": no desk lock, no supervisor barcode,
+  straight to Correct error / False error). With either off, a leftover `mp_mispick_lock_v1` is cleared
   on boot and logged to NetLog as `mispick_lock_ignored`, so it can never lock a desk).
 - **v5.3.0 (3 Dec 2026, bench test findings):**
   - **Tote-load failures are never silent.** `setStatus()` and the Event Console have been
@@ -92,7 +94,7 @@
     a shipment number colours the footer Shipment value, the Last shipment button and the
     title-bar order badge (`DC`, `DIGIT_COLOURS`; a letter = no colour). Footer version now
     comes from `VERSION`.
-  - Offline tests: `node malpa-pack.test.js` (103 checks, including one that builds the real pack screen and the 5.3.1 flags in both states).
+  - Offline tests: `node malpa-pack.test.js` (112 checks, including one that builds the real pack screen and the 5.3.1 flags in both states).
 
 Still open (not in v5): part-packed guard (F1), item barcode in the tote box (F3), PF
 overlap watch ignoring `logging/*` (F5), multi-box card wording (F6). See handover §9.5.

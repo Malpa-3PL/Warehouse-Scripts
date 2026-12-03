@@ -4,7 +4,7 @@
 // @version      5.3.1
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
 // @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
-// @description  5.3.1 = Mispick and the footer colour legend switched off (flags, code kept); fixes the 5.3.0 open crash. 5.3 = tote-load failures always shown (wrong profile + another packer's job releases it) / between-orders extra-scan guard / Tools → Mispick with supervisor lock / footer Last shipment + last-digit colours. 5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
+// @description  5.3.1 = Mispick, its supervisor lock and the footer colour legend switched off (flags, code kept); fixes the 5.3.0 open crash. 5.3 = tote-load failures always shown (wrong profile + another packer's job releases it) / between-orders extra-scan guard / Tools → Mispick with supervisor lock / footer Last shipment + last-digit colours. 5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
@@ -722,7 +722,8 @@ const __NL = (function () {
   const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.1';
   // 5.3.1 — feature flags. The code stays in the script; false only turns it off.
   const SHOW_DIGIT_LEGEND = false;  // footer "Colours ▸" legend (the digit colouring itself stays on)
-  const MISPICK_ENABLED   = false;  // Tools → ⚠ Mispick… and its supervisor lock
+  const MISPICK_ENABLED   = false;  // Tools → ⚠ Mispick…
+  const SUPERVISOR_CONFIRM_ENABLED = false;  // Mispick "Call a supervisor": desk lock + supervisor barcode (Abort order has none)
   // NETLOG: route this script's network + console through the recorder above.
   const fetch = __NL.fetch;
   const GM_xmlhttpRequest = __NL.gm;
@@ -11998,6 +11999,15 @@ color: #b91c1c;
     }
 
     function callSupervisor() {
+      // 5.3.1 — supervisor confirmation off: no desk lock, no code to wait for.
+      // Straight to the outcome choice; nothing is written to storage.
+      if (!SUPERVISOR_CONFIRM_ENABLED) {
+        data = Object.assign({}, data, { supervisor: null, lockedAt: Date.now() });
+        log('mispick_review_no_supervisor', { shipmentNo: data.shipNo, tote: data.tote, desk: data.desk, user: data.user });
+        EventLog.err(`⚠ Mispick flagged on ${data.shipNo} — choose Correct error or False error.`);
+        show('review');
+        return;
+      }
       const lock = Object.assign({}, data, { lockedAt: Date.now() });
       writeLock(lock);
       log('mispick_lock', { shipmentNo: lock.shipNo, tote: lock.tote, desk: lock.desk, user: lock.user });
@@ -12015,21 +12025,22 @@ color: #b91c1c;
       const lock = readLock() || data || {};
       const noteEl = ov && ov.querySelector('.mp-mis-note');
       const note = noteEl ? String(noteEl.value || '').trim() : '';
+      const who = lock.supervisor || (SUPERVISOR_CONFIRM_ENABLED ? 'supervisor' : 'no supervisor scan');
       const rec = { outcome: kind, supervisor: lock.supervisor || null, shipmentNo: lock.shipNo, tote: lock.tote,
         packer: lock.user, desk: lock.desk, ms: Date.now() - (lock.lockedAt || lock.t || Date.now()), note };
       log('mispick_outcome', rec);
       try { if (typeof PK !== 'undefined') PK.upsert(Object.assign(lock.shipId ? { shipId: lock.shipId } : {}, { shipNo: lock.shipNo,
-        mispick: `${kind === 'correct' ? 'CORRECT error' : 'false error'} · ${lock.supervisor || 'supervisor'}${note ? ` · ${note}` : ''}` })); } catch (_) {}
+        mispick: `${kind === 'correct' ? 'CORRECT error' : 'false error'} · ${who}${note ? ` · ${note}` : ''}` })); } catch (_) {}
       clearLock();
       hide();
       if (kind === 'false') {
-        EventLog.ok(`Mispick on ${lock.shipNo}: false error (${lock.supervisor}). Carry on packing.`);
+        EventLog.ok(`Mispick on ${lock.shipNo}: false error (${who}). Carry on packing.`);
         if (ShipmentCache.shipmentHeader?.shipment_number !== lock.shipNo) {
-          flashNote(`Mispick cleared by ${lock.supervisor}. Scan tote ${lock.tote || ''} again to carry on with ${lock.shipNo}.`, 'warn', 15000);
+          flashNote(`Mispick cleared (${who}). Scan tote ${lock.tote || ''} again to carry on with ${lock.shipNo}.`, 'warn', 15000);
         }
         return;
       }
-      const why = `MISPICK confirmed by ${lock.supervisor}: ${lock.user || 'packer'} flagged ${lock.shipNo}${note ? ` (${note})` : ''}`;
+      const why = `MISPICK confirmed (${who}): ${lock.user || 'packer'} flagged ${lock.shipNo}${note ? ` (${note})` : ''}`;
       runCorrect(lock, why).catch(() => {});
     }
 
@@ -12132,7 +12143,7 @@ color: #b91c1c;
       if (mode === 'packer') {
         row.append(
           mk('▶ Continue packing', '#16a34a', '#fff', '#16a34a', 'mp-mis-continue', continuePacking),
-          mk('🔒 Call a supervisor', '#fff', '#b91c1c', '#b91c1c', 'mp-mis-call', callSupervisor));
+          mk(SUPERVISOR_CONFIRM_ENABLED ? '🔒 Call a supervisor' : '⚠ Report mispick', '#fff', '#b91c1c', '#b91c1c', 'mp-mis-call', callSupervisor));
       } else {
         const note = document.createElement('input');
         note.className = 'mp-mis-note'; note.type = 'text'; note.placeholder = 'Note (optional): what was wrong';
@@ -12153,15 +12164,15 @@ color: #b91c1c;
       const stale = readLock();
       if (!stale) return false;
       clearLock();
-      log('mispick_lock_ignored', { why: 'MISPICK_ENABLED is false', when, shipmentNo: stale.shipNo, review: !!stale.supervisor });
+      log('mispick_lock_ignored', { why: !MISPICK_ENABLED ? 'MISPICK_ENABLED is false' : 'SUPERVISOR_CONFIRM_ENABLED is false', when, shipmentNo: stale.shipNo, review: !!stale.supervisor });
       return true;
     }
-    if (!MISPICK_ENABLED) dropStaleLock('boot');
+    if (!MISPICK_ENABLED || !SUPERVISOR_CONFIRM_ENABLED) dropStaleLock('boot');
 
     function tick() {
       try {
         ensureButton();
-        if (!MISPICK_ENABLED) { dropStaleLock('tick'); return; }
+        if (!MISPICK_ENABLED || !SUPERVISOR_CONFIRM_ENABLED) { dropStaleLock('tick'); if (!MISPICK_ENABLED) return; }
         const lock = readLock();
         if (lock && !ov) {
           data = Object.assign({}, lock, { lines: lock.lines || [] });

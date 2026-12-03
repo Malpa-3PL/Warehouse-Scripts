@@ -442,7 +442,7 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   T.LS.close();
 
   console.log('\n8. MP: Mispick lock survives a refresh (MISPICK_ENABLED forced on)');
-  const MP_ON = { MISPICK_ENABLED: true };
+  const MP_ON = { MISPICK_ENABLED: true, SUPERVISOR_CONFIRM_ENABLED: true };
   ({ T, sandbox, doc } = boot(MP_ON));
   const route = {
     'job/job&expand=job_type&per-page=20': [{ id: 1868315, job_type_id: 76, created_at: 5, job_type: { name: 'Group 1 Cluster', job_class_id: 2 } },
@@ -531,6 +531,32 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   T.Session.phase = 'PACKING';
   T.MP.tick();
   ok('mispick on (flag flipped): Tools entry comes back', !!doc.querySelector('.mp-tool-mispick'));
+
+  // Supervisor confirmation off (Mispick forced on): no lock, no code, straight to the outcome.
+  ok('SUPERVISOR_CONFIRM_ENABLED is false in the script', /const SUPERVISOR_CONFIRM_ENABLED\s*=\s*false/.test(src));
+  const SUP_OFF = { MISPICK_ENABLED: true };
+  sharedLocal.setItem('mp_mispick_lock_v1', staleLock());
+  ({ T, sandbox, doc } = boot(SUP_OFF));
+  ok('supervisor off: stale lock cleared on boot', sharedLocal.getItem('mp_mispick_lock_v1') === null && !T.MP.locked);
+  c7Page(doc); T.buildUI();
+  stubFetch({});
+  T.ShipmentCache.clear();
+  T.ShipmentCache.loadFromGPC(gpc('321648', 1001171, 'O085', [child(801, 'NOSE-BK', 3)]));
+  T.Session.phase = 'PACKING';
+  T.MP.tick();
+  T.MP.open();
+  eq('supervisor off: Mispick still opens', T.MP.mode, 'packer');
+  const callBtn = doc.querySelector('.mp-mis-call');
+  ok('supervisor off: button says Report mispick, not Call a supervisor', !!callBtn && /Report mispick/.test(callBtn.textContent));
+  T.MP.callSupervisor();
+  eq('supervisor off: straight to the outcome screen', T.MP.mode, 'review');
+  ok('supervisor off: desk not locked, nothing stored', !T.MP.locked && sharedLocal.getItem('mp_mispick_lock_v1') === null);
+  T.MP.tick();
+  eq('supervisor off: tick leaves the review alone', T.MP.mode, 'review');
+  T.MP.outcome('false');
+  ok('supervisor off: outcome closes it', !T.MP.isOpen && !T.MP.locked);
+  const pk2 = JSON.parse(sharedLocal.getItem('mp_packed_orders') || '[]');
+  ok('supervisor off: row says no supervisor scan', pk2.some((row) => row.shipNo === '321648' && /no supervisor scan/.test(row.mispick || '')));
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);
