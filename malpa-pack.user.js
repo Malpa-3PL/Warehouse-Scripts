@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Malpa Pack v5
 // @namespace    https://malpa.canary7.com
-// @version      5.3.0
+// @version      5.3.1
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
 // @downloadURL  https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-pack.user.js
-// @description  5.3 = tote-load failures always shown (wrong profile + another packer's job releases it) / between-orders extra-scan guard / Tools → Mispick with supervisor lock / footer Last shipment + last-digit colours. 5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
+// @description  5.3.1 = Mispick and the footer colour legend switched off (flags, code kept); fixes the 5.3.0 open crash. 5.3 = tote-load failures always shown (wrong profile + another packer's job releases it) / between-orders extra-scan guard / Tools → Mispick with supervisor lock / footer Last shipment + last-digit colours. 5.2 = tote-scan triage (not ready → bookshelf popup / take a job from another packer once / wrong-profile popup). 5.1 = v5 + update consignment / Metabase via the VM / unassign guard / no empty-box close / distinct box-scan step / carton popup / packed-orders list / pack-time strip / Malpa web theme. Packing station for Canary7 WMS. v4 = 3.9.2 + NetLog recorder + SIBP print-first (print-OFF SIBP profile only) + early packing / units counter / focus keeper / long-order list + unfinished-tote guard / SIBP orders left / abort + are-you-sure on de-scan and manual close / wrong-item alarm / finishing-order card / split label queue + full reset when the profile changes + v5: self-heal an unassigned job, no stranded boxes, open-box rescue.
 // @author       Malpa 3PL
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
@@ -52,7 +52,7 @@
 // ═════════════════════════════════════════════════════════════════════════════
 const __NL = (function () {
   'use strict';
-  const VERSION = '5.3.0';
+  const VERSION = '5.3.1';
   const ORIG = {
     fetch: (typeof fetch === 'function') ? fetch : null,
     gm: (typeof GM_xmlhttpRequest === 'function') ? GM_xmlhttpRequest : undefined,
@@ -719,7 +719,10 @@ const __NL = (function () {
   'use strict';
   // 5.3.0: the main IIFE's own version. `VERSION` inside the NetLog IIFE above is not
   // in scope here; referencing it from buildUI threw ReferenceError on open.
-  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.0';
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '5.3.1';
+  // 5.3.1 — feature flags. The code stays in the script; false only turns it off.
+  const SHOW_DIGIT_LEGEND = false;  // footer "Colours ▸" legend (the digit colouring itself stays on)
+  const MISPICK_ENABLED   = false;  // Tools → ⚠ Mispick… and its supervisor lock
   // NETLOG: route this script's network + console through the recorder above.
   const fetch = __NL.fetch;
   const GM_xmlhttpRequest = __NL.gm;
@@ -6800,7 +6803,7 @@ color: #b91c1c;
       <span class="mp-fi">Shipment <strong id="mp-f-ship">—</strong></span>
       <span class="mp-fi-sep">|</span>
       <span class="mp-fi mp-ls-slot" id="mp-ls-slot"></span>
-      <span class="mp-fi mp-dc-slot" id="mp-dc-slot"></span>
+      ${SHOW_DIGIT_LEGEND ? '<span class="mp-fi mp-dc-slot" id="mp-dc-slot"></span>' : ''}
       <span class="mp-fi" style="margin-left:auto; color:var(--c7-muted2)">Malpa Pack ${VERSION}</span>`;
 
     layout.append(left, right);
@@ -6813,7 +6816,7 @@ color: #b91c1c;
     // Inject view into body — fixed positioned overlay
     document.body.appendChild(view);
     // 5.3.0 — footer Last shipment + digit colour legend (LS / DC are defined further down).
-    const _lsAttach = (n = 0) => { try { if (typeof LS !== 'undefined' && LS && typeof DC !== 'undefined' && DC) { LS.attach(foot.querySelector('#mp-ls-slot')); DC.attach(foot.querySelector('#mp-dc-slot')); } else if (n < 50) setTimeout(() => _lsAttach(n + 1), 200); } catch (_) {} };
+    const _lsAttach = (n = 0) => { try { if (typeof LS !== 'undefined' && LS && typeof DC !== 'undefined' && DC) { LS.attach(foot.querySelector('#mp-ls-slot')); if (SHOW_DIGIT_LEGEND) DC.attach(foot.querySelector('#mp-dc-slot')); } else if (n < 50) setTimeout(() => _lsAttach(n + 1), 200); } catch (_) {} };
     _lsAttach();
     positionTabView(view);
     window.addEventListener('resize', () => positionTabView(view));
@@ -11887,6 +11890,7 @@ color: #b91c1c;
     function ensureButton() {
       const menu = document.getElementById('mp-tools-menu');
       if (!menu) return;
+      if (!MISPICK_ENABLED) { if (btn) { try { btn.remove(); } catch (_) {} btn = null; } return; }   // 5.3.1 flag
       if (!(btn && btn.isConnected && menu.contains(btn))) {
         btn = document.createElement('button');
         btn.type = 'button';
@@ -11917,7 +11921,7 @@ color: #b91c1c;
     }
 
     function open() {
-      if (!canOpen() || ov) return;
+      if (!MISPICK_ENABLED || !canOpen() || ov) return;   // 5.3.1 flag
       data = snapshot();
       log('mispick_open', { shipmentNo: data.shipNo, tote: data.tote });
       show('packer');
@@ -12143,9 +12147,21 @@ color: #b91c1c;
     }
 
     /** Restores the lock (or the review) after a refresh; keeps the Tools button. */
+    // 5.3.1 — with Mispick switched off, a lock left in storage (bench testing, or a
+    // desk that ran a build with it on) must not lock the desk: drop it and say so.
+    function dropStaleLock(when) {
+      const stale = readLock();
+      if (!stale) return false;
+      clearLock();
+      log('mispick_lock_ignored', { why: 'MISPICK_ENABLED is false', when, shipmentNo: stale.shipNo, review: !!stale.supervisor });
+      return true;
+    }
+    if (!MISPICK_ENABLED) dropStaleLock('boot');
+
     function tick() {
       try {
         ensureButton();
+        if (!MISPICK_ENABLED) { dropStaleLock('tick'); return; }
         const lock = readLock();
         if (lock && !ov) {
           data = Object.assign({}, lock, { lines: lock.lines || [] });

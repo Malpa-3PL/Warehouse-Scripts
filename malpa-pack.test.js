@@ -172,7 +172,14 @@ const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64').replace(/=+
 sharedLocal.setItem('access_token', `${b64({ alg: 'none' })}.${b64({ user: { wms_id: 182 } })}.sig`);
 sharedLocal.setItem('username', 'Test Packer');
 
-function boot() {
+// flags: e.g. { MISPICK_ENABLED: true } turns a shipped-off feature on for its own tests.
+function boot(flags) {
+  let code = src;
+  for (const [k, v] of Object.entries(flags || {})) {
+    const re = new RegExp('(const ' + k + '\\s*=\\s*)(true|false)');
+    if (!re.test(code)) throw new Error('flag not found in script: ' + k);
+    code = code.replace(re, '$1' + String(!!v));
+  }
   const doc = makeDocument();
   function MO() {} MO.prototype.observe = () => {}; MO.prototype.disconnect = () => {};
   const sandbox = {
@@ -195,7 +202,7 @@ function boot() {
   sandbox.window = sandbox;
   sandbox.getComputedStyle = () => ({ getPropertyValue: () => '' });
   vm.createContext(sandbox);
-  vm.runInContext(src, sandbox, { filename: SCRIPT });
+  vm.runInContext(code, sandbox, { filename: SCRIPT });
   const T = sandbox.window[GLOBAL];
   if (!T) throw new Error('script did not expose window.' + GLOBAL);
   return { T, sandbox, doc };
@@ -233,9 +240,9 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
 
   console.log('\n1. Boot and version');
   ok('script exposed its internals', !!T);
-  eq('@version is 5.3.0', (/@version\s+([\d.]+)/.exec(src) || [])[1], '5.3.0');
-  eq('VERSION constant matches @version', (/const VERSION = '([\d.]+)'/.exec(src) || [])[1], '5.3.0');
-  eq('debug handle fallback VERSION', T.VERSION, '5.3.0');
+  eq('@version is 5.3.1', (/@version\s+([\d.]+)/.exec(src) || [])[1], '5.3.1');
+  eq('VERSION constant matches @version', (/const VERSION = '([\d.]+)'/.exec(src) || [])[1], '5.3.1');
+  eq('debug handle fallback VERSION', T.VERSION, '5.3.1');
   ok('footer version is not hard-coded any more', !/Malpa Pack 5\.\d\.\d<\/span>/.test(src));
 
   console.log('\n1b. The pack screen actually builds');
@@ -252,7 +259,7 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   ok('buildUI runs without throwing', !buildErr, buildErr && (buildErr.name + ': ' + buildErr.message));
   ok('buildUI mounted the pack view (did not bail early)', !!doc.getElementById('mp-tab-view'));
   const foot = doc.querySelector('.mp-foot');
-  ok('footer shows the running version', !!foot && /Malpa Pack 5\.3\.0/.test(foot.innerHTML));
+  ok('footer shows the running version', !!foot && /Malpa Pack 5\.3\.1/.test(foot.innerHTML));
   ({ T, sandbox, doc } = boot());
   c7Page(doc);
   T.openPack();
@@ -434,7 +441,9 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   ok('popover lists the lines', T.LS.isOpen && /NOSE-BK/.test(doc.body.querySelector('.mp-ls-pop').innerHTML));
   T.LS.close();
 
-  console.log('\n8. MP: Mispick lock survives a refresh');
+  console.log('\n8. MP: Mispick lock survives a refresh (MISPICK_ENABLED forced on)');
+  const MP_ON = { MISPICK_ENABLED: true };
+  ({ T, sandbox, doc } = boot(MP_ON));
   const route = {
     'job/job&expand=job_type&per-page=20': [{ id: 1868315, job_type_id: 76, created_at: 5, job_type: { name: 'Group 1 Cluster', job_class_id: 2 } },
       { id: 1869717, job_type_id: 126, created_at: 6, job_type: { name: 'Cluster - Packing', job_class_id: 4 } }],
@@ -463,7 +472,7 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   ok('tote for another position resolved', n('shipment/shipment-container&shipment_header_id=859298') === 1);
   T.MP.callSupervisor();
   ok('locked', T.MP.locked && T.MP.mode === 'locked');
-  ({ T, sandbox, doc } = boot());   // refresh
+  ({ T, sandbox, doc } = boot(MP_ON));   // refresh
   ok('nothing on screen before the restore tick', !T.MP.isOpen);
   T.MP.tick();
   ok('after a refresh the lock is back', T.MP.isOpen && T.MP.mode === 'locked');
@@ -475,7 +484,7 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   eq('sha256 is upper-cased and trimmed like the barcode', await T.MP.sha256('  mpsup-test-abc123 '), want);
   T.MP.unlockAs('Test Supervisor');
   ok('after a valid code: review screen, still locked until an outcome', T.MP.mode === 'review' && T.MP.locked);
-  ({ T, sandbox, doc } = boot());   // refresh during the review
+  ({ T, sandbox, doc } = boot(MP_ON));   // refresh during the review
   T.MP.tick();
   eq('a refresh during review comes back to the review', T.MP.mode, 'review');
   stubFetch({});
@@ -483,6 +492,45 @@ function clearOverlays(T, doc) { try { T.JT.closePopup(); } catch (_) {} doc.bod
   ok('False error: unlocked and closed', !T.MP.locked && !T.MP.isOpen);
   const pk = JSON.parse(sharedLocal.getItem('mp_packed_orders') || '[]');
   ok('outcome recorded on the packed-orders row', pk.some((row) => row.shipNo === '321648' && /false error/.test(row.mispick || '')));
+
+  console.log('\n9. Shipped flags are off (5.3.1)');
+  ok('SHOW_DIGIT_LEGEND is false in the script', /const SHOW_DIGIT_LEGEND\s*=\s*false/.test(src));
+  ok('MISPICK_ENABLED is false in the script', /const MISPICK_ENABLED\s*=\s*false/.test(src));
+  // Legend off: no slot, no Colours toggle. The digit colouring itself stays.
+  ({ T, sandbox, doc } = boot());
+  c7Page(doc); T.buildUI();
+  await sleep(30);
+  ok('legend off: no colour slot in the footer', !doc.getElementById('mp-dc-slot'));
+  ok('legend off: no Colours toggle', !doc.querySelector('.mp-dc-btn'));
+  ok('legend off: Last shipment slot still there', !!doc.getElementById('mp-ls-slot'));
+  eq('legend off: last-digit colour still worked out', T.DC.colourFor('321641'), 'orange');
+  ({ T, sandbox, doc } = boot({ SHOW_DIGIT_LEGEND: true }));
+  c7Page(doc); T.buildUI();
+  await sleep(30);
+  ok('legend on (flag flipped): Colours toggle comes back', !!doc.querySelector('.mp-dc-btn'));
+  // Mispick off: a lock left in storage must not lock the desk; no Tools entry.
+  const staleLock = () => JSON.stringify({ shipNo: '321648', tote: 'O085', at: Date.now(), lines: [] });
+  sharedLocal.setItem('mp_mispick_lock_v1', staleLock());
+  ({ T, sandbox, doc } = boot());
+  ok('mispick off: stale lock cleared on boot', sharedLocal.getItem('mp_mispick_lock_v1') === null);
+  ok('mispick off: desk not locked', !T.MP.locked);
+  c7Page(doc); T.buildUI();
+  T.ShipmentCache.clear();
+  T.ShipmentCache.loadFromGPC(gpc('321648', 1001171, 'O085', [child(801, 'NOSE-BK', 3)]));
+  T.Session.phase = 'PACKING';
+  sharedLocal.setItem('mp_mispick_lock_v1', staleLock());
+  T.MP.tick();
+  ok('mispick off: a lock that turns up later is dropped, no overlay', !T.MP.isOpen && sharedLocal.getItem('mp_mispick_lock_v1') === null);
+  ok('mispick off: no Mispick entry in Tools', !doc.querySelector('.mp-tool-mispick'));
+  T.MP.open();
+  ok('mispick off: open() does nothing', !T.MP.isOpen);
+  ({ T, sandbox, doc } = boot(MP_ON));
+  c7Page(doc); T.buildUI();
+  T.ShipmentCache.clear();
+  T.ShipmentCache.loadFromGPC(gpc('321648', 1001171, 'O085', [child(801, 'NOSE-BK', 3)]));
+  T.Session.phase = 'PACKING';
+  T.MP.tick();
+  ok('mispick on (flag flipped): Tools entry comes back', !!doc.querySelector('.mp-tool-mispick'));
 
   console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
   process.exit(fail === 0 ? 0 : 1);

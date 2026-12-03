@@ -51,6 +51,13 @@
   - After a hand-off the status line says "Last order NOT finished — it has gone to
     Exceptions" instead of "✓ Shipment complete".
 
+- **v5.3.1 (3 Dec 2026, after the first desk test):** fixes the open crash in 5.3.0
+  (`ReferenceError: VERSION is not defined`: VERSION was only declared inside the NetLog
+  IIFE). Adds feature flags at the top of the main IIFE; the code stays, `false` only
+  turns it off: `SHOW_DIGIT_LEGEND = false` (no footer "Colours" legend; the digit
+  colouring on the Shipment value, Last shipment button and order badge stays) and
+  `MISPICK_ENABLED = false` (no Tools → Mispick; a leftover `mp_mispick_lock_v1` is cleared
+  on boot and logged to NetLog as `mispick_lock_ignored`, so it can never lock a desk).
 - **v5.3.0 (3 Dec 2026, bench test findings):**
   - **Tote-load failures are never silent.** `setStatus()` and the Event Console have been
     invisible since 5.1.4, so several failure paths ended on a blank "No Container Loaded".
@@ -85,7 +92,7 @@
     a shipment number colours the footer Shipment value, the Last shipment button and the
     title-bar order badge (`DC`, `DIGIT_COLOURS`; a letter = no colour). Footer version now
     comes from `VERSION`.
-  - Offline tests: `node malpa-pack.test.js` (90 checks, including one that builds the real pack screen).
+  - Offline tests: `node malpa-pack.test.js` (103 checks, including one that builds the real pack screen and the 5.3.1 flags in both states).
 
 Still open (not in v5): part-packed guard (F1), item barcode in the tote box (F3), PF
 overlap watch ignoring `logging/*` (F5), multi-box card wording (F6). See handover §9.5.
