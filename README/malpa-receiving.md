@@ -18,10 +18,12 @@
 
 1. Injects a **"Malpa Receiving"** item into C7's left sidebar.
 2. Tapping it opens a new C7 tab with our own UI (C7's own tabs keep working alongside it).
-3. Operator scans a **receipt number** → the script fetches the receipt **once** and caches every detail line.
+3. Optionally picks a **company** first (type to search, tap a row; remembered for the session). With a company picked, tapping **Receipt Number** lists that company's **open** receipts (`receiving/receipt-header&company_id=…&close=1` — `close=1` means *open only*), filtered as they type. Either way the operator can still just scan a **receipt number** → the script fetches the receipt **once** and caches every detail line.
 4. Per item: **scan item barcode** → UoM auto-selected from the scanned reference → **type quantity** → (batch + expiry if the item is batch-tracked) → **check digit** on the suggested location, or **scan/type a location** if C7 suggested none.
 5. **Check In** posts the receive, then **re-fetches the receipt from C7** so lines-completed / units-open are live for every operator on the same receipt.
 6. A **History** button opens a scrollable table of everything already booked against this receipt — user, item, location, quantity, time.
+
+**Look (2.7.0):** colours, type, borders and corners match the Malpa portal (wms.malpasoft.com `tokens.css`, light theme) — coral fill with dark text on the primary button, blue focus ring, 8px corners. Layout, sizes and spacing are unchanged. Tokens are scoped to `#mrc-root` so they never touch Canary7's own page.
 
 If you only read one thing: **the script is a single-screen progressive form driven by `State.stage`, every render rebuilds the DOM from scratch, and the one primary button always performs whatever the current stage is.**
 
@@ -148,13 +150,15 @@ Populated by `render()`. `R` is wiped to `{}` on close. Also holds the C7 tab re
 
 This is the most load-bearing rule in the script and it is counter-intuitive.
 
-> **`quantity` on check-in is in BASE units. `item_unit_of_measure_id` merely names the UoM.**
+> **Since 2.6.1: `quantity` on check-in is in the SELECTED UoM — Canary7 multiplies it by the factor itself.**
 
-A 100-each line received as **10 cartons** with **factor 6** posts `quantity: 60`. `open_quantity` goes 100 → 40.
+Up to 2.6.0 Canary7 read `quantity` as base units (60 + the carton UoM id → 60 eaches). Canary7 changed this: it now multiplies by the factor, so the same post booked 360. The script now converts at the wire.
+
+A 100-each line received as **10 cartons** with **factor 6**: the operator types **60**, the script posts `quantity: 10` (60 ÷ 6) with the carton UoM id, C7 books 60. `open_quantity` goes 100 → 40.
 
 Consequences:
 
-- The operator types **UoM units**; the script multiplies by `factor` before posting.
+- The operator types **base units (eaches)**. Everything on screen and every `open_quantity` comparison stays in base units; only `postCheckin` (`toUomQty`) divides by `factor`.
 - **A quantity that doesn't divide evenly by the factor is an error.** Factor 6 and the operator types 13 → reject, don't round. This check is in the `8. QUANTITY` section.
 - `total` in the check-in **response** is the **receipt-wide** remaining open quantity, not the line's. Don't display it as a line figure.
 
@@ -291,7 +295,7 @@ Minimum before pushing:
 
 1. `node --check malpa-receiving.user.js`
 2. Open the tab, close it — **other C7 tabs still clickable afterwards**, including when ours is the only other tab.
-3. Receive a non-UoM item. Then a factor-6 item as cartons — confirm `open_quantity` drops by `qty * 6`.
+3. Receive a non-UoM item. Then a factor-6 item as cartons — type 60 — confirm `open_quantity` drops by **60**, not 360.
 4. Type a non-divisible quantity → must be rejected.
 5. An item whose line is fully received → must reach the type-`OVER` path, not a roadblock.
 6. An item whose suggested location is `NEW` → blank field, red note, no suggestion.
