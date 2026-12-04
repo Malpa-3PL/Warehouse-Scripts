@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Receiving
 // @namespace    https://malpa.canary7.com
-// @version      2.6.0
+// @version      2.7.0
 // @description  Fast single-screen receiving for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-receiving.user.js
@@ -22,6 +22,21 @@
   const WMS_BASE     = 'https://malpa.canary7.com/inbound/api/wms/v1/';
   const WAREHOUSE_ID = 10;
 
+  // 2.7.0 start screen: optional Company field + open-receipt picker.
+  // Both routes measured live 4 Dec 2026 (and in the portal's own clients):
+  //   configuration/company&per-page=200        - default page is only 20 rows,
+  //                                               the tenant holds ~96
+  //   receiving/receipt-header&company_id=46&close=1&sort=-created_at
+  //     -> open receipts only (status 101 checkin pending / 103 putaway
+  //        pending). `close` is INVERTED: close=1 means OPEN ONLY. A bare
+  //        company_id= scopes it; filters=company_id:... is silently ignored.
+  // The warehouse comes from the x-warehouse-id header, like every call here.
+  const COMPANY_PAGE_SIZE   = 200;
+  const OPEN_RCPT_PAGE_SIZE = 100;
+  const LIST_MAX_PAGES      = 10;
+  const OPEN_RCPT_TTL_MS    = 60 * 1000;   // re-ask after a minute: receipts close
+  const RCPT_STATUS_LABEL   = { 101: 'Check-in pending', 103: 'Putaway pending' };
+
   // Receipt history paging (receiving/receipt-container).
   const LOG_PAGE_SIZE = 200;
   const LOG_MAX_PAGES = 10;
@@ -37,11 +52,17 @@
   // existing home - do not suggest anything, make the operator scan a bin.
   const NO_LOCATION_TOKENS = ['new', 'n/a', 'none', ''];
 
-  // QUANTITY SEMANTICS - confirmed against a live factor-6 receive:
-  // `quantity` on checkin is in BASE units, NOT in the selected UoM. A 100-each
-  // line received as 10 cartons (factor 6) posts quantity=60 with the carton
-  // item_unit_of_measure_id, and open_quantity drops 100 -> 40. So the number
+  // QUANTITY SEMANTICS
+  // The operator types BASE units (eaches) and every figure on screen, every
+  // check and every open_quantity comparison stays in base units. That number
   // must divide evenly by the factor whenever that factor is > 1.
+  //
+  // 2.6.1 - Canary7 CHANGED checkin. Up to 2.6.0 `quantity` was read as base
+  // units (60 + carton uom id, factor 6 -> open_quantity 100 -> 40). Canary7 now
+  // reads `quantity` in the SELECTED UoM and multiplies it by the factor itself,
+  // so 60 went in as 360. postCheckin therefore converts at the wire - it posts
+  // qty / factor (60 -> 10 cartons) and C7's multiply lands the same 60 eaches.
+  // Nothing else in the script changed units.
 
   // The receipt_detail object C7 expects inside the checkin body - EXACTLY these
   // keys. The header expand hangs a nested `item` off each detail; sending that
@@ -213,8 +234,9 @@
       <div style="font-size:13px;color:rgba(255,255,255,.75);line-height:1.5">
         Your C7 session has timed out.<br>Log back in to continue receiving.
       </div>
-      <button id="mrc-sess-x" style="margin-top:8px;padding:11px 22px;background:#20a8d8;color:#fff;
-        border:none;font-size:14px;font-family:Roboto,sans-serif;cursor:pointer">Dismiss</button>`;
+      <button id="mrc-sess-x" style="margin-top:8px;padding:11px 22px;background:#f26247;color:#14153f;
+        border:none;border-radius:8px;font-size:14px;font-weight:500;
+        font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;cursor:pointer">Dismiss</button>`;
     root.style.position = 'relative';
     root.appendChild(b);
     document.getElementById('mrc-sess-x')?.addEventListener('click', () => {
@@ -254,6 +276,19 @@
     })(),
     lastItem: null,
 
+    // 2.7.0 start screen. The chosen company survives New receipt and a page
+    // reload (sessionStorage), so a run of one client's receipts is one pick.
+    // { id, code } or null. Optional - scanning a receipt never needs it.
+    company: (() => {
+      try {
+        const v = JSON.parse(sessionStorage.getItem('mrc_company') || 'null');
+        return v && v.id ? v : null;
+      } catch (_) { return null; }
+    })(),
+    companies: null,      // [{ id, code, desc }] once loaded
+    companiesErr: '',
+    openRcpts: {},        // companyId -> { rows, at, busy, err, p }
+
     done: 0,
     failedItems: [],
     busy: null,        // label shown while an async step runs
@@ -285,9 +320,9 @@
   let R = {};
 
   // ---------------------------------------------------------------------------
-  // 3. CSS  (C7's own form tokens: .form-control padding .5rem .75rem,
-  //          border 1px #e1e6ef, focus #8ad4ee, readonly bg #e1e6ef,
-  //          .card-header bg #f9f9fa, heading #374767)
+  // 3. CSS  (2.7.0: the Malpa portal's look - wms.malpasoft.com tokens.css,
+  //          light theme. Same layout, sizes and spacing as before; only the
+  //          colours, typeface, borders and corners changed.)
   // ---------------------------------------------------------------------------
 
   function injectCSS() {
@@ -297,22 +332,31 @@
     s.textContent = `
       #mrc-tab-view {
         display:flex; flex-direction:column; height:calc(100vh - 55px);
-        max-height:100vh; overflow:hidden; background:#f0f3f6; padding:0; position:relative;
+        max-height:100vh; overflow:hidden; background:var(--mrc-bg-page); padding:0; position:relative;
       }
       #mrc-root {
         flex:1; display:flex; flex-direction:column; overflow:hidden; min-width:0;
-        font-family:Roboto,sans-serif; font-size:.875rem; color:#374767; box-sizing:border-box;
+        font-family:var(--mrc-font); font-size:.875rem; color:var(--mrc-text); box-sizing:border-box;
       }
       #mrc-root *, #mrc-root *::before, #mrc-root *::after { box-sizing:border-box; }
 
-      /* ---- Malpa design tokens (2.5.0) ----
+      /* ---- Malpa design tokens ----
          Copied from the Malpa portal's tokens.css (light theme - Canary7 has no
-         dark mode). They style ONLY the text this script adds itself: hints,
-         feedback, banners, the keep rows and the suggested location. C7's own
-         form chrome (labels, inputs, buttons) keeps C7's look on purpose.
-         Inter is self-hosted on the portal and cannot be loaded here, so the
-         stack falls through to system-ui - Roboto on the TC51s. */
+         dark mode). Since 2.7.0 they style the WHOLE screen, not just the text
+         this script adds. Inter is self-hosted on the portal and cannot be
+         loaded here, so the stack falls through to system-ui - Roboto on the
+         TC51s. Portal rules kept: the coral is a FILL under dark text, never
+         text on white (3.18:1); focus is blue, never the brand colour. */
       #mrc-root {
+        /* Scoped to #mrc-root, not :root - they must not leak into Canary7. */
+        --mrc-bg-page:#f3f4f7; --mrc-surface:#ffffff; --mrc-subtle:#f8f9fb;
+        --mrc-hover:#eef0f4; --mrc-sunken:#e8eaef;
+        --mrc-border:#e2e4ea; --mrc-border-strong:#c9cdd6;
+        --mrc-faint:#9497a3;
+        --mrc-brand:#f26247; --mrc-brand-hover:#e0543b; --mrc-brand-subtle:#fdece7;
+        --mrc-on-brand:#14153f; --mrc-focus:#4f7cff;
+        --mrc-r:8px;
+        --mrc-hairline:0 1px 2px rgb(20 21 63 / .05);
         --mrc-font:'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
         --mrc-text:#14153f; --mrc-muted:#5f6372;
         --mrc-ok-bg:#def4e6;   --mrc-ok-fg:#186a3c;
@@ -338,28 +382,42 @@
       .mrc-pill.info { background:var(--mrc-info-bg); color:var(--mrc-info-fg); }
       .mrc-pill.crit { background:var(--mrc-crit-bg); color:var(--mrc-crit-fg); }
       .mrc-pill.ok   { background:var(--mrc-ok-bg);   color:var(--mrc-ok-fg); }
+      .mrc-pill.warn { background:var(--mrc-warn-bg); color:var(--mrc-warn-fg); }
+
+      /* 2.7.0 company field: the input plus a clear button inside its right edge. */
+      .mrc-co-wrap { position:relative; }
+      .mrc-co-wrap .mrc-fc { padding-right:44px; }
+      .mrc-co-x {
+        position:absolute; top:50%; right:4px; transform:translateY(-50%);
+        width:36px; height:36px; border:0; border-radius:var(--mrc-r-sm);
+        background:transparent; color:var(--mrc-muted); font-size:20px; line-height:1;
+        cursor:pointer; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+      }
+      .mrc-co-x:active { background:var(--mrc-hover); }
+      .mrc-co-x:focus-visible { outline:2px solid var(--mrc-focus); outline-offset:-2px; }
 
       /* 2.6.0 item picker: the receipt's lines under the item field. Inline (not
          floating) so it can never be clipped by the card's overflow. */
       .mrc-ipick {
-        margin-top:4px; border:1px solid #e1e6ef; background:#fff; max-height:42vh;
+        margin-top:4px; border:1px solid var(--mrc-border); background:var(--mrc-surface); max-height:42vh;
+        border-radius:var(--mrc-r); box-shadow:var(--mrc-hairline);
         overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
       }
       .mrc-ipick[hidden] { display:none; }
       .mrc-ipick-row {
         display:flex; align-items:center; gap:8px; width:100%; text-align:left;
-        border:0; border-bottom:1px solid #eef1f5; background:#fff; padding:7px 10px;
+        border:0; border-bottom:1px solid var(--mrc-border); background:var(--mrc-surface); padding:7px 10px;
         min-height:46px; font-family:var(--mrc-font); cursor:pointer;
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
       .mrc-ipick-row:last-child { border-bottom:0; }
-      .mrc-ipick-row:active { background:#e8f6fb; }
+      .mrc-ipick-row:active { background:var(--mrc-hover); }
       .mrc-ipick-row:disabled { opacity:.55; cursor:default; }
       .mrc-ipick-main { flex:1; min-width:0; }
       .mrc-ipick-code, .mrc-ipick-desc {
         display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
       }
-      .mrc-ipick-code { font-size:15px; font-weight:600; color:#374767; }
+      .mrc-ipick-code { font-size:15px; font-weight:600; color:var(--mrc-text); }
       .mrc-ipick-desc { font-size:var(--mrc-t-xs); color:var(--mrc-muted); }
       .mrc-ipick-empty { padding:8px 10px; font-size:var(--mrc-t-sm); color:var(--mrc-muted); font-family:var(--mrc-font); }
       .mrc-sub { font-size:var(--mrc-t-xs); color:var(--mrc-muted); }
@@ -373,33 +431,35 @@
       /* ---- card ---- */
       .mrc-card {
         flex:1; min-height:0; display:flex; flex-direction:column;
-        background:#fff; border:1px solid #e1e6ef;
+        background:var(--mrc-surface); border:1px solid var(--mrc-border);
+        border-radius:var(--mrc-r); box-shadow:var(--mrc-hairline); overflow:hidden;
       }
       /* No title bar - the space goes to the fields. Just the running totals. */
       .mrc-card-hdr {
         flex-shrink:0; display:flex; align-items:center; gap:8px;
-        padding:.4rem .75rem; background:#f9f9fa; border-bottom:1px solid #e1e6ef;
+        padding:.4rem .75rem; background:var(--mrc-subtle); border-bottom:1px solid var(--mrc-border);
       }
       .mrc-card-meta {
         flex:1; font-size:12px; color:var(--mrc-text); font-weight:var(--mrc-fw-medium);
         white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
       }
-      .mrc-prog { height:2px; background:#e1e6ef; flex-shrink:0; }
-      .mrc-prog-fill { height:2px; background:#20a8d8; transition:width .3s ease; }
+      .mrc-prog { height:2px; background:var(--mrc-border); flex-shrink:0; }
+      .mrc-prog-fill { height:2px; background:var(--mrc-brand); transition:width .3s cubic-bezier(.2,.8,.2,1); }
 
       /* ---- receipt history dropdown ---- */
       .mrc-hist-btn {
-        flex-shrink:0; border:1px solid #e1e6ef; background:#fff; color:#20a8d8;
-        font-size:12px; font-family:Roboto,sans-serif; padding:3px 9px; cursor:pointer;
+        flex-shrink:0; border:1px solid var(--mrc-border-strong); background:var(--mrc-surface);
+        color:var(--mrc-text); border-radius:var(--mrc-r-sm); font-weight:var(--mrc-fw-medium);
+        font-size:12px; font-family:var(--mrc-font); padding:3px 9px; cursor:pointer;
         display:inline-flex; align-items:center; gap:5px; line-height:1.4;
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
-      .mrc-hist-btn:active { background:#f0f8fd; }
+      .mrc-hist-btn:active { background:var(--mrc-hover); }
       .mrc-hist-btn .car { font-size:9px; }
       /* overflow:auto on BOTH axes - autosized columns are allowed to run wider
          than the panel and scroll sideways rather than squashing item codes. */
       .mrc-hist {
-        flex-shrink:0; border-bottom:1px solid #e1e6ef; background:#fbfcfd;
+        flex-shrink:0; border-bottom:1px solid var(--mrc-border); background:var(--mrc-subtle);
         max-height:38vh; overflow:auto; -webkit-overflow-scrolling:touch;
       }
       /* width:auto + table-layout:auto = columns size to their content.
@@ -410,17 +470,17 @@
       }
       /* Full grid lines, everything centred. */
       .mrc-hist th {
-        position:sticky; top:0; z-index:1; background:#f1f4f8; color:#5d7d9a;
+        position:sticky; top:0; z-index:1; background:var(--mrc-sunken); color:var(--mrc-muted);
         font-weight:500; text-align:center; padding:5px 9px;
-        border:1px solid #d3dae5; white-space:nowrap;
+        border:1px solid var(--mrc-border); white-space:nowrap;
       }
       .mrc-hist td {
-        padding:5px 9px; border:1px solid #e1e6ef; color:#374767;
+        padding:5px 9px; border:1px solid var(--mrc-border); color:var(--mrc-text);
         text-align:center; white-space:nowrap;
       }
       /* Quantity alone is double size - it is the number being checked. */
-      .mrc-hist td.q { font-size:24px; font-weight:500; color:#b5551d; line-height:1.1; }
-      .mrc-hist td.t { color:#5d7d9a; font-variant-numeric:tabular-nums; }
+      .mrc-hist td.q { font-size:24px; font-weight:500; color:var(--mrc-brand-on-subtle); line-height:1.1; }
+      .mrc-hist td.t { color:var(--mrc-muted); font-variant-numeric:tabular-nums; }
       .mrc-hist-empty { padding:12px; font-size:12px; color:var(--mrc-muted); text-align:center; }
 
       .mrc-card-body {
@@ -456,39 +516,41 @@
       /* ---- completed rows: one compact line each, so the whole flow fits ---- */
       .mrc-done {
         display:flex; align-items:center; gap:7px; padding:5px 0;
-        border-bottom:1px solid #f2f4f8; font-size:14px; line-height:1.3;
+        border-bottom:1px solid var(--mrc-border); font-size:14px; line-height:1.3;
       }
-      .mrc-done-lbl { color:#9faecb; flex-shrink:0; font-size:12px; }
+      .mrc-done-lbl { color:var(--mrc-muted); flex-shrink:0; font-size:12px; }
       .mrc-done-val {
-        color:#374767; font-weight:500; flex:1; min-width:0;
+        color:var(--mrc-text); font-weight:500; flex:1; min-width:0;
         overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
       }
-      .mrc-done-val.emph { color:#b5551d; }
+      .mrc-done-val.emph { color:var(--mrc-brand-on-subtle); }
       .mrc-pencil {
-        flex-shrink:0; border:none; background:transparent; color:#20a8d8;
+        flex-shrink:0; border:none; background:transparent; color:var(--mrc-brand-on-subtle);
+        border-radius:var(--mrc-r-sm);
         font-size:16px; line-height:1; padding:2px 5px; cursor:pointer;
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
-      .mrc-pencil:active { color:#1985ac; }
+      .mrc-pencil:active { background:var(--mrc-brand-subtle); }
 
       /* ---- active form group (C7 .form-group / label / .form-control) ---- */
       .mrc-fg { margin:.5rem 0 .35rem; }
-      .mrc-lbl { display:block; margin-bottom:.3rem; font-size:13px; color:#5d7d9a; }
+      .mrc-lbl { display:block; margin-bottom:.3rem; font-size:13px; font-weight:var(--mrc-fw-medium); color:var(--mrc-muted); }
       .mrc-fc {
         display:block; width:100%; padding:.5rem .75rem; font-size:15px;
-        line-height:1.25; color:#374767; background:#fff; background-image:none;
-        border:1px solid #e1e6ef; border-radius:0; outline:none;
-        transition:border-color .15s ease-in-out; font-family:Roboto,sans-serif;
+        line-height:1.25; color:var(--mrc-text); background:var(--mrc-surface); background-image:none;
+        border:1px solid var(--mrc-border-strong); border-radius:var(--mrc-r); outline:none;
+        transition:border-color 180ms cubic-bezier(.2,.8,.2,1); font-family:var(--mrc-font);
         -webkit-tap-highlight-color:transparent;
       }
-      .mrc-fc:focus { border-color:#8ad4ee; }
-      .mrc-fc::placeholder { color:#c0cadd; }
-      .mrc-fc[readonly], .mrc-fc:disabled { background:#e1e6ef; opacity:1; }
+      /* Portal focus ring: 2px blue. Outline, not border, so nothing moves. */
+      .mrc-fc:focus { border-color:var(--mrc-focus); outline:2px solid var(--mrc-focus); outline-offset:-1px; }
+      .mrc-fc::placeholder { color:var(--mrc-faint); }
+      .mrc-fc[readonly], .mrc-fc:disabled { background:var(--mrc-sunken); opacity:1; }
       .mrc-fc.big { font-size:21px; font-weight:500; min-height:46px; letter-spacing:.02em; }
       /* Quantity is the number the operator double-checks most, so it gets the
          largest type on the screen. Tune font-size/min-height here. */
       .mrc-fc.qty {
-        font-size:38px; font-weight:500; min-height:64px; color:#b5551d;
+        font-size:38px; font-weight:500; min-height:64px; color:var(--mrc-brand-on-subtle);
         text-align:center; letter-spacing:.03em; padding:.35rem .5rem;
       }
       /* Check digits are 1-3 characters - a full-width box wastes the row. */
@@ -496,11 +558,11 @@
         width:130px; font-size:22px; font-weight:500; min-height:46px;
         text-align:center; letter-spacing:.06em;
       }
-      .mrc-fc.nolocation { border:1px solid #ff5454; background:#fff8f8; }
+      .mrc-fc.nolocation { border:1px solid var(--mrc-crit-fg); background:var(--mrc-crit-bg); }
       select.mrc-fc {
         -webkit-appearance:none; appearance:none; cursor:pointer; min-height:40px;
         padding-right:26px;
-        background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%239faecb' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 9px center;
+        background:var(--mrc-surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%235f6372' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 9px center;
       }
 
       /* item + UoM share one row to save vertical space */
@@ -509,7 +571,7 @@
       .mrc-split-r { flex:0 0 132px; }
       .mrc-inline-val {
         display:flex; align-items:center; gap:5px; min-height:40px;
-        font-size:17px; font-weight:500; color:#374767;
+        font-size:17px; font-weight:500; color:var(--mrc-text);
         overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
       }
 
@@ -545,13 +607,14 @@
       .mrc-keep { display:flex; align-items:center; gap:8px; padding:7px 0 2px; }
       .mrc-keep + .mrc-keep { padding-top:6px; }
       .mrc-keep-box {
-        width:24px; height:24px; border:1px solid #9faecb; flex-shrink:0;
+        width:24px; height:24px; border:1px solid var(--mrc-muted); flex-shrink:0;
+        border-radius:var(--mrc-r-sm);
         display:flex; align-items:center; justify-content:center;
-        font-size:15px; line-height:1; color:#fff; cursor:pointer; background:#fff;
+        font-size:15px; line-height:1; color:var(--mrc-on-brand); cursor:pointer; background:var(--mrc-surface);
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
-      .mrc-keep-box:active { border-color:#20a8d8; }
-      .mrc-keep.on .mrc-keep-box { border-color:#20a8d8; background:#20a8d8; }
+      .mrc-keep-box:active { border-color:var(--mrc-focus); }
+      .mrc-keep.on .mrc-keep-box { border-color:var(--mrc-brand); background:var(--mrc-brand); font-weight:700; }
       .mrc-keep-txt { font-size:var(--mrc-t-sm); color:var(--mrc-text); }
       /* Was #9faecb (~2.3:1, below AA) - the sub text says which item/bin is
          locked in, so it carries meaning and gets the muted token instead. */
@@ -563,29 +626,43 @@
          were far too easy to hit when aiming at empty space below a field. */
       .mrc-actions {
         display:flex; gap:8px; margin:1rem 0 .25rem;
-        padding-top:.6rem; border-top:1px solid #e1e6ef;
+        padding-top:.6rem; border-top:1px solid var(--mrc-border);
       }
       .mrc-btn {
         flex:1; min-height:42px; display:inline-flex; align-items:center; justify-content:center;
-        padding:.5rem .75rem; font-size:13px; font-family:Roboto,sans-serif;
-        border:1px solid transparent; border-radius:0; cursor:pointer; white-space:nowrap;
+        padding:.5rem .75rem; font-size:var(--mrc-t-base); font-weight:var(--mrc-fw-medium);
+        font-family:var(--mrc-font); border:1px solid transparent; border-radius:var(--mrc-r);
+        cursor:pointer; white-space:nowrap;
+        transition:background-color 180ms cubic-bezier(.2,.8,.2,1);
         -webkit-tap-highlight-color:transparent; touch-action:manipulation;
       }
-      .mrc-btn:active { opacity:.85; }
-      .mrc-btn-primary { background:#20a8d8; border-color:#20a8d8; color:#fff; }
-      .mrc-btn-primary:disabled { opacity:.5; cursor:not-allowed; }
-      .mrc-btn-secondary { background:#fff; border-color:#e1e6ef; color:#374767; }
-      .mrc-btn-danger { background:#ff5454; border-color:#ff5454; color:#fff; }
+      .mrc-btn:focus-visible { outline:2px solid var(--mrc-focus); outline-offset:2px; }
+      /* Coral fill, DARK text - white on this coral fails AA (portal tokens.css). */
+      .mrc-btn-primary { background:var(--mrc-brand); border-color:var(--mrc-brand); color:var(--mrc-on-brand); }
+      .mrc-btn-primary:active:enabled { background:var(--mrc-brand-hover); border-color:var(--mrc-brand-hover); }
+      /* Disabled = the fill is gone (portal rule), not a faded coral. */
+      .mrc-btn-primary:disabled {
+        background:var(--mrc-sunken); border-color:var(--mrc-border-strong);
+        color:var(--mrc-muted); cursor:not-allowed;
+      }
+      .mrc-btn-secondary { background:var(--mrc-surface); border-color:var(--mrc-border-strong); color:var(--mrc-text); }
+      .mrc-btn-secondary:active { background:var(--mrc-hover); }
+      .mrc-btn-danger { background:var(--mrc-crit-fg); border-color:var(--mrc-crit-fg); color:#fff; }
+      .mrc-btn-danger:active { opacity:.9; }
 
       /* ---- overlays ---- */
       .mrc-ov {
-        position:absolute; inset:0; background:rgba(0,0,0,.6); display:flex;
+        position:absolute; inset:0; background:rgb(20 21 63 / .45); display:flex;
         align-items:flex-start; justify-content:center; z-index:200; padding:14px;
       }
-      .mrc-ov-card { background:#fff; width:100%; border:1px solid #e1e6ef; }
-      .mrc-ov-hdr { padding:10px 14px; font-size:14px; font-weight:500; color:#fff; background:#ff5454; }
-      .mrc-ov-body { padding:14px; font-size:13px; color:#374767; line-height:1.5; }
-      .mrc-ov-body strong { color:#e03131; font-weight:500; }
+      .mrc-ov-card {
+        background:var(--mrc-surface); width:100%; border:1px solid var(--mrc-border);
+        border-radius:var(--mrc-r); overflow:hidden;
+        box-shadow:0 2px 6px rgb(20 21 63 / .08), 0 16px 40px -16px rgb(20 21 63 / .28);
+      }
+      .mrc-ov-hdr { padding:10px 14px; font-size:14px; font-weight:600; color:var(--mrc-crit-fg); background:var(--mrc-crit-bg); }
+      .mrc-ov-body { padding:14px; font-size:13px; color:var(--mrc-text); line-height:1.5; }
+      .mrc-ov-body strong { color:var(--mrc-crit-fg); font-weight:600; }
       .mrc-ov-acts { display:flex; flex-direction:column; gap:6px; padding:0 14px 14px; }
 
 
@@ -596,8 +673,8 @@
       .mrc-flash.ok { background:#79c447; } .mrc-flash.err { background:#ff5454; }
 
       .mrc-spin {
-        display:inline-block; width:15px; height:15px; border:2px solid #e1e6ef;
-        border-top-color:#20a8d8; border-radius:50%; animation:mrc-spin .7s linear infinite;
+        display:inline-block; width:15px; height:15px; border:2px solid var(--mrc-border);
+        border-top-color:var(--mrc-brand); border-radius:50%; animation:mrc-spin .7s linear infinite;
         vertical-align:-2px; margin-right:6px;
       }
       @keyframes mrc-spin { to { transform:rotate(360deg); } }
@@ -924,6 +1001,8 @@
     render();
     loadProfile().catch(e => console.warn('[MalpaRecv] profile:', e.message));
     loadLocations().catch(e => console.warn('[MalpaRecv] locations:', e.message));
+    loadCompanies().catch(e => console.warn('[MalpaRecv] companies:', e.message));
+    if (State.company) loadOpenReceipts(State.company.id).catch(() => {});
   }
 
   // ---------------------------------------------------------------------------
@@ -939,6 +1018,67 @@
       list.find(p => (p.name || '').trim().toLowerCase() === 'putaway') ||
       list[0] || null;
     return State.profile;
+  }
+
+  // Walk a legacy list to its end: a short page is the only end-of-data
+  // signal a bare JSON array gives. Refuses (throws) rather than returning a
+  // silently truncated list if it never ends.
+  async function _walkList(pathFor, pageSize) {
+    const out = [];
+    for (let page = 1; page <= LIST_MAX_PAGES; page++) {
+      const data = await apiGet(pathFor(page));
+      const list = Array.isArray(data) ? data : (data?.items || []);
+      out.push(...list);
+      if (list.length < pageSize) return out;
+    }
+    throw new Error('List too long to load');
+  }
+
+  let _companiesP = null;
+  function loadCompanies() {
+    if (State.companies) return Promise.resolve(State.companies);
+    if (_companiesP) return _companiesP;
+    State.companiesErr = '';
+    _companiesP = _walkList(
+      (pg) => `configuration/company&per-page=${COMPANY_PAGE_SIZE}&page=${pg}`, COMPANY_PAGE_SIZE)
+      .then((list) => {
+        // status 0 = inactive company. Anything else (1, or not sent) stays.
+        State.companies = list
+          .filter(c => c && c.id && c.company_code && c.status !== 0)
+          .map(c => ({ id: c.id, code: String(c.company_code).trim(),
+                       desc: String(c.description || '').trim() }))
+          .sort((a, b) => a.code.localeCompare(b.code, undefined, { sensitivity: 'base' }));
+        return State.companies;
+      })
+      .catch((e) => { State.companiesErr = e.message || 'Could not load companies'; throw e; })
+      .finally(() => { _companiesP = null; });
+    return _companiesP;
+  }
+
+  // Open receipts for one company, newest first. Cached for OPEN_RCPT_TTL_MS.
+  function loadOpenReceipts(companyId, force) {
+    const cur = State.openRcpts[companyId];
+    if (cur?.p) return cur.p;
+    if (!force && cur?.rows && Date.now() - cur.at < OPEN_RCPT_TTL_MS) return Promise.resolve(cur.rows);
+    const entry = { rows: cur?.rows || null, at: cur?.at || 0, busy: true, err: '', p: null };
+    State.openRcpts[companyId] = entry;
+    entry.p = _walkList(
+      (pg) => `receiving/receipt-header&company_id=${encodeURIComponent(companyId)}` +
+              `&close=1&sort=-created_at&per-page=${OPEN_RCPT_PAGE_SIZE}&page=${pg}`,
+      OPEN_RCPT_PAGE_SIZE)
+      .then((list) => {
+        entry.rows = list
+          // Belt and braces: never offer another company's or a closed receipt.
+          .filter(r => r && r.receipt_num && String(r.company_id) === String(companyId) &&
+                       Number(r.leading_status) !== 104)
+          .map(r => ({ num: String(r.receipt_num), status: Number(r.leading_status),
+                       date: r.receipt_date || '', isReturn: Number(r.receipt_type_id) === 2 }));
+        entry.at = Date.now();
+        return entry.rows;
+      })
+      .catch((e) => { entry.err = e.message || 'Could not load receipts'; throw e; })
+      .finally(() => { entry.busy = false; entry.p = null; });
+    return entry.p;
   }
 
   async function loadLocations() {
@@ -1192,6 +1332,12 @@
       `&detail_id=${detail.id}`);
   }
 
+  // Base-unit quantity -> the quantity of `uom` C7 now expects on checkin.
+  function toUomQty(baseQty, uom) {
+    const f = Number(uom?.factor) || 1;
+    return f > 1 ? baseQty / f : baseQty;
+  }
+
   async function postCheckin(detail, item, uom, qty, locationId, batch) {
     const p = State.profile;
     // `batch` is snapshotted by doCheckin with its other inputs, so a retry after
@@ -1224,7 +1370,9 @@
       item_id:                 item.id,
       item_unit_of_measure_id: uom.id,
       ...batchFields,
-      quantity:                qty,
+      // Base units -> UoM units: C7 multiplies by the factor (see QUANTITY
+      // SEMANTICS). Callers have already rejected anything not divisible.
+      quantity:                toUomQty(qty, uom),
       reason_code:             null,
       comments:                null,
       license_plate_no:        '',
@@ -1602,10 +1750,26 @@
 
     // -- receipt -------------------------------------------------------------
     if (stage === 'receipt') {
+      // 2.7.0: optional company first. Picking one turns the receipt field into
+      // a picker of that company's open receipts; scanning still works either way.
+      const co = State.company;
+      rows += fieldRow('Company <span class="mrc-sub">(optional)</span>',
+        `<div class="mrc-co-wrap">
+           <input id="mrc-co" class="mrc-fc" type="text" autocomplete="off"
+             autocorrect="off" autocapitalize="off" spellcheck="false"
+             role="combobox" aria-autocomplete="list" aria-controls="mrc-copick"
+             placeholder="Type to search companies" value="${_esc(co ? co.code : '')}"/>
+           ${co ? `<button type="button" class="mrc-co-x" id="mrc-co-x"
+             aria-label="Clear company">&times;</button>` : ''}
+         </div>`,
+        `<div id="mrc-copick" class="mrc-ipick" role="listbox" hidden></div>`);
       rows += fieldRow('Receipt Number',
         `<input id="mrc-receipt" class="mrc-fc big" type="text" autocomplete="off"
            autocorrect="off" autocapitalize="characters" spellcheck="false"
-           placeholder="Scan or type receipt" value="${_esc(State.receiptId)}"/>`);
+           ${co ? 'role="combobox" aria-autocomplete="list" aria-controls="mrc-rpick"' : ''}
+           placeholder="${co ? 'Scan, type or tap to pick' : 'Scan or type receipt'}"
+           value="${_esc(State.receiptId)}"/>`,
+        `<div id="mrc-rpick" class="mrc-ipick" role="listbox" hidden></div>`);
     } else {
       rows += doneRow('Receipt', State.header.receipt_num || State.receiptId,
         { editId: 'mrc-edit-receipt' });
@@ -1998,6 +2162,8 @@
     // Same for the batch field, so a re-render cannot lose a typed batch.
     bIn?.addEventListener('input', () => { if (State.cur) State.cur.batchNo = bIn.value; });
 
+    wireStartPickers();
+
     // 2.6.0 item picker. Opened by a deliberate tap or by typing - NOT by focus,
     // because focusStage() focuses this field on every render and a list
     // popping open on every scan would bury the screen.
@@ -2228,6 +2394,193 @@
   function hideItemPicker() {
     const box = document.getElementById('mrc-ipick');
     if (box) box.hidden = true;
+  }
+
+  // ---- 2.7.0 start screen: company + open-receipt pickers -----------------
+  // Same rules as the item picker: opened by a tap or by typing, never by
+  // focus (focusStage focuses the receipt field on every render, and a list
+  // popping open then would cover the screen before anyone touched it).
+
+  const _PICK_LOADING = (txt) =>
+    `<div class="mrc-ipick-empty"><span class="mrc-spin sm"></span>${_esc(txt)}</div>`;
+
+  function companyMatches(q) {
+    const t = String(q || '').trim().toLowerCase();
+    const all = State.companies || [];
+    if (!t) return all;
+    const starts = [], has = [];
+    for (const c of all) {
+      const code = c.code.toLowerCase(), desc = c.desc.toLowerCase();
+      if (code.startsWith(t)) starts.push(c);
+      else if (code.includes(t) || desc.includes(t)) has.push(c);
+    }
+    return starts.concat(has);
+  }
+
+  function showCompanyPicker(q) {
+    const box = document.getElementById('mrc-copick');
+    if (!box || State.header) return;
+    if (!State.companies) {
+      box.innerHTML = State.companiesErr
+        ? `<div class="mrc-ipick-empty">Could not load companies - ${_esc(State.companiesErr)}</div>`
+        : _PICK_LOADING('Loading companies...');
+      box.hidden = false;
+      loadCompanies().catch(() => {}).finally(() => {
+        const inp = document.getElementById('mrc-co');
+        if (inp && document.activeElement === inp && !box.hidden) showCompanyPicker(inp.value);
+      });
+      return;
+    }
+    const list = companyMatches(q);
+    box.innerHTML = list.length ? list.map(c => `
+      <button type="button" class="mrc-ipick-row" role="option" data-co-id="${_esc(c.id)}">
+        <span class="mrc-ipick-main">
+          <span class="mrc-ipick-code">${_esc(c.code)}</span>
+          ${c.desc && c.desc.toLowerCase() !== c.code.toLowerCase()
+            ? `<span class="mrc-ipick-desc">${_esc(c.desc)}</span>` : ''}
+        </span>
+      </button>`).join('')
+      : `<div class="mrc-ipick-empty">No company matches</div>`;
+    box.hidden = false;
+  }
+
+  function hideCompanyPicker() {
+    const box = document.getElementById('mrc-copick');
+    if (box) box.hidden = true;
+  }
+
+  function saveCompany() {
+    try {
+      if (State.company) sessionStorage.setItem('mrc_company', JSON.stringify(State.company));
+      else sessionStorage.removeItem('mrc_company');
+    } catch (_) {}
+  }
+
+  function selectCompany(id) {
+    const c = (State.companies || []).find(x => String(x.id) === String(id));
+    if (!c) return;
+    State.company = { id: c.id, code: c.code };
+    saveCompany();
+    hideCompanyPicker();
+    // Fresh list every time a company is picked - this is the moment the
+    // operator is about to choose from it.
+    loadOpenReceipts(c.id, true).catch(() => {});
+    if (navigator.vibrate) navigator.vibrate([20]);
+    _kbDismissed = false;
+    render();   // focusStage puts the cursor in Receipt Number
+  }
+
+  function clearCompany() {
+    State.company = null;
+    saveCompany();
+    render();
+  }
+
+  function receiptMatches(rows, q) {
+    const t = String(q || '').trim().toLowerCase();
+    if (!t) return rows;
+    const starts = [], has = [];
+    for (const r of rows) {
+      const n = r.num.toLowerCase();
+      if (n.startsWith(t)) starts.push(r); else if (n.includes(t)) has.push(r);
+    }
+    return starts.concat(has);
+  }
+
+  function showReceiptPicker(q) {
+    const box = document.getElementById('mrc-rpick');
+    const co  = State.company;
+    if (!box || State.header || !co) { if (box) box.hidden = true; return; }
+    const entry = State.openRcpts[co.id];
+    const rerun = () => {
+      const inp = document.getElementById('mrc-receipt');
+      if (inp && document.activeElement === inp && !box.hidden &&
+          State.company && State.company.id === co.id) showReceiptPicker(inp.value);
+    };
+    if (!entry?.rows) {
+      box.innerHTML = entry?.err
+        ? `<div class="mrc-ipick-empty">Could not load open receipts - ${_esc(entry.err)}</div>`
+        : _PICK_LOADING(`Loading open receipts for ${co.code}...`);
+      box.hidden = false;
+      if (!entry?.err) loadOpenReceipts(co.id).catch(() => {}).finally(rerun);
+      return;
+    }
+    // Stale but present: show what we have now, refresh behind it.
+    if (!entry.busy && Date.now() - entry.at >= OPEN_RCPT_TTL_MS) {
+      loadOpenReceipts(co.id).catch(() => {}).finally(rerun);
+    }
+    const list = receiptMatches(entry.rows, q);
+    box.innerHTML = list.length ? list.map(r => `
+      <button type="button" class="mrc-ipick-row" role="option" data-rnum="${_esc(r.num)}">
+        <span class="mrc-ipick-main">
+          <span class="mrc-ipick-code">${_esc(r.num)}</span>
+          <span class="mrc-ipick-desc">${_esc([r.isReturn ? 'Return' : '', r.date].filter(Boolean).join(' - '))}</span>
+        </span>
+        <span class="mrc-pill ${r.status === 103 ? 'warn' : 'info'}">${
+          _esc(RCPT_STATUS_LABEL[r.status] || 'Open')}</span>
+      </button>`).join('')
+      : `<div class="mrc-ipick-empty">${String(q || '').trim()
+          ? 'No open receipt matches' : `No open receipts for ${_esc(co.code)}`}</div>`;
+    box.hidden = false;
+  }
+
+  function hideReceiptPicker() {
+    const box = document.getElementById('mrc-rpick');
+    if (box) box.hidden = true;
+  }
+
+  // Bound from wire() on every render; a no-op off the receipt stage.
+  function wireStartPickers() {
+    const keep = (e) => e.preventDefault();   // keep focus in the field while a row is tapped
+    const hideLater = (inp, hide) => inp.addEventListener('blur', () => setTimeout(() => {
+      if (document.activeElement !== inp) hide();
+    }, 300));
+
+    const coIn = document.getElementById('mrc-co');
+    const coPick = document.getElementById('mrc-copick');
+    if (coIn && coPick) {
+      coIn.addEventListener('click', () => { hideReceiptPicker(); showCompanyPicker(coIn.value); });
+      coIn.addEventListener('input', () => {
+        // Editing the text un-picks the company until a row is chosen again.
+        // No render here - that would throw away what is being typed.
+        if (State.company && coIn.value !== State.company.code) {
+          State.company = null; saveCompany();
+          document.getElementById('mrc-co-x')?.remove();
+        }
+        showCompanyPicker(coIn.value);
+      });
+      hideLater(coIn, hideCompanyPicker);
+      onEnter(coIn, (v) => {
+        // Enter takes the best match, so typing a few letters + Enter is enough.
+        const m = State.companies ? companyMatches(v) : [];
+        if (m.length) selectCompany(m[0].id);
+        else if (!String(v || '').trim()) clearCompany();
+      });
+      coPick.addEventListener('pointerdown', keep);
+      coPick.addEventListener('mousedown', keep);
+      coPick.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-co-id]');
+        if (b) selectCompany(b.dataset.coId);
+      });
+    }
+    document.getElementById('mrc-co-x')?.addEventListener('click', clearCompany);
+
+    const rIn = document.getElementById('mrc-receipt');
+    const rPick = document.getElementById('mrc-rpick');
+    if (rIn && rPick) {
+      rIn.addEventListener('click', () => { hideCompanyPicker(); showReceiptPicker(rIn.value); });
+      rIn.addEventListener('input', () => showReceiptPicker(rIn.value));
+      hideLater(rIn, hideReceiptPicker);
+      rPick.addEventListener('pointerdown', keep);
+      rPick.addEventListener('mousedown', keep);
+      rPick.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-rnum]');
+        if (!b) return;
+        hideReceiptPicker();
+        rIn.value = b.dataset.rnum;
+        loadReceipt(b.dataset.rnum);
+      });
+    }
   }
 
   // Open a line on an item. Shared by a fresh scan and by Keep Item.
@@ -2569,7 +2922,7 @@
     const locRec     = c.location;
     const qty        = c.qty;
     const uomLabel   = uomName(c.uom);
-    const baseQty    = qty;                       // quantity is already base units
+    const baseQty    = qty;                       // typed in base units; postCheckin converts
     const openBefore = c.detail.open_quantity || 0;
     const batchSnap  = { batchNo: c.batchNo, expiry: c.expiry };
     const itemSnap   = { itemId: c.item.id, uomId: c.uom.id };
