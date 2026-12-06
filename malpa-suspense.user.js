@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.4.0
+// @version      0.4.1
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -93,7 +93,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.4.0';
+  const VERSION = '0.4.1';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -310,6 +310,19 @@
       return d * dir || dflt(a, b);
     });
   }
+  /**
+   * A record this handheld just cleared stays off the list until a list read shows it suspended AGAIN
+   * (a newer short pick: suspended_at after the clear) or CLEARED_HOLD_MS passes. A list read can predate
+   * the clear - the proxy's short cache, a minute-poll already in flight, a lagging card - and used to put
+   * the row straight back (reported 7 Dec 2026).
+   */
+  const CLEARED_HOLD_MS = 10 * 60000;
+  function hiddenAsCleared(row, cleared, now) {
+    const at = cleared && cleared[row.invId];
+    if (!at || (now || Date.now()) - at > CLEARED_HOLD_MS) return false;
+    return row.suspendedAt == null || row.suspendedAt <= at;
+  }
+
   /** Next sort after a heading tap: a new column starts in its natural direction; the same column reverses. */
   function nextSort(cur, col) {
     if (!SORT_COLS[col]) return cur || null;
@@ -488,6 +501,7 @@
     sort: null,                // null = default (most Orders Blocked first) | { col, dir }
     expanded: null,            // inventory id whose other-locations accordion is open (one at a time)
     locs: {},                  // inventory id -> { at, rows, error, promise } (card 1174)
+    cleared: {},               // inventory id -> ms this handheld cleared it (see hiddenAsCleared)
     moveFilter: 'all', trainComment: '', holdComment: '',
     enrichQueue: [], enriching: false,
     open: false, badge: null
@@ -983,7 +997,9 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     if (r.ok && r.body && Array.isArray(r.body.rows)) {
       const prev = {};
       (S.rows || []).forEach(x => { prev[x.invId] = x; });
-      S.rows = sortRows(r.body.rows.map(normRow).filter(x => x.suspBase > 0).map(x => {
+      const now = Date.now();
+      Object.keys(R.cleared).forEach(k => { if (now - R.cleared[k] > CLEARED_HOLD_MS) delete R.cleared[k]; });
+      S.rows = sortRows(r.body.rows.map(normRow).filter(x => x.suspBase > 0 && !hiddenAsCleared(x, R.cleared, now)).map(x => {
         // Keep what the log already told us about this record.
         const p = prev[x.invId];
         if (p && !x.suspendedBy && p.suspendedBy) { x.suspendedBy = p.suspendedBy; if (x.suspendedAt == null) x.suspendedAt = p.suspendedAt; }
@@ -1121,6 +1137,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       e.stillSuspended = left; throw e;
     }
     row.suspBase = 0;
+    R.cleared[row.invId] = Date.now();
     if (rec) row.onHand = Number(rec.on_hand_quantity);
     return rec;
   }
@@ -1836,7 +1853,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   // ---------------------------------------------------------------------------
   window.__malpaSuspense = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, toggleTheme, render, renderBody, renderDock, paintBadge, refreshBadge,
-    toMs, fmtAge, ageClass, normRow, sortRows, nextSort, SORT_COLS, findSuspender, classifyMove, isToDes, movementRows, logWindow, readAllLogs,
+    toMs, fmtAge, ageClass, normRow, sortRows, nextSort, hiddenAsCleared, CLEARED_HOLD_MS, SORT_COLS, findSuspender, classifyMove, isToDes, movementRows, logWindow, readAllLogs,
     bookoutDecision, defaultBookoutUnits, bookoutBody, bookoutReasonOk, normOrder, isBlocking, ticketOrders, poolOrders, orderGroups, normLoc, ticketResultText,
     poolRefusal, trainingPayload, ticketPayload,
     loadList, loadOrders, loadLocs, fetchLogs, readRecord, clearSuspense, sendToPool, bookOut, doResolve, doClear, doPool, doHold, doTraining,

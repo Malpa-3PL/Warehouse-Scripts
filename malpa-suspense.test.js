@@ -466,6 +466,34 @@ const LOG_ROWS = [
   stubFetch({ 'clear-suspense': null, 'inventory/inventory': [{ id: 11, suspended_quantity: 3, on_hand_quantity: 10 }] });
   ok('still suspended after a 200 -> error, not success', /still suspended/.test(await throwsMsg(T.clearSuspense(row))));
 
+  console.log('\n5b. A cleared record stays off the list when a list read predates the clear (7 Dec 2026)');
+  {
+    const t0 = 1_000_000_000_000;
+    const r = { invId: 5, suspendedAt: t0 - 3600000 };
+    eq('hiddenAsCleared: hidden while the card still shows the old suspension', T.hiddenAsCleared(r, { 5: t0 }, t0 + 60000), true);
+    eq('hiddenAsCleared: shown again when suspended after the clear (a new short pick)', T.hiddenAsCleared({ invId: 5, suspendedAt: t0 + 5000 }, { 5: t0 }, t0 + 60000), false);
+    eq('hiddenAsCleared: no suspension time -> hidden', T.hiddenAsCleared({ invId: 5, suspendedAt: null }, { 5: t0 }, t0 + 1000), true);
+    eq('hiddenAsCleared: hold ends after 10 minutes', T.hiddenAsCleared(r, { 5: t0 }, t0 + T.CLEARED_HOLD_MS + 1), false);
+    eq('hiddenAsCleared: never cleared here -> shown', T.hiddenAsCleared(r, {}, t0), false);
+
+    T.R.cleared = {};
+    stubFetch({ 'clear-suspense': null, 'inventory/inventory': [{ id: 11, suspended_quantity: 0, on_hand_quantity: 10 }] });
+    row.suspBase = 3;
+    await T.clearSuspense(row);
+    ok('a successful clear is remembered', typeof T.R.cleared[11] === 'number');
+    gmRoutes = { '/suspense/list': { ok: true, rows: CARD_ROWS }, '/suspense/audit': { ok: true } };   // stale: 11 still suspended
+    await T.loadList(true);
+    eq('stale list read after the clear -> the cleared row does NOT come back', T.S.rows.map(x => x.invId), [12]);
+    const resusp = CARD_ROWS.map(x => x.inventory_id === 11 ? Object.assign({}, x, { suspended_at: Math.floor(Date.now() / 1000) + 60 }) : x);
+    gmRoutes['/suspense/list'] = { ok: true, rows: resusp };
+    await T.loadList(true);
+    ok('suspended again after the clear -> it shows', T.S.rows.some(x => x.invId === 11));
+    T.R.cleared = {};
+    gmRoutes['/suspense/list'] = { ok: true, rows: CARD_ROWS };
+    await T.loadList(true);
+    row.suspBase = 3;
+  }
+
   console.log('\n6. Book out');
   const has = (k) => calls.some(c => c.url.includes(k));
   stubFetch({ 'clear-suspense': null, 'multi-adjust': { success: true },

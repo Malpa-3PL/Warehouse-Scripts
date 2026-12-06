@@ -73,6 +73,9 @@ C7_BASE = os.environ.get("C7_BASE", "https://stgauth.canary7.com").rstrip("/")
 C7_ORIGIN = os.environ.get("C7_ORIGIN", "https://malpa.canary7.com")
 TIMEOUT = float(os.environ.get("SUSPENSE_TIMEOUT", "25"))
 LIST_TTL = int(os.environ.get("SUSPENSE_LIST_TTL", "20"))
+# "fresh" (the handheld's minute poll and its refresh button) still coalesces a burst of handhelds.
+# Card 1173 takes ~6 s uncached (measured 7 Dec 2026), so 3 s meant every fresh request ran it again.
+LIST_FRESH_TTL = int(os.environ.get("SUSPENSE_LIST_FRESH_TTL", "10"))
 STALE_MAX = int(os.environ.get("SUSPENSE_LIST_STALE_MAX", "600"))
 AUDIT_LOG = os.environ.get("SUSPENSE_AUDIT_LOG", os.path.join(BASE_DIR, "suspense-audit.ndjson"))
 TICKET_LEDGER = os.environ.get("SUSPENSE_TICKET_LEDGER", os.path.join(BASE_DIR, "suspense-tickets.ndjson"))
@@ -155,11 +158,16 @@ def rows_as_dicts(body: dict) -> list:
 
 
 def run_card(card_id: str, params: list) -> list:
+    """Run a card, never from Metabase's result cache.
+
+    Metabase caches any query slower than its threshold (card 1173, ~6 s, was served minutes old on
+    7 Dec 2026: a record cleared at 22:41 UTC still listed at 22:47, so cleared rows came back on the
+    handhelds). Card 1161 (~1.8 s) was never cached. This proxy keeps its own short cache instead."""
     c = _cfg()
     r = requests.post(
         f"{c['metabase_url']}/api/card/{card_id}/query",
         headers={"x-api-key": c["metabase_key"], "Content-Type": "application/json"},
-        json={"parameters": params},
+        json={"parameters": params, "ignore_cache": True},
         timeout=TIMEOUT,
     )
     r.raise_for_status()
@@ -176,7 +184,7 @@ def get_list(warehouse_id: str, fresh: bool = False, now: float | None = None, f
     c = _cfg()
     fetch = fetch or (lambda: run_card(c["list_card"], card_params(c["list_tags"], {"warehouse_id": warehouse_id})))
     hit = _list_cache.get(warehouse_id)
-    ttl = 3 if fresh else LIST_TTL   # "fresh" still coalesces a burst of handhelds
+    ttl = LIST_FRESH_TTL if fresh else LIST_TTL
     if hit and now - hit["at"] < ttl:
         return hit["rows"], hit["at"], False
     with _list_lock:

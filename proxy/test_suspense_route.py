@@ -196,6 +196,37 @@ def test_training_posts_to_slack_as_the_checked_user(app, monkeypatch):
     assert "sam" in flat and "jude" in flat and "forged" not in flat and "was behind" in flat
 
 
+def test_run_card_never_uses_the_metabase_result_cache(monkeypatch):
+    configure(monkeypatch)
+    sent = {}
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"cols": [{"name": "inventory_id"}], "rows": [[7]]}}
+    monkeypatch.setattr(sr.requests, "post", lambda url, **kw: sent.update(url=url, **kw) or Resp())
+    assert sr.run_card("1173", [{"type": "category", "value": "10"}]) == [{"inventory_id": 7}]
+    assert sent["url"].endswith("/api/card/1173/query")
+    assert sent["json"]["ignore_cache"] is True and sent["json"]["parameters"] == [{"type": "category", "value": "10"}]
+
+
+def test_fresh_list_coalesces_for_the_fresh_ttl():
+    sr._list_cache.clear()
+    n = {"calls": 0}
+
+    def fetch():
+        n["calls"] += 1
+        return [{"inventory_id": n["calls"]}]
+    sr.get_list("10", fresh=True, now=1000.0, fetch=fetch)
+    sr.get_list("10", fresh=True, now=1000.0 + sr.LIST_FRESH_TTL - 1, fetch=fetch)
+    assert n["calls"] == 1
+    rows, _at, _stale = sr.get_list("10", fresh=True, now=1000.0 + sr.LIST_FRESH_TTL + 1, fetch=fetch)
+    assert n["calls"] == 2 and rows == [{"inventory_id": 2}]
+    sr._list_cache.clear()
+
+
 def test_training_reports_slack_refusal(app, monkeypatch):
     configure(monkeypatch, SUSPENSE_SLACK_BOT_TOKEN="xoxb-1", SUSPENSE_SLACK_CHANNEL="C123")
     monkeypatch.setattr(sr, "verify_operator", lambda *a, **k: True)

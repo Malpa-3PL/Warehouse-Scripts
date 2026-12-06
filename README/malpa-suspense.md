@@ -4,7 +4,7 @@ A Tampermonkey userscript for the Zebra TC51 handhelds. It adds a **Suspense** i
 sidebar, with a badge showing how many inventory records are in suspense. Tapping it opens a
 **Suspense** tab at the end of Canary7's tab bar, like Malpa Replen.
 
-Version 0.4.0 (built 4 Dec 2026, not released). The card it was built from, with the reasoning and
+Version 0.4.1 (7 Dec 2026: cleared rows no longer come back on the list; 0.4.0 released 7 Dec 2026). The card it was built from, with the reasoning and
 live measurements behind each change, is [`malpa-suspense-0.4.0-card.md`](malpa-suspense-0.4.0-card.md).
 **0.4.0 needs the proxy redeployed first:** it reads the new Metabase cards **1172/1173/1174** and the
 new `/suspense/locations` route; `/suspense/health` must show them before the userscript goes out.
@@ -176,6 +176,15 @@ confirm on the first live run.
     operator's live Canary7 bearer, checked against `configuration/user` and cached for 10 minutes.
     The reporter in the Slack message is that checked user, not what the handheld claims. Rate
     limits: 40 ticket calls and 10 training requests per user per hour.
+17a. **A cleared record stays cleared on screen** (0.4.1, reported 7 Dec 2026). Users cleared
+    suspense and the row came back. Cause, measured: Metabase caches any query slower than its
+    threshold, and card 1173 takes ~6 s (1161 took ~1.8 s and never was), so the proxy was handed a
+    list minutes old - record 2531220 was still listed 6+ minutes after it was dealt with. Smaller
+    windows existed before 0.4.0: the proxy's own cache, and a minute-poll already in flight while
+    the clear ran. Fixes: the proxy runs every card with `ignore_cache: true` and keeps its own short
+    cache (20 s, 10 s for `fresh`, env `SUSPENSE_LIST_FRESH_TTL`); the handheld remembers each record
+    it cleared and keeps it off the list for 10 minutes unless the card shows a suspension newer than
+    the clear (a new short pick).
 18. **Audit trail.** Every action is POSTed to `/suspense/audit` as fire-and-forget, appended to
     `suspense-audit.ndjson` on the VM.
 
@@ -260,7 +269,7 @@ node malpa-suspense.test.js
 cd proxy && python -m pytest -q test_suspense_route.py
 ```
 
-The first gives 160 checks on the real script source, in a stubbed DOM. The second gives 24
+The first gives 168 checks on the real script source, in a stubbed DOM. The second gives 26
 checks on the proxy route with Metabase, Zendesk, Slack and Canary7 stubbed.
 
 Debug handle on the device: `window.__malpaSuspense` (state, pure functions, and `CONFIG` with the
