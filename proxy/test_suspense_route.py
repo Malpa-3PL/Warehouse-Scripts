@@ -97,9 +97,32 @@ def test_orders_validates_and_passes_tags(app, monkeypatch):
     assert c.get("/suspense/orders?company_id=1").status_code == 400
     j = c.get("/suspense/orders?item_id=7&location_id=8&inventory_id=11&company_id=46").get_json()
     assert j["rows"] == [{"shipment_number": "S1"}]
-    # default tags: allocated means allocated to THIS inventory record; location_id is not sent
-    assert [p["target"][1][1] for p in seen["params"]] == ["item_id", "inventory_id", "company_id"]
-    assert [p["value"] for p in seen["params"]] == ["7", "11", "46"]
+    # default tags (card 1172): this inventory record, the company, and the warehouse for "stock
+    # elsewhere" (taken from the request when the handheld leaves it out); location_id is not sent
+    assert seen["card"] == "901"
+    assert [p["target"][1][1] for p in seen["params"]] == ["item_id", "inventory_id", "company_id", "warehouse_id"]
+    assert [p["value"] for p in seen["params"]] == ["7", "11", "46", "10"]
+
+
+def test_defaults_are_the_v2_cards(monkeypatch):
+    for k in ("SUSPENSE_LIST_CARD_ID", "SUSPENSE_ORDERS_CARD_ID", "SUSPENSE_LOCATIONS_CARD_ID"):
+        monkeypatch.delenv(k, raising=False)
+    c = sr._cfg()
+    assert (c["list_card"], c["orders_card"], c["locations_card"]) == ("1173", "1172", "1174")
+
+
+def test_locations_route(app, monkeypatch):
+    configure(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(sr, "run_card", lambda card, params: seen.update(card=card, params=params) or [{"location_code": "A1-B05-S11"}])
+    c = app.test_client()
+    assert c.get("/suspense/locations").status_code == 400
+    assert c.get("/suspense/locations?item_id=x").status_code == 400
+    j = c.get("/suspense/locations?item_id=7&inventory_id=11", headers={"x-warehouse-id": "9"}).get_json()
+    assert j["rows"] == [{"location_code": "A1-B05-S11"}] and seen["card"] == "1174"
+    assert [(p["target"][1][1], p["value"]) for p in seen["params"]] == [("item_id", "7"), ("inventory_id", "11"), ("warehouse_id", "9")]
+    monkeypatch.setenv("SUSPENSE_LOCATIONS_CARD_ID", "")
+    assert c.get("/suspense/locations?item_id=7").get_json()["not_configured"] == "SUSPENSE_LOCATIONS_CARD_ID"
 
 
 def test_verify_operator_accepts_display_name_or_login(monkeypatch):
@@ -227,34 +250,98 @@ def test_fill_sku_only_once_and_never_over_existing_text():
     assert sr.fill_sku("<p>SKU: already</p>", "X", True) == "<p>SKU: already</p>"
 
 
-def test_one_ticket_per_send_and_deduped(app, monkeypatch, tmp_path):
+def _zd_fake(created, updates, statuses, searches=None):
+    def zd(method, path, **kw):
+        if path.startswith("macros/"):
+            return {"result": {"ticket": {"status": "pending", "comment": {"body": "Order {order_number}"}}}}
+        if path == "users/me.json":
+            return {"user": {"id": 5049, "name": "Inventory Management"}}
+        if path == "search.json":
+            (searches if searches is not None else []).append(kw["params"]["query"])
+            return {"results": []}
+        if method == "GET" and path.startswith("tickets/"):
+            tid = int(path.split("/")[1].split(".")[0])
+            return {"ticket": {"id": tid, "status": statuses.get(tid, "open")}}
+        if method == "PUT":
+            updates.append((path, kw["json"]["ticket"]))
+            return {"ticket": {}}
+        created.append(kw["json"]["ticket"])
+        return {"ticket": {"id": 1000 + len(created)}}
+    return zd
+
+
+def _age_ledger(by_s):
+    """Push every ledger line back in time, past the double-tap window."""
+    recs = [json.loads(x) for x in open(sr.TICKET_LEDGER, encoding="utf-8")]
+    with open(sr.TICKET_LEDGER, "w", encoding="utf-8") as fh:
+        for r in recs:
+            r["at"] -= by_s
+            fh.write(json.dumps(r) + "\n")
+
+
+@pytest.fixture()
+def ticket_env(app, monkeypatch, tmp_path):
     req = tmp_path / "req.json"
     req.write_text(json.dumps({"46": {"requester_id": 77}}))
     configure(monkeypatch, ZENDESK_EMAIL="a@b", ZENDESK_API_TOKEN="t", SUSPENSE_ZENDESK_MACRO_ID="5", SUSPENSE_ZENDESK_REQUESTERS=str(req))
     monkeypatch.setattr(sr, "verify_operator", lambda *a, **k: True)
     sr._me_cache.clear()
-    created = []
+    st = {"created": [], "updates": [], "statuses": {}, "searches": []}
+    monkeypatch.setattr(sr, "_zd", _zd_fake(st["created"], st["updates"], st["statuses"], st["searches"]))
+    st["client"] = app.test_client()
+    return st
 
-    def zd(method, path, **kw):
-        if path.startswith("macros/"):
-            return {"result": {"ticket": {"comment": {"body": "Order {order_number}"}}}}
-        if path == "users/me.json":
-            return {"user": {"id": 5049, "name": "Inventory Management"}}
-        created.append(kw["json"]["ticket"])
-        return {"ticket": {"id": 1000 + len(created)}}
-    monkeypatch.setattr(sr, "_zd", zd)
-    c = app.test_client()
+
+def test_one_ticket_per_send_and_double_tap_guard(ticket_env):
+    created, c = ticket_env["created"], ticket_env["client"]
     body = {"company_id": 46, "inventory_id": 11, "item_code": "SKU1", "orders": [{"shipment_number": "S1"}, {"shipment_number": "S2"}]}
     j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()
     assert j["ok"] and len(created) == 1                                                 # ONE ticket for both orders
-    assert [t["id"] for t in j["tickets"]] == [1001, 1001]
+    assert [(t["id"], t["action"]) for t in j["tickets"]] == [(1001, "created"), (1001, "created")]
     assert created[0]["requester_id"] == 77 and created[0]["comment"]["body"] == "Order S1, S2"
     assert created[0]["comment"]["author_id"] == 5049 and created[0]["submitter_id"] == 5049
+    assert any('custom_field_20404017733913:"S1"' in q for q in ticket_env["searches"])  # looked for an outside ticket first
+    j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()    # double tap
+    assert [t["action"] for t in j["tickets"]] == ["recent", "recent"] and len(created) == 1 and not ticket_env["updates"]
+
+
+def test_existing_open_ticket_gets_a_reply_not_a_new_ticket(ticket_env):
+    created, updates, c = ticket_env["created"], ticket_env["updates"], ticket_env["client"]
+    body = {"company_id": 46, "inventory_id": 11, "item_code": "SKU1", "orders": [{"shipment_number": "S1"}]}
+    c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"})
+    _age_ledger(sr.TICKET_DEDUPE_S + 60)
+    body = {"company_id": 46, "inventory_id": 12, "item_code": "SKU1", "orders": [{"shipment_number": "S1"}, {"shipment_number": "S9"}]}
     j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()
-    assert [t["existing"] for t in j["tickets"]] == [True, True] and len(created) == 1
-    body["orders"].append({"shipment_number": "S3"})                                      # only the new one is ticketed
+    assert j["ok"]
+    acts = {t["shipment_number"]: (t["action"], t["id"]) for t in j["tickets"]}
+    assert acts["S1"] == ("replied", 1001)                    # S1's ticket is open: a reply on it
+    assert acts["S9"] == ("created", 1002)                    # S9 has none: a new ticket
+    assert len(updates) == 1 and updates[0][0] == "tickets/1001.json"
+    assert updates[0][1]["comment"]["body"] == "Order S1" and updates[0][1]["comment"]["public"] is True
+    assert updates[0][1]["comment"]["author_id"] == 5049 and updates[0][1]["status"] == "pending"
+    assert len(created) == 2 and created[1]["comment"]["body"] == "Order S9"
+
+
+def test_closed_ticket_gets_a_follow_up(ticket_env):
+    created, updates, c = ticket_env["created"], ticket_env["updates"], ticket_env["client"]
+    body = {"company_id": 46, "inventory_id": 11, "item_code": "SKU1", "orders": [{"shipment_number": "S1"}]}
+    c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"})
+    _age_ledger(sr.TICKET_DEDUPE_S + 60)
+    ticket_env["statuses"][1001] = "closed"
     j = c.post("/suspense/ticket", json=body, headers={"x-malpa-user": "jude"}).get_json()
-    assert len(created) == 2 and created[1]["comment"]["body"] == "Order S3"
+    assert [(t["action"], t["id"]) for t in j["tickets"]] == [("followup", 1002)]
+    assert created[1]["via_followup_source_id"] == 1001 and created[1]["requester_id"] == 77
+    assert not updates                                        # a closed ticket is never updated
+
+
+def test_known_ticket_respects_company(monkeypatch, tmp_path):
+    led = tmp_path / "l.ndjson"
+    monkeypatch.setattr(sr, "TICKET_LEDGER", str(led))
+    led.write_text(json.dumps({"at": 1, "company_id": 46, "shipment_number": "S1", "ticket_id": 5}) + "\n"
+                   + json.dumps({"at": 2, "shipment_number": "S2", "ticket_id": 6}) + "\n")
+    assert sr.known_ticket(46, "S1") == 5
+    assert sr.known_ticket(84, "S1") is None                  # same number, other client
+    assert sr.known_ticket(84, "S2") == 6                     # old line without a company still matches
 
 
 def test_ticket_needs_a_requester_for_the_company(app, monkeypatch, tmp_path):

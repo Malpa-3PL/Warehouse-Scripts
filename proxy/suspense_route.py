@@ -4,7 +4,10 @@
     GET  /suspense/count?warehouse_id=10          -> { ok, count }            (sidebar badge)
     GET  /suspense/orders?item_id=&location_id=&inventory_id=&company_id=&warehouse_id=
                                                   -> { ok, rows: [ {column: value}, ... ] }
-    POST /suspense/ticket                         -> { ok, tickets: [ {id, shipment_number, existing} ] }
+    GET  /suspense/locations?item_id=&inventory_id=&warehouse_id=
+                                                  -> { ok, rows: [ {column: value}, ... ] }   (row accordion)
+    POST /suspense/ticket                         -> { ok, tickets: [ {id, shipment_number, existing, action} ] }
+                                                     action: created | replied | followup | recent
     POST /suspense/training                       -> { ok, ts }
     POST /suspense/audit                          -> { ok }                   (append-only ndjson)
     GET  /suspense/health                         -> config state, never calls anything upstream
@@ -21,10 +24,12 @@ Config (/etc/canary7-proxy/proxy.env). Anything unset makes ONLY its own route a
 503 {"not_configured": "<NAME>"}; the handheld shows that text, and everything else keeps working.
 
     METABASE_URL / METABASE_API_KEY    already set for /pick-queues and /expected-cartons
-    SUSPENSE_LIST_CARD_ID              the "Suspense - suspended inventory" card
+    SUSPENSE_LIST_CARD_ID              "Suspense - suspended inventory v2" (default 1173)
     SUSPENSE_LIST_CARD_TAGS=warehouse_id
-    SUSPENSE_ORDERS_CARD_ID            the "Suspense - affected orders" card
-    SUSPENSE_ORDERS_CARD_TAGS=item_id,location_id,company_id
+    SUSPENSE_ORDERS_CARD_ID            "Suspense - affected orders v2" (default 1172)
+    SUSPENSE_ORDERS_CARD_TAGS=item_id,inventory_id,company_id,warehouse_id
+    SUSPENSE_LOCATIONS_CARD_ID         "Suspense - other locations" (default 1174)
+    SUSPENSE_LOCATIONS_CARD_TAGS=item_id,inventory_id,warehouse_id
     ZENDESK_SUBDOMAIN=malpa3plsupport
     ZENDESK_EMAIL / ZENDESK_API_TOKEN  an agent that may create tickets for client organisations
     SUSPENSE_ZENDESK_MACRO_ID          macro "insufficient stock moved to back order"
@@ -40,8 +45,9 @@ WHY IT IS SHAPED LIKE THIS
 - The two writes to the outside world (Zendesk, Slack) need a live Canary7 session: the
   handheld sends the operator's own bearer, and it is checked against Canary7 before anything
   is posted (cached 10 min). Rate limited per user so a stuck button cannot flood a channel.
-- Zendesk does not de-duplicate. One ticket per (inventory record, order) per 24 h: a re-send
-  returns the ticket already raised instead of emailing the client twice.
+- Zendesk does not de-duplicate. An order that already has a suspense ticket gets a REPLY on it
+  (or a follow-up ticket when it is closed), never a second ticket; the same record + order inside
+  10 minutes is treated as a double tap and nothing is sent.
 - gunicorn runs -w 2: caches are per worker and only ever an optimisation.
 """
 
@@ -70,7 +76,7 @@ LIST_TTL = int(os.environ.get("SUSPENSE_LIST_TTL", "20"))
 STALE_MAX = int(os.environ.get("SUSPENSE_LIST_STALE_MAX", "600"))
 AUDIT_LOG = os.environ.get("SUSPENSE_AUDIT_LOG", os.path.join(BASE_DIR, "suspense-audit.ndjson"))
 TICKET_LEDGER = os.environ.get("SUSPENSE_TICKET_LEDGER", os.path.join(BASE_DIR, "suspense-tickets.ndjson"))
-TICKET_DEDUPE_S = 24 * 3600
+TICKET_DEDUPE_S = 10 * 60   # a double tap; an older ticket gets a reply instead (4 Dec 2026)
 MAX_BODY_BYTES = 32 * 1024
 MAX_ORDERS_PER_TICKET_CALL = 25
 RATE = {"ticket": (40, 3600), "training": (10, 3600)}   # (calls, window seconds) per user
@@ -85,13 +91,17 @@ def _cfg() -> dict:
     return {
         "metabase_url": _env("METABASE_URL").rstrip("/"),
         "metabase_key": _env("METABASE_API_KEY"),
-        # Defaults are the live cards (saved 1 Dec 2026). They must sit in a collection the
-        # proxy's Metabase key can read (83 "Tamper Monkey").
-        "list_card": _env("SUSPENSE_LIST_CARD_ID", "1161"),
+        # Defaults are the v2 cards (saved 4 Dec 2026, malpa-suspense 0.4.0; 1161/1162 were v1). They
+        # must sit in a collection the proxy's Metabase key can read.
+        "list_card": _env("SUSPENSE_LIST_CARD_ID", "1173"),
         "list_tags": [t for t in _env("SUSPENSE_LIST_CARD_TAGS", "warehouse_id").split(",") if t.strip()],
-        "orders_card": _env("SUSPENSE_ORDERS_CARD_ID", "1162"),
-        # inventory_id: "allocated" means allocated to THIS inventory record (card 1162, 1 Dec 2026).
-        "orders_tags": [t for t in _env("SUSPENSE_ORDERS_CARD_TAGS", "item_id,inventory_id,company_id").split(",") if t.strip()],
+        "orders_card": _env("SUSPENSE_ORDERS_CARD_ID", "1172"),
+        # kind short_picked / picking / soft / unallocated against THIS inventory record, plus
+        # covered_elsewhere (card 1172). warehouse_id scopes the "stock elsewhere" sum.
+        "orders_tags": [t for t in _env("SUSPENSE_ORDERS_CARD_TAGS", "item_id,inventory_id,company_id,warehouse_id").split(",") if t.strip()],
+        # Other locations holding the item with stock available (the row accordion, card 1174).
+        "locations_card": _env("SUSPENSE_LOCATIONS_CARD_ID", "1174"),
+        "locations_tags": [t for t in _env("SUSPENSE_LOCATIONS_CARD_TAGS", "item_id,inventory_id,warehouse_id").split(",") if t.strip()],
         "zd_subdomain": _env("ZENDESK_SUBDOMAIN", "malpa3plsupport"),
         "zd_email": _env("ZENDESK_EMAIL"),
         "zd_token": _env("ZENDESK_API_TOKEN"),
@@ -229,11 +239,41 @@ def suspense_orders():
         values[k] = v
     if not values["item_id"]:
         return jsonify(ok=False, error="item_id is required"), 400
+    if not values["warehouse_id"]:
+        values["warehouse_id"] = _warehouse()
     try:
         rows = run_card(c["orders_card"], card_params(c["orders_tags"], values))
     except Exception as e:  # noqa: BLE001
         log.warning("[suspense] orders card failed: %s", e)
         return jsonify(ok=False, error="affected-orders card unavailable"), 503
+    return jsonify(ok=True, rows=rows)
+
+
+@suspense_bp.get("/suspense/locations")
+def suspense_locations():
+    """Other locations with the item available (row accordion). Card 1174 applies the rule:
+    class Inventory (not Quarantine) or an unallocated tote in a User location; never packing
+    desks, despatch, receiving, system, or a User location without a tote."""
+    c = _cfg()
+    if not (c["metabase_url"] and c["metabase_key"]):
+        return _not_configured("METABASE_URL / METABASE_API_KEY")
+    if not c["locations_card"]:
+        return _not_configured("SUSPENSE_LOCATIONS_CARD_ID")
+    values = {}
+    for k in ("item_id", "inventory_id", "warehouse_id"):
+        v = request.args.get(k, "")
+        if v and not v.isdigit():
+            return jsonify(ok=False, error=f"{k} must be a number"), 400
+        values[k] = v
+    if not values["item_id"]:
+        return jsonify(ok=False, error="item_id is required"), 400
+    if not values["warehouse_id"]:
+        values["warehouse_id"] = _warehouse()
+    try:
+        rows = run_card(c["locations_card"], card_params(c["locations_tags"], values))
+    except Exception as e:  # noqa: BLE001
+        log.warning("[suspense] locations card failed: %s", e)
+        return jsonify(ok=False, error="other-locations card unavailable"), 503
     return jsonify(ok=True, rows=rows)
 
 
@@ -500,23 +540,101 @@ def zd_me_id():
         return None
 
 
-def recent_ticket(inventory_id, shipment_number: str, now: float | None = None) -> int | None:
-    now = time.time() if now is None else now
+def _ledger() -> list:
     try:
         with open(TICKET_LEDGER, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
     except OSError:
-        return None
-    for line in reversed(lines):
+        return []
+    out = []
+    for line in lines:
         try:
-            rec = json.loads(line)
+            out.append(json.loads(line))
         except ValueError:
             continue
+    return out
+
+
+def recent_ticket(inventory_id, shipment_number: str, now: float | None = None) -> int | None:
+    """Same record + order sent in the last TICKET_DEDUPE_S: a double tap, never a second email."""
+    now = time.time() if now is None else now
+    for rec in reversed(_ledger()):
         if now - rec.get("at", 0) > TICKET_DEDUPE_S:
             break
         if str(rec.get("inventory_id")) == str(inventory_id) and rec.get("shipment_number") == shipment_number:
             return rec.get("ticket_id")
     return None
+
+
+def known_ticket(company_id, shipment_number: str) -> int | None:
+    """The latest ticket this proxy raised (or replied on) for the order, any age. Older ledger lines
+    carry no company_id; they match on the order number alone."""
+    for rec in reversed(_ledger()):
+        if rec.get("shipment_number") != shipment_number or not rec.get("ticket_id"):
+            continue
+        if rec.get("company_id") is not None and str(rec.get("company_id")) != str(company_id):
+            continue
+        return rec.get("ticket_id")
+    return None
+
+
+def zd_find_ticket(shipment_number: str, order_field) -> int | None:
+    """A suspense ticket raised outside this ledger: Zendesk search on the order field + our tag.
+    Best effort - a failed search means "none", and the order gets a new ticket."""
+    if not order_field:
+        return None
+    q = f'type:ticket tags:malpa_suspense custom_field_{order_field}:"{shipment_number}"'
+    try:
+        res = (_zd("GET", "search.json", params={"query": q, "sort_by": "created_at", "sort_order": "desc"}) or {}).get("results") or []
+    except Exception as e:  # noqa: BLE001
+        log.warning("[suspense] zendesk search for %s failed: %s", shipment_number, e)
+        return None
+    for t in res:
+        if t.get("id"):
+            return t["id"]
+    return None
+
+
+def zd_status(ticket_id) -> str | None:
+    try:
+        return (((_zd("GET", f"tickets/{ticket_id}.json") or {}).get("ticket")) or {}).get("status")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[suspense] ticket %s status read failed: %s", ticket_id, e)
+        return None
+
+
+def plan_tickets(orders: list, inventory_id, company_id, order_field, now: float | None = None) -> dict:
+    """Decide, per order, what Zendesk gets (Zaynne, 4 Dec 2026):
+       recent   - same record + order in the last TICKET_DEDUPE_S: nothing is sent;
+       reply    - a suspense ticket exists and is not closed: a public reply on it;
+       followup - the ticket is closed (Zendesk refuses updates): a follow-up ticket linked to it;
+       new      - no ticket: one new ticket for all of these orders.
+    Returns {"recent": [(num, tid)], "reply": {tid: [num]}, "followup": {tid: [num]}, "new": [num]}."""
+    plan = {"recent": [], "reply": {}, "followup": {}, "new": []}
+    status_cache: dict = {}
+    seen = set()
+    for o in orders:
+        num = str(o["shipment_number"]).strip()
+        if num in seen:
+            continue
+        seen.add(num)
+        hit = recent_ticket(inventory_id, num, now=now)
+        if hit:
+            plan["recent"].append((num, hit))
+            continue
+        tid = known_ticket(company_id, num) or zd_find_ticket(num, order_field)
+        st = None
+        if tid:
+            if tid not in status_cache:
+                status_cache[tid] = zd_status(tid)
+            st = status_cache[tid]
+        if tid and st == "closed":
+            plan["followup"].setdefault(tid, []).append(num)
+        elif tid and st:
+            plan["reply"].setdefault(tid, []).append(num)
+        else:
+            plan["new"].append(num)   # no ticket, or one we could not read: start a fresh one
+    return plan
 
 
 @suspense_bp.post("/suspense/ticket")
@@ -547,31 +665,54 @@ def suspense_ticket():
         log.warning("[suspense] macro read failed: %s", e)
         return jsonify(ok=False, error="could not read the Zendesk macro"), 502
 
-    # ONE ticket per send, listing every order not already ticketed for this record in the last 24 h
-    # (Zaynne, 1 Dec 2026: two orders had produced two tickets).
-    out, failed, fresh = [], [], []
-    for o in orders:
-        num = str(o["shipment_number"]).strip()
-        existing = recent_ticket(body.get("inventory_id"), num)
-        if existing:
-            out.append({"id": existing, "shipment_number": num, "existing": True})
-        elif num not in fresh:
-            fresh.append(num)
-    if fresh:
-        ctx = {"order_number": ", ".join(fresh), "item_code": body.get("item_code") or "", "description": body.get("description") or "",
-               "location_code": body.get("location_code") or "", "company_code": body.get("company_code") or "",
-               "booked_out": body.get("booked_out_base") or 0}
+    # ONE Zendesk call per target (Zaynne, 1 Dec 2026: two orders had produced two tickets), and an
+    # order that already has a suspense ticket gets a reply on it, or a follow-up when it is closed
+    # (Zaynne, 4 Dec 2026).
+    plan = plan_tickets(orders, body.get("inventory_id"), body.get("company_id"), c["zd_order_field"])
+    out, failed = [], []
+    for num, tid in plan["recent"]:
+        out.append({"id": tid, "shipment_number": num, "existing": True, "action": "recent"})
+    author = zd_me_id() if (plan["new"] or plan["reply"] or plan["followup"]) else None
+
+    def ctx_for(nums):
+        return {"order_number": ", ".join(nums), "item_code": body.get("item_code") or "", "description": body.get("description") or "",
+                "location_code": body.get("location_code") or "", "company_code": body.get("company_code") or "",
+                "booked_out": body.get("booked_out_base") or 0}
+
+    def record(nums, tid, action):
+        for num in nums:
+            out.append({"id": tid, "shipment_number": num, "existing": action == "replied", "action": action})
+            _append(TICKET_LEDGER, {"at": time.time(), "inventory_id": body.get("inventory_id"), "company_id": body.get("company_id"),
+                                    "shipment_number": num, "ticket_id": tid, "action": action, "username": user})
+
+    for tid, nums in plan["reply"].items():
         try:
-            ticket = build_ticket(macro, requester, ctx, author_id=zd_me_id(), order_field=c["zd_order_field"])
-            res = _zd("POST", "tickets.json", json={"ticket": ticket})
-            tid = ((res or {}).get("ticket") or {}).get("id")
-            for num in fresh:
-                out.append({"id": tid, "shipment_number": num, "existing": False})
-                _append(TICKET_LEDGER, {"at": time.time(), "inventory_id": body.get("inventory_id"),
-                                        "shipment_number": num, "ticket_id": tid, "username": user})
+            t = build_ticket(macro, requester, ctx_for(nums), author_id=author, order_field=c["zd_order_field"])
+            upd = {"comment": t["comment"]}
+            if t.get("status"):
+                upd["status"] = t["status"]
+            _zd("PUT", f"tickets/{tid}.json", json={"ticket": upd})
+            record(nums, tid, "replied")
         except Exception as e:  # noqa: BLE001
-            log.warning("[suspense] ticket for %s failed: %s", ", ".join(fresh), e)
-            failed.extend(fresh)
+            log.warning("[suspense] reply on %s for %s failed: %s", tid, ", ".join(nums), e)
+            failed.extend(nums)
+    for src_id, nums in plan["followup"].items():
+        try:
+            t = build_ticket(macro, requester, ctx_for(nums), author_id=author, order_field=c["zd_order_field"])
+            t["via_followup_source_id"] = src_id
+            res = _zd("POST", "tickets.json", json={"ticket": t})
+            record(nums, ((res or {}).get("ticket") or {}).get("id"), "followup")
+        except Exception as e:  # noqa: BLE001
+            log.warning("[suspense] follow-up of %s for %s failed: %s", src_id, ", ".join(nums), e)
+            failed.extend(nums)
+    if plan["new"]:
+        try:
+            ticket = build_ticket(macro, requester, ctx_for(plan["new"]), author_id=author, order_field=c["zd_order_field"])
+            res = _zd("POST", "tickets.json", json={"ticket": ticket})
+            record(plan["new"], ((res or {}).get("ticket") or {}).get("id"), "created")
+        except Exception as e:  # noqa: BLE001
+            log.warning("[suspense] ticket for %s failed: %s", ", ".join(plan["new"]), e)
+            failed.extend(plan["new"])
     _append(AUDIT_LOG, {"at": time.time(), "action": "ticket_proxy", "username": user, "tickets": out, "failed": failed})
     if failed:
         return jsonify(ok=False, tickets=out, failed=failed,
@@ -653,6 +794,7 @@ def suspense_health():
         "metabase": bool(c["metabase_url"] and c["metabase_key"]),
         "list_card": c["list_card"] or None, "list_tags": c["list_tags"],
         "orders_card": c["orders_card"] or None, "orders_tags": c["orders_tags"],
+        "locations_card": c["locations_card"] or None, "locations_tags": c["locations_tags"],
         "zendesk": bool(c["zd_email"] and c["zd_token"]), "zendesk_macro": c["zd_macro"] or None,
         "zendesk_requesters_card": c["zd_requesters_card"] or None,
         "zendesk_requesters_cached": len(_req_cache["map"]),
