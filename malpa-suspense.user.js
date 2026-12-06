@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.3.1
+// @version      0.4.0
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -36,12 +36,21 @@
  *              the short pick). Fallback when the card has none: the inventory
  *              log, findSuspender(). CONFIRMED 1 Dec 2026: a short pick logs
  *              transaction_type "short pick", direction "from" at the bin.
- *  ORDERS      canary7-proxy GET /suspense/orders?item_id=&location_id=&company_id=
- *              -> Metabase "Suspense - affected orders" card.
+ *  ORDERS      canary7-proxy GET /suspense/orders?item_id=&inventory_id=&company_id=&warehouse_id=
+ *              -> Metabase card 1172. kind short_picked | picking | soft | unallocated against
+ *              THIS record; covered_elsewhere = other available stock covers the order (oldest
+ *              first), so it can still ship - hidden from the orders view and the ticket (Zaynne,
+ *              4 Dec 2026).
+ *  LOCATIONS   canary7-proxy GET /suspense/locations?item_id=&inventory_id=&warehouse_id=
+ *              -> Metabase card 1174: the row accordion (other available stock; totes only when
+ *              nothing in them is allocated; never packing desks or user locations).
  *  MOVEMENTS   GET https://malpa.canary7.com/logging/inventory_log/list
- *                ?item_code=&start_date=&end_date=&sort=-transaction_time
- *              (logging microservice; auths on x-access-token). Filtered here
- *              to transfer / adjustment / check in / replenishment.
+ *                ?item_code=&start_date=&end_date=&sort=-transaction_time&per-page=1000
+ *              (logging microservice; auths on x-access-token). 3 calendar months: past that,
+ *              Canary7's own Inventory Logs screen turns the search into a CSV download (its
+ *              bundle, bindWideRangeCsvOnSearch, 4 Dec 2026). Every page is read (0.3 read one
+ *              page of 300 - FITTED-K-WHITE has 908 rows in 3 months). Filtered here to
+ *              transfer / adjustment / check in / replenishment, without the "to DES-*" rows.
  *
  *  WRITES (all on the operator's own Canary7 token, each behind an explicit tap)
  *  CLEAR       GET legacy inventory/inventory/clear-suspense  (a GET MUTATION)
@@ -49,13 +58,17 @@
  *              bundle (Inventory Enquiry "Clear Suspense" calls clearSuspense(row.id)).
  *              The read-back still decides success, never the 200.
  *  BOOK OUT    POST legacy inventory/inventory/multi-adjust
- *                [{ id: <inventory id>, adjustment_type_id: "8", quantity: -<n>, reason_code: "Cycle Count" }]
+ *                [{ id: <inventory id>, adjustment_type_id: "8", quantity: -<n>, reason_code: <chosen>, comment }]
+ *              reason_code is chosen on screen (required): Cycle Count | Damaged by Malpa |
+ *              Unsaleable Item - the live Adjustment-class reasons (configuration/reason, 4 Dec 2026).
  *              Body shape proven by the clear-vagrants skill (Jul 2026); reason is
  *              sent as its text, as C7's own multi-adjust screen does. quantity is
  *              in the RECORD's UOM. Then suspense is cleared AFTER the book-out
  *              (Zaynne, 1 Dec 2026). A failed clear is reported, never retried
  *              as a second book-out.
- *  POOL        LINE level only (Zaynne, 1 Dec 2026): GET outbound
+ *  POOL        LINE level only (Zaynne, 1 Dec 2026). Offered for every order with an OPEN pick
+ *              instruction on this record, whatever the header status (card kind "picking"); the
+ *              LINE's status is what is checked, not the header's. GET outbound
  *              shipment/shipment-detail/send-to-pool?id=<line id> for this item's line(s)
  *              (card 1162 shipment_detail_ids) - Canary7's own line-level "Send to Pool".
  *              The rest of the order stays put. Read back with GET shipment/shipment-detail
@@ -67,7 +80,11 @@
  *  TICKET      canary7-proxy POST /suspense/ticket   (Zendesk, macro "insufficient
  *              stock moved to back order"; credentials + macro id on the VM)
  *  TRAINING    canary7-proxy POST /suspense/training (Slack #further-training-required
- *              via the Canary7 Alerts bot)
+ *              via the Canary7 Alerts bot), THEN clear suspense (a false short pick means the
+ *              stock is there - Zaynne, 4 Dec 2026). A failed clear never re-sends the message.
+ *  TICKET      An order with a suspense ticket already gets a reply on it (a follow-up when it
+ *              is closed) - the proxy decides; only fully allocated orders that can no longer
+ *              ship are offered.
  * ========================================================================== */
 
 (function () {
@@ -76,7 +93,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.3.1';
+  const VERSION = '0.4.0';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -86,11 +103,21 @@
   const BADGE_POLL_MS = 60000;
   const LIST_TTL = 20000;
   const LOG_TTL = 60000;
-  const MOVES_DAYS = 30;
+  /** Canary7's Inventory Logs screen exports a CSV for any range reaching past 3 months (confirmed in its bundle). */
+  const MOVES_MONTHS = 3;
+  const LOG_PAGE = 1000, LOG_MAX_PAGES = 5;
   const BOOKOUT_ADJUSTMENT_TYPE_ID = '8';        // signed adjust - proven by clear-vagrants
-  /** Zaynne, 1 Dec 2026. C7's multi-adjust screen sends the reason's TEXT (option value = reason.reason_code);
-   *  "Cycle Count" is reason id 26, class Adjustment. */
-  const BOOKOUT_REASON_CODE = 'Cycle Count';
+  /** Required choice on the book-out screen (Zaynne, 4 Dec 2026). C7's multi-adjust screen sends the reason's
+   *  TEXT (option value = reason.reason_code). Live Adjustment-class reasons, 4 Dec 2026 (ids 26, 22, 28);
+   *  STOCK MOVE / Adjust UOM / Moving Vagrant are not book-out reasons. */
+  const BOOKOUT_REASONS = [
+    { code: 'Cycle Count', hint: 'Not there - counted short' },
+    { code: 'Damaged by Malpa', hint: 'Damaged in the warehouse' },
+    { code: 'Unsaleable Item', hint: 'Damaged or faulty, cannot be sold' }
+  ];
+  /** Order kinds from card 1172. Ticketable = fully allocated orders this record now stops from shipping. */
+  const KIND_LABELS = { short_picked: 'Short-picked from this inventory record', picking: 'Open pick from this inventory record',
+    soft: 'Fully allocated - no location assigned yet', unallocated: 'Unable to allocate' };
   /** Zaynne, 1 Dec 2026: book out first, THEN clear suspense. */
   const BOOKOUT_CLEARS_SUSPENSE_FIRST = false;
   /** CONFIRMED from the C7 app bundle: inventory/inventory/clear-suspense&id=<inventory id>. */
@@ -245,17 +272,49 @@
       suspBase: num(r.suspended_quantity) || 0, onHand: num(r.on_hand_quantity), allocated: num(r.allocated_quantity) || 0,
       status: r.inventory_status || 'available', batchNo: r.batch_no || null,
       suspendedBy: r.suspended_by || null, suspendedAt: toMs(r.suspended_at), shortPickOrder: r.short_pick_order || null,
-      orders: num(r.orders_unable_to_allocate) || 0
+      orders: num(r.orders_unable_to_allocate) || 0,
+      // Card 1173: fully allocated orders this record now stops from shipping (short-picked or open pick
+      // on it), less those other available stock covers; and that other available stock in base units.
+      blocked: num(r.orders_blocked) || 0, elsewhere: num(r.available_elsewhere) || 0
     };
   }
 
+  /** Sortable columns (Zaynne, 4 Dec 2026). Tap a heading to sort; tap again to reverse. */
+  const SORT_COLS = {
+    loc: { label: 'Location', get: r => String(r.locCode || '') },
+    item: { label: 'Item', get: r => String(r.itemCode || '') },
+    qty: { label: 'Qty', get: r => r.suspBase / (r.factor || 1) },
+    blocked: { label: 'Orders Blocked', get: r => r.blocked || 0, desc: true },
+    unable: { label: 'Unable To Allocate', get: r => r.orders || 0, desc: true },
+    by: { label: 'Suspended By', get: r => String(r.suspendedBy || '') },
+    age: { label: 'Suspended', get: r => r.suspendedAt == null ? Infinity : r.suspendedAt }
+  };
   /** Longest-suspended first; unknown times last; then by location. */
-  function sortRows(rows) {
+  function byAge(a, b) {
+    const x = a.suspendedAt == null ? Infinity : a.suspendedAt, y = b.suspendedAt == null ? Infinity : b.suspendedAt;
+    if (x !== y) return x - y;
+    return String(a.locCode).localeCompare(String(b.locCode));
+  }
+  /**
+   * Default (no sort chosen): most Orders Blocked, then most Unable To Allocate, then longest suspended.
+   * With sort = { col, dir: 1|-1 }: that column, ties by the default order.
+   */
+  function sortRows(rows, sort) {
+    const dflt = (a, b) => (b.blocked || 0) - (a.blocked || 0) || (b.orders || 0) - (a.orders || 0) || byAge(a, b);
+    const c = sort && SORT_COLS[sort.col];
+    if (!c) return rows.slice().sort(dflt);
+    const dir = sort.dir === -1 ? -1 : 1;
     return rows.slice().sort((a, b) => {
-      const x = a.suspendedAt == null ? Infinity : a.suspendedAt, y = b.suspendedAt == null ? Infinity : b.suspendedAt;
-      if (x !== y) return x - y;
-      return String(a.locCode).localeCompare(String(b.locCode));
+      const x = c.get(a), y = c.get(b);
+      const d = typeof x === 'string' || typeof y === 'string' ? String(x).localeCompare(String(y), undefined, { numeric: true }) : (x === y ? 0 : x < y ? -1 : 1);
+      return d * dir || dflt(a, b);
     });
+  }
+  /** Next sort after a heading tap: a new column starts in its natural direction; the same column reverses. */
+  function nextSort(cur, col) {
+    if (!SORT_COLS[col]) return cur || null;
+    if (cur && cur.col === col) return { col, dir: -cur.dir };
+    return { col, dir: SORT_COLS[col].desc ? -1 : 1 };
   }
 
   /**
@@ -280,18 +339,24 @@
     const m = MOVE_TYPES.find(x => x.re.test(t));
     return m ? m.key : null;
   }
-  /** Movement rows of the four requested types, newest first, optionally one type. */
+  /** A pick's "to" row at the despatch dock (DES-01): one per unit shipped, it buries the real movements. */
+  function isToDes(l) { return String(l && l.direction || '').toLowerCase() === 'to' && /^DES/i.test(String(l && l.location_code || '')); }
+  /** Movement rows of the four requested types, newest first, optionally one type. Never the "to DES" rows. */
   function movementRows(logRows, filter) {
     return (Array.isArray(logRows) ? logRows : [])
+      .filter(l => l && !isToDes(l))
       .map(l => Object.assign({ kind: classifyMove(l.transaction_type), at: toMs(l.transaction_time) }, l))
       .filter(l => l.kind && (!filter || filter === 'all' || l.kind === filter))
       .sort((a, b) => (b.at || 0) - (a.at || 0));
   }
 
   function ymd(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
-  function logWindow(now, days) {
+  /** Back `months` calendar months from today (the day clamps to the shorter month: 31 May -> 28/29 Feb). */
+  function logWindow(now, months) {
     const end = new Date(now || Date.now());
-    const start = new Date(end.getTime() - days * 86400000);
+    const y = end.getFullYear(), m = end.getMonth() - months;
+    const last = new Date(y, m + 1, 0).getDate();
+    const start = new Date(y, m, Math.min(end.getDate(), last));
     return { start_date: ymd(start), end_date: ymd(end) };
   }
 
@@ -312,9 +377,11 @@
   function bookoutComment(c) { return String(c == null ? '' : c).replace(/\s+/g, ' ').trim(); }
   function bookoutCommentOk(c) { return bookoutComment(c).length >= BOOKOUT_COMMENT_MIN; }
 
+  function bookoutReasonOk(code) { return BOOKOUT_REASONS.some(r => r.code === code); }
   /** multi-adjust row. `comment` is sent the way Canary7's own Multi Inventory Adjustment screen sends it. */
-  function bookoutBody(row, units, comment) {
-    return [{ id: row.invId, adjustment_type_id: BOOKOUT_ADJUSTMENT_TYPE_ID, quantity: -Math.abs(Number(units)), reason_code: BOOKOUT_REASON_CODE, comment: bookoutComment(comment) }];
+  function bookoutBody(row, units, comment, reason) {
+    if (!bookoutReasonOk(reason)) throw new Error('Choose a book-out reason.');
+    return [{ id: row.invId, adjustment_type_id: BOOKOUT_ADJUSTMENT_TYPE_ID, quantity: -Math.abs(Number(units)), reason_code: reason, comment: bookoutComment(comment) }];
   }
 
   function normOrder(r) {
@@ -324,10 +391,53 @@
       id: r.shipment_header_id != null ? r.shipment_header_id : r.id, number: String(r.shipment_number || ''),
       companyId: r.company_id, status, statusName: r.status_name || STATUS_NAMES[status] || ('Status ' + status),
       qty: num(r.quantity), unalloc: num(r.unallocated_qty), onHold: !!Number(r.on_hold),
-      kind: r.kind || (status === 1 ? 'unallocated' : 'allocated'), created: toMs(r.created_at),
-      // This item's line(s) on the order (card 1162 shipment_detail_ids), for the line-level send-to-pool.
+      // Card 1172 kinds; card 1162's 'allocated' (an open pick) reads as 'picking'.
+      kind: r.kind === 'allocated' ? 'picking' : (r.kind || (status === 1 ? 'unallocated' : 'picking')), created: toMs(r.created_at),
+      covered: !!Number(r.covered_elsewhere),
+      // This item's line(s) on the order (card 1172 shipment_detail_ids), for the line-level send-to-pool.
       detailIds: String(r.shipment_detail_ids == null ? '' : r.shipment_detail_ids).split(',').map(s => s.trim()).filter(s => /^\d+$/.test(s))
     };
+  }
+
+  /** Fully allocated orders this record now stops from shipping: what the ticket and the orders view lead with. */
+  function isBlocking(o) { return (o.kind === 'short_picked' || o.kind === 'picking') && !o.covered; }
+  /** Orders the ticket picker offers (Zaynne, 4 Dec 2026): never soft, unallocated, partial or covered elsewhere. */
+  function ticketOrders(rows) { return (rows || []).filter(isBlocking); }
+  /** Orders the pool screen offers: every open pick on this record, covered or not - sending the line back is what
+   *  lets a covered order allocate from the other stock. */
+  function poolOrders(rows) { return (rows || []).filter(o => o.kind === 'picking'); }
+  /** Orders view: visible rows grouped by kind, plus how many were hidden because other stock covers them. */
+  function orderGroups(rows) {
+    const vis = (rows || []).filter(o => !o.covered);
+    return {
+      groups: Object.keys(KIND_LABELS).map(k => ({ kind: k, label: KIND_LABELS[k], rows: vis.filter(o => o.kind === k) })).filter(g => g.rows.length),
+      hidden: (rows || []).length - vis.length
+    };
+  }
+  /** Other-location rows from card 1174, quantities in that record's unit. */
+  function normLoc(r) {
+    r = r || {};
+    const factor = num(r.factor) && num(r.factor) > 0 ? num(r.factor) : 1;
+    const avail = num(r.available_quantity) || 0;
+    const uom = r.uom || (factor > 1 ? 'x' + factor : 'EA');
+    return {
+      invId: r.inventory_id, locCode: r.location_code || '', type: r.location_type || r.location_class || '',
+      tote: r.license_plate_no && Number(r.is_tote) ? String(r.license_plate_no) : null,
+      factor, uom, availBase: avail,
+      availText: factor > 1 ? (Math.floor(avail / factor) + ' ' + uom + (avail % factor ? ' + ' + (avail % factor) + ' EA' : '')) : avail + ' EA'
+    };
+  }
+  /** Ticket result line from the proxy's per-order action (created | replied | followup | recent). */
+  function ticketResultText(items) {
+    const by = {};
+    (items || []).forEach(t => { const a = t.action || (t.existing ? 'recent' : 'created'); (by[a] = by[a] || []); if (by[a].indexOf(String(t.id)) < 0) by[a].push(String(t.id)); });
+    const ids = a => by[a].map(id => '#' + id).join(', ');
+    const out = [];
+    if (by.created) out.push((by.created.length === 1 ? 'Ticket created ' : by.created.length + ' tickets created ') + ids('created'));
+    if (by.replied) out.push('Replied on ' + ids('replied'));
+    if (by.followup) out.push('Follow-up ' + ids('followup') + ' created (the earlier ticket was closed)');
+    if (by.recent) out.push('Already sent in the last 10 minutes: ' + ids('recent'));
+    return out.length ? out.join('. ') + '.' : 'No ticket was needed.';
   }
 
   function trainingPayload(row, comment) {
@@ -374,7 +484,10 @@
     orders: {},                // inventory id -> { at, rows, error }
     sel: {},                   // shipment header id -> true (ticket selection)
     poolSel: {},               // shipment header id -> true (send-to-pool selection; starts EMPTY - the operator ticks)
-    bookUnits: '', bookComment: '', alsoTicket: false, alsoBookout: false,
+    bookUnits: '', bookComment: '', bookReason: '', alsoTicket: false, alsoBookout: false,
+    sort: null,                // null = default (most Orders Blocked first) | { col, dir }
+    expanded: null,            // inventory id whose other-locations accordion is open (one at a time)
+    locs: {},                  // inventory id -> { at, rows, error, promise } (card 1174)
     moveFilter: 'all', trainComment: '', holdComment: '',
     enrichQueue: [], enriching: false,
     open: false, badge: null
@@ -452,9 +565,25 @@
 .msp-tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;border:1px solid var(--border);border-radius:8px;background:var(--surface);}
 .msp-table{width:max-content;min-width:100%;}
 /* Columns are wide enough for the FULL heading names (Zaynne, 1 Dec 2026), which are never cut:
-   Location | Item | Quantity | Suspended By | Time Suspended | Orders Unable To Allocate.
-   Every heading and its data start at the left of the column, like Canary7's grids. */
-.msp-tr{display:grid;grid-template-columns:36px 118px 176px 64px 124px 100px 170px;gap:12px;align-items:center;padding:4px 12px 4px 0;min-height:44px;}
+   Location | Item | Qty | Orders Blocked | Orders Unable To Allocate | Suspended By | Time Suspended.
+   Every heading and its data start at the left of the column, like Canary7's grids.
+   Headings are sort buttons (0.4.0); the row itself opens the other-locations accordion. */
+.msp-tr{display:grid;grid-template-columns:36px 118px 176px 64px 120px 186px 124px 116px;gap:12px;align-items:center;padding:4px 12px 4px 0;min-height:44px;}
+.msp-tr[data-act="expand"]{cursor:pointer;}
+.msp-sort{border:0;background:none;padding:0;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit;white-space:nowrap;text-align:left;min-height:28px;}
+.msp-sort[aria-sort="ascending"],.msp-sort[aria-sort="descending"]{color:var(--text);}
+.msp-sort i{font-style:normal;margin-left:3px;}
+/* Other-locations accordion: pinned to the visible width while the table scrolls sideways; 5 rows, then it scrolls. */
+.msp-acc{position:sticky;left:0;width:calc(100vw - 34px);max-width:504px;border-top:1px solid var(--border);background:var(--subtle);padding:6px 10px 8px;display:grid;gap:4px;}
+.msp-acc-h{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;}
+.msp-acc-list{max-height:200px;overflow-y:auto;overscroll-behavior:contain;background:var(--surface);border:1px solid var(--border);border-radius:6px;}
+.msp-acc-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 8px;align-items:center;min-height:40px;padding:3px 10px;}
+.msp-acc-row+.msp-acc-row{border-top:1px solid var(--border);}
+.msp-acc-row b{font-family:var(--mono);font-size:12px;font-weight:500;overflow-wrap:anywhere;}
+.msp-acc-row small{display:block;font-size:10px;color:var(--muted);}
+.msp-acc-row span{font-family:var(--mono);font-size:12px;font-weight:600;text-align:right;}
+.msp-ord.blk{background:var(--crit-bg);color:var(--crit-fg);}
+.msp-select{appearance:auto;font:500 15px var(--font);}
 .msp-tr+.msp-tr{border-top:1px solid var(--border);}
 .msp-th{min-height:28px;padding-top:0;padding-bottom:0;background:var(--subtle);font-size:9px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}
 .msp-th span{white-space:nowrap;}
@@ -859,7 +988,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
         const p = prev[x.invId];
         if (p && !x.suspendedBy && p.suspendedBy) { x.suspendedBy = p.suspendedBy; if (x.suspendedAt == null) x.suspendedAt = p.suspendedAt; }
         return x;
-      }));
+      }), R.sort);
       S.listError = null; S.listAt = Date.now();
       R.badge = S.rows.length; paintBadge();
       queueEnrich(S.rows.filter(x => !x.suspendedBy));
@@ -869,14 +998,28 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     return S.rows;
   }
 
-  /** The item's inventory log for the last MOVES_DAYS days, cached briefly. */
+  /**
+   * Every page of the item's inventory log for the last MOVES_MONTHS months (pages of LOG_PAGE, at most
+   * LOG_MAX_PAGES, one after another - C7 dislikes parallel calls). `truncated` when the cap was hit.
+   */
+  async function readAllLogs(params, get) {
+    const all = [];
+    for (let page = 1; page <= LOG_MAX_PAGES; page++) {
+      const body = await (get || loggingGet)('inventory_log/list', Object.assign({}, params, { 'per-page': LOG_PAGE, page }));
+      const rows = Array.isArray(body) ? body : (body && Array.isArray(body.data) ? body.data : []);
+      all.push(...rows);
+      if (rows.length < LOG_PAGE) return { rows: all, truncated: false };
+    }
+    return { rows: all, truncated: true };
+  }
+  /** The item's inventory log, cached briefly. */
   function fetchLogs(row, force) {
     const key = row.itemCode + '|' + row.companyId;
     const c = R.logs[key];
     if (!force && c && c.rows && Date.now() - c.at < LOG_TTL) return Promise.resolve(c.rows);
     if (!force && c && c.promise) return c.promise;
-    const p = loggingGet('inventory_log/list', Object.assign({ item_code: row.itemCode, company_id: row.companyId, sort: '-transaction_time', 'per-page': 300, page: 1 }, logWindow(Date.now(), MOVES_DAYS)))
-      .then(body => { const rows = Array.isArray(body) ? body : (body && Array.isArray(body.data) ? body.data : []); R.logs[key] = { at: Date.now(), rows }; return rows; })
+    const p = readAllLogs(Object.assign({ item_code: row.itemCode, company_id: row.companyId, sort: '-transaction_time' }, logWindow(Date.now(), MOVES_MONTHS)))
+      .then(res => { R.logs[key] = { at: Date.now(), rows: res.rows, truncated: res.truncated }; return res.rows; })
       .catch(e => { delete R.logs[key]; throw e; });
     R.logs[key] = Object.assign({}, c || {}, { promise: p });
     return p;
@@ -914,6 +1057,22 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
         return R.orders[row.invId].rows;
       });
     R.orders[row.invId] = { loading: true, promise: p };
+    return p;
+  }
+
+  /** Other available stock of the item (card 1174) for the row accordion. One request in flight per record. */
+  function loadLocs(row, force) {
+    if (!row) return Promise.resolve(null);
+    const c = R.locs[row.invId];
+    if (!force && c && c.rows && Date.now() - c.at < LIST_TTL) return Promise.resolve(c.rows);
+    if (!force && c && c.promise) return c.promise;
+    const p = proxy('GET', '/suspense/locations' + qs({ item_id: row.itemId, inventory_id: row.invId, warehouse_id: warehouseId() }, true))
+      .then(r => {
+        if (r.ok && r.body && Array.isArray(r.body.rows)) R.locs[row.invId] = { at: Date.now(), rows: r.body.rows.map(normLoc) };
+        else R.locs[row.invId] = { at: Date.now(), rows: null, error: proxyError(r, 'Other locations') };
+        return R.locs[row.invId].rows;
+      });
+    R.locs[row.invId] = { loading: true, promise: p };
     return p;
   }
 
@@ -997,16 +1156,28 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
    * GET outbound shipment/shipment-detail/send-to-pool?id=<line id> - the call behind Canary7's
    * own "Send to Pool" on an order's line list (main bundle, shipment_detail service). Success is
    * each line reading back at status 1, never the 200. Sequential callers only.
+   * 0.4.0: judged on the LINE, not the header - the header's status is its furthest line, so an order
+   * whose other lines are at Pack Pending still has this item's line waiting on a pick here (103489).
+   * Refused only when the header is shipped/closed (9/10) or this item's line is past picking (>= 4).
+   * VERIFY on the first live send: Canary7 accepts a line send-to-pool while the header is Pack Pending.
    */
+  function poolRefusal(headerStatus, lines, number) {
+    if (headerStatus >= 9) return number + ' is ' + (STATUS_NAMES[headerStatus] || 'shipped') + ' - it cannot go back to the pool.';
+    const past = lines.find(l => lineStatus(l) >= 4);
+    if (past) return 'the ' + number + ' line for this item is ' + (STATUS_NAMES[lineStatus(past)] || 'past picking') + ' - it cannot go back to the pool from here.';
+    return null;
+  }
   async function sendToPool(o) {
     if (!o.detailIds || !o.detailIds.length) throw new Error('no line for this item on ' + o.number + ' - refresh and try again.');
     const h = await findHeader(o);
     if (!h) throw new Error(o.number + ' was not found in Canary7.');
     const st = Number(h.leading_status_id != null ? h.leading_status_id : h.status_id);
-    if (st >= 4) throw new Error(o.number + ' is ' + (STATUS_NAMES[st] || 'past picking') + ' - it cannot go back to the pool from here.');
+    if (st >= 9) throw new Error(poolRefusal(st, [], o.number));
     const before = await readLines(h.id);
     const mine = o.detailIds.map(id => before.find(l => String(l.id) === String(id)));
     if (mine.some(l => !l)) throw new Error('the ' + o.number + ' line for this item is no longer on the order - refresh.');
+    const refuse = poolRefusal(st, mine, o.number);
+    if (refuse) throw new Error(refuse);
     const todo = mine.filter(l => lineStatus(l) !== 1);
     if (!todo.length) return 'already';
     for (const l of todo) await outboundGet('shipment/shipment-detail/send-to-pool', { id: l.id });
@@ -1057,15 +1228,16 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
    * Book out N (record UOM). Suspended units cannot be adjusted, so suspense is cleared
    * first; if the adjust then fails the stock is AVAILABLE but not there - said loudly.
    */
-  async function bookOut(row, n, comment) {
+  async function bookOut(row, n, comment, reason) {
     const d = bookoutDecision(row, n);
     if (!d.ok) throw new Error(d.error);
+    if (!bookoutReasonOk(reason)) throw new Error('Choose a reason for the book-out.');
     if (!bookoutCommentOk(comment)) throw new Error('Enter a comment for the book-out (why the stock is being booked out).');
     const before = row.onHand;
     let cleared = false;
     if (BOOKOUT_CLEARS_SUSPENSE_FIRST && row.suspBase > 0) { await clearSuspense(row); cleared = true; }
     try {
-      await legacyPost('inventory/inventory/multi-adjust', bookoutBody(row, n, comment));
+      await legacyPost('inventory/inventory/multi-adjust', bookoutBody(row, n, comment, reason));
     } catch (e) {
       if (cleared) e.message = 'Suspense was cleared but the book-out failed, so the stock now shows AVAILABLE. Book it out in Canary7 now. (' + e.message + ')';
       throw e;
@@ -1102,17 +1274,17 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     let base = 0, failed = false;
     try {
       if (opts.bookout) {
-        base = await bookOut(row, opts.units, opts.comment);
-        notes.push('Booked out ' + units(row, base) + ' at ' + row.locCode + '.');
-        audit('book_out', row, { base_qty: base, units: Number(opts.units), uom: row.uom, reason_code: BOOKOUT_REASON_CODE, comment: bookoutComment(opts.comment), clear_failed: row.clearWarn || null });
+        base = await bookOut(row, opts.units, opts.comment, opts.reason);
+        notes.push('Booked out ' + units(row, base) + ' at ' + row.locCode + ' (' + opts.reason + ').');
+        audit('book_out', row, { base_qty: base, units: Number(opts.units), uom: row.uom, reason_code: opts.reason, comment: bookoutComment(opts.comment), clear_failed: row.clearWarn || null });
         if (!row.clearWarn) audit('clear_suspense', row, { after: 'book_out' });
       }
       if (opts.ticket) {
         if (!opts.orders.length) throw new Error('Pick at least one order for the ticket.');
         const t = await sendTicket(row, opts.orders, base);
-        // One ticket per send now (every order on it), so list each ticket number once.
-        const ids = [...new Set(t.map(x => String(x.id || x)))];
-        notes.push(ids.length ? 'Ticket ' + ids.map(id => '#' + id).join(', ') + ' sent to ' + (row.companyCode || 'the client') + ' for ' + t.length + ' order' + (t.length > 1 ? 's' : '') + '.' : 'Ticket sent to ' + (row.companyCode || 'the client') + '.');
+        // Per order the proxy says what it did: a new ticket, a reply on the order's open ticket,
+        // a follow-up to a closed one, or nothing (sent in the last 10 minutes).
+        notes.push((row.companyCode ? row.companyCode + ': ' : '') + ticketResultText(t));
         audit('ticket', row, { orders: opts.orders.map(o => o.number), tickets: t });
       }
     } catch (e) {
@@ -1124,7 +1296,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     // If the clear after it failed, keep the row so Clear suspense is one tap away.
     if (base > 0 && !row.clearWarn) dropRow(row);
     if (!failed) {
-      R.sel = {}; R.alsoTicket = false; R.alsoBookout = false; if (base > 0) R.bookComment = '';
+      R.sel = {}; R.alsoTicket = false; R.alsoBookout = false; if (base > 0) { R.bookComment = ''; R.bookReason = ''; }
       if (row.clearWarn) setMsg('err', notes.join(' ') + ' ' + row.clearWarn);
       else setMsg('ok', notes.join(' '));
       if (opts.bookout) { S.screen = 'list'; S.row = null; }
@@ -1136,16 +1308,26 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     render();
   }
 
+  /**
+   * Training, then clear suspense (Zaynne, 4 Dec 2026): a false short pick means the stock is there.
+   * Slack goes first and is never re-sent; a failed clear keeps the row so Clear suspense is one tap away.
+   */
   async function doTraining(row, comment) {
     S.busy = true; render();
     const r = await proxy('POST', '/suspense/training', trainingPayload(row, comment));
-    S.busy = false;
-    if (r.ok) {
-      audit('training', row, { short_picked_by: row.suspendedBy, comment: String(comment || '').trim() || null });
-      R.trainComment = '';
-      setMsg('ok', 'Training request sent to #further-training-required' + (row.suspendedBy && row.suspendedBy !== '?' ? ' for ' + row.suspendedBy : '') + '.');
-      S.screen = 'list'; S.row = null;
-    } else setMsg('err', proxyError(r, 'Request training'));
+    if (!r.ok) { S.busy = false; setMsg('err', proxyError(r, 'Request training') + ' Nothing was sent and suspense was not cleared.'); return render(); }
+    audit('training', row, { short_picked_by: row.suspendedBy, comment: String(comment || '').trim() || null });
+    R.trainComment = '';
+    const sent = 'Training request sent to #further-training-required' + (row.suspendedBy && row.suspendedBy !== '?' ? ' for ' + row.suspendedBy : '') + '.';
+    try {
+      await clearSuspense(row);
+      audit('clear_suspense', row, { after: 'training' });
+      dropRow(row);
+      setMsg('ok', sent + ' Suspense cleared at ' + row.locCode + '.');
+    } catch (e) {
+      if (e.code !== 'SESSION_EXPIRED') setMsg('err', sent + ' But ' + row.locCode + ' is still suspended - use Clear suspense from the menu (do not send the training again). (' + e.message + ')');
+    }
+    S.busy = false; S.screen = 'list'; S.row = null;
     render();
   }
 
@@ -1199,19 +1381,47 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       return;
     }
     const now = Date.now();
+    const keep = b.querySelector('.msp-tscroll'), sx = keep ? keep.scrollLeft : 0;
+    const accList = b.querySelector('.msp-acc-list'), sy = accList ? accList.scrollTop : 0;
     b.innerHTML = banner() + (S.listError ? '<div class="msp-banner warn">' + esc(S.listError) + ' Showing the last list.</div>' : '') +
       '<div class="msp-tscroll"><div class="msp-table" role="table" aria-label="Suspended stock">' +
-      '<div class="msp-tr msp-th" role="row"><span></span><span>Location</span><span>Item</span><span>Quantity</span><span>Suspended By</span><span>Time Suspended</span><span>Orders Unable To Allocate</span></div>' +
-      S.rows.map(r => '<div class="msp-tr' + (S.menu === r.invId ? ' msp-open' : '') + '" role="row" data-act="menu" data-id="' + esc(r.invId) + '">' +
+      '<div class="msp-tr msp-th" role="row"><span></span>' + ['loc', 'item', 'qty', 'blocked', 'unable', 'by', 'age'].map(sortHead).join('') + '</div>' +
+      sortRows(S.rows, R.sort).map(r => {
+        const open = String(R.expanded) === String(r.invId);
+        return '<div class="msp-tr' + (S.menu === r.invId || open ? ' msp-open' : '') + '" role="row" data-act="expand" data-id="' + esc(r.invId) + '" aria-expanded="' + open + '">' +
         '<button class="msp-dots" data-act="menu" data-id="' + esc(r.invId) + '" aria-label="Actions for ' + esc(r.locCode) + ' ' + esc(r.itemCode) + '">' + I.dots + '</button>' +
         '<span class="msp-td msp-loc">' + esc(r.locCode) + '</span>' +
         '<span class="msp-td msp-item" title="' + esc(r.desc) + '">' + esc(r.itemCode) + '</span>' +
         '<span class="msp-td msp-num">' + esc(r.factor > 1 ? r.suspBase / r.factor : r.suspBase) + '</span>' +
+        '<span class="msp-ord' + (r.blocked ? ' blk' : '') + '">' + esc(r.blocked) + '</span>' +
+        '<span class="msp-ord' + (r.orders ? ' has' : '') + '">' + esc(r.orders) + '</span>' +
         '<span class="msp-td msp-by">' + esc(r.suspendedBy || '…') + '</span>' +
         '<span class="msp-td msp-age ' + ageClass(r.suspendedAt, now) + '">' + esc(fmtAge(r.suspendedAt, now)) + '</span>' +
-        '<span class="msp-ord' + (r.orders ? ' has' : '') + '">' + esc(r.orders) + '</span>' +
-        '</div>').join('') +
-      '</div></div><div class="msp-hint">Swipe the table sideways for more columns. Qty is in each record\'s unit. Time turns amber after 4 hours, red after a day. Tap a row for its actions.</div>';
+        '</div>' + (open ? accordion(r) : '');
+      }).join('') +
+      '</div></div><div class="msp-hint">Tap a row to see where else the item is available; the dots give its actions. Tap a heading to sort. Swipe sideways for more columns. Qty is in each record\'s unit. Time turns amber after 4 hours, red after a day.</div>';
+    const t = b.querySelector('.msp-tscroll'); if (t && sx) t.scrollLeft = sx;
+    const a = b.querySelector('.msp-acc-list'); if (a && sy) a.scrollTop = sy;
+  }
+  function sortHead(col) {
+    const c = SORT_COLS[col], on = R.sort && R.sort.col === col;
+    const label = col === 'qty' ? 'Quantity' : col === 'unable' ? 'Orders Unable To Allocate' : col === 'age' ? 'Time Suspended' : c.label;
+    return '<span><button class="msp-sort" data-act="sort" data-col="' + col + '" aria-sort="' + (on ? (R.sort.dir === 1 ? 'ascending' : 'descending') : 'none') + '">' +
+      esc(label) + (on ? '<i>' + (R.sort.dir === 1 ? '▲' : '▼') + '</i>' : '') + '</button></span>';
+  }
+  /** Other available stock of the item, under its row (Zaynne, 4 Dec 2026). */
+  function accordion(r) {
+    const c = R.locs[r.invId];
+    let inner;
+    if (!c || c.loading) inner = '<div class="msp-empty">Looking for other stock...</div>';
+    else if (!c.rows) inner = '<div class="msp-banner err">' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadLocs" data-id="' + esc(r.invId) + '">Try again</button>';
+    else if (!c.rows.length) inner = '<div class="msp-empty">No other available stock of ' + esc(r.itemCode) + ' in this warehouse.</div>';
+    else inner = '<div class="msp-acc-list">' + c.rows.map(l =>
+      '<div class="msp-acc-row"><div><b>' + esc(l.tote ? 'Tote ' + l.tote : l.locCode) + '</b><small>' + esc(l.tote ? 'in ' + l.locCode + ' · nothing allocated' : l.type) + '</small></div>' +
+      '<span>' + esc(l.availText) + '</span></div>').join('') + '</div>';
+    const n = c && c.rows ? c.rows.length : 0;
+    return '<div class="msp-acc" role="row"><div class="msp-acc-h"><span>Other locations with ' + esc(r.itemCode) + ' available' + (n ? ' (' + n + ')' : '') + '</span>' +
+      (n > 5 ? '<span>Scroll for more</span>' : '') + '</div>' + inner + '</div>';
   }
 
   function recordCard(r) {
@@ -1223,7 +1433,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       (r.desc ? '<div class="msp-desc">' + esc(r.desc) + '</div>' : '') +
       '<div class="msp-meta"><span>Short-picked by <b>' + esc(r.suspendedBy && r.suspendedBy !== '?' ? r.suspendedBy : 'unknown') + '</b></span>' +
       '<span><b>' + esc(fmtAge(r.suspendedAt, now)) + '</b> ago</span></div>' +
-      '<div class="msp-meta"><span>On hand <b>' + esc(r.onHand == null ? '-' : r.onHand + ' EA') + '</b></span><span><b>' + esc(r.orders) + '</b> ' + (r.orders === 1 ? 'order' : 'orders') + ' cannot allocate</span></div>' +
+      '<div class="msp-meta"><span>On hand <b>' + esc(r.onHand == null ? '-' : r.onHand + ' EA') + '</b></span><span><b>' + esc(r.blocked) + '</b> blocked · <b>' + esc(r.orders) + '</b> cannot allocate</span></div>' +
       '</div></div>';
   }
 
@@ -1241,7 +1451,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     return '<div class="msp-list">' + orders.map(o =>
       '<div class="msp-lrow' + (selectable ? '' : ' msp-nosel') + '">' +
       (selectable ? '<input type="checkbox" class="msp-check" ' + attr + '="' + esc(o.id) + '"' + (sel[o.id] ? ' checked' : '') + ' aria-label="Select ' + esc(o.number) + '">' : '') +
-      '<div class="msp-lmain"><div>' + esc(o.number) + '</div><small>' + (o.qty != null ? esc(o.qty) + ' ordered' : '') + (o.unalloc ? ' · ' + esc(o.unalloc) + ' unallocated' : '') + (o.created ? ' · ' + esc(dmyhm(o.created)) : '') + '</small></div>' +
+      '<div class="msp-lmain"><div>' + esc(o.number) + '</div><small>' + (o.qty != null ? esc(o.qty) + ' ordered' : '') + (o.unalloc ? ' · ' + esc(o.unalloc) + ' unallocated' : '') + (o.created ? ' · ' + esc(dmyhm(o.created)) : '') + (o.covered ? ' · other stock covers it' : '') + '</small></div>' +
       orderPill(o) +
       (withMenu ? '<button class="msp-dots" data-act="orderMenu" data-oid="' + esc(o.id) + '" aria-label="Actions for ' + esc(o.number) + '">' + I.dots + '</button>' : '<span></span>') +
       '</div>').join('') + '</div>';
@@ -1253,25 +1463,25 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     let h = banner() + recordCard(row);
     if (c.loading) h += '<div class="msp-empty">Loading affected orders...</div>';
     else if (!c.rows) h += '<div class="msp-banner err">' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadOrders">Try again</button>';
-    else if (!c.rows.length) h += '<div class="msp-empty">No orders are waiting on this stock.</div>';
     else {
-      const alloc = c.rows.filter(o => o.kind === 'allocated'), un = c.rows.filter(o => o.kind !== 'allocated');
-      if (alloc.length) h += '<div class="msp-label">Allocated to this inventory record (' + alloc.length + ')</div>' + orderList(alloc, false, true);
-      if (un.length) h += '<div class="msp-label">Unable to allocate (' + un.length + ')</div>' + orderList(un, false, true);
-      h += '<div class="msp-hint">The dots give the Shipping Enquiry actions. To send lines back to the pool, use Send orders back to pool.</div>';
+      const g = orderGroups(c.rows);
+      if (!g.groups.length) h += '<div class="msp-empty">No orders are waiting on this stock.</div>';
+      g.groups.forEach(x => { h += '<div class="msp-label">' + esc(x.label) + ' (' + x.rows.length + ')</div>' + orderList(x.rows, false, true); });
+      if (g.hidden) h += '<div class="msp-banner info">' + g.hidden + ' order' + (g.hidden > 1 ? 's are' : ' is') + ' not shown: other available stock of ' + esc(row.itemCode) + ' covers ' + (g.hidden > 1 ? 'them' : 'it') + ', so ' + (g.hidden > 1 ? 'they' : 'it') + ' can still ship once this record is dealt with.</div>';
+      if (g.groups.length) h += '<div class="msp-hint">The dots give the Shipping Enquiry actions. To send lines back to the pool, use Send orders back to pool.</div>';
     }
     b.innerHTML = h;
   }
 
-  /** Send orders back to pool: ONLY orders allocated to this inventory record, ticked by the operator. */
+  /** Send orders back to pool: every order with an open pick on this inventory record, ticked by the operator. */
   function renderPool(b) {
     const row = S.row, c = ordersState(row);
     let h = banner() + recordCard(row);
-    if (c.loading) h += '<div class="msp-empty">Loading allocated orders...</div>';
+    if (c.loading) h += '<div class="msp-empty">Loading orders with an open pick...</div>';
     else if (!c.rows) h += '<div class="msp-banner err">' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadOrders">Try again</button>';
     else {
-      const alloc = c.rows.filter(o => o.kind === 'allocated');
-      if (!alloc.length) h += '<div class="msp-empty">No orders are allocated to this inventory record.</div>';
+      const alloc = poolOrders(c.rows);
+      if (!alloc.length) h += '<div class="msp-empty">No orders have an open pick on this inventory record.</div>';
       else h += '<div class="msp-label" id="msp-pool-label">Tick the orders to send back to the pool (' + selectedOrders(alloc, R.poolSel).length + ' of ' + alloc.length + ')</div>' +
         orderList(alloc, 'pool', false) +
         '<div class="msp-hint">Only the ' + esc(row.itemCode) + ' line on each ticked order goes back to the pool. The rest of the order stays where it is.</div>';
@@ -1288,11 +1498,20 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const c = ordersState(row);
     if (c.loading) return '<div class="msp-empty">Loading affected orders...</div>';
     if (!c.rows) return '<div class="msp-banner err">' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadOrders">Try again</button>';
-    if (!c.rows.length) return '<div class="msp-empty">No affected orders to put on the ticket.</div>';
-    return '<div class="msp-label">Orders on the ticket (' + selectedOrders(c.rows).length + ' of ' + c.rows.length + ')</div>' + orderList(c.rows, true, false) +
-      '<div class="msp-hint">Macro: insufficient stock moved to back order.</div>';
+    const rows = ticketOrders(c.rows);
+    if (!rows.length) return '<div class="msp-empty">No fully allocated orders are stopped by this stock, so there is nothing to ticket. Unallocated and part-allocated orders are never ticketed, nor orders other stock covers.</div>';
+    return '<div class="msp-label">Orders on the ticket (' + selectedOrders(rows).length + ' of ' + rows.length + ')</div>' + orderList(rows, true, false) +
+      '<div class="msp-hint">Fully allocated orders that can no longer ship. Macro: insufficient stock moved to back order. An order that already has a ticket gets a reply on it (a follow-up if it is closed).</div>';
   }
 
+  /** Required book-out reason (Zaynne, 4 Dec 2026). Nothing preselected. */
+  function bookoutReasonField() {
+    return '<div class="msp-label">Reason <small>(required)</small></div>' +
+      '<select class="msp-input msp-select" id="msp-bo-reason" aria-required="true">' +
+      '<option value=""' + (R.bookReason ? '' : ' selected') + '>Choose a reason...</option>' +
+      BOOKOUT_REASONS.map(x => '<option value="' + esc(x.code) + '"' + (R.bookReason === x.code ? ' selected' : '') + '>' + esc(x.code + ' - ' + x.hint) + '</option>').join('') +
+      '</select>';
+  }
   /** Required book-out comment. Typing re-renders only the dock, so the field keeps focus. */
   function bookoutCommentField() {
     const ok = bookoutCommentOk(R.bookComment);
@@ -1307,8 +1526,8 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const d = bookoutDecision(row, R.bookUnits);
     b.innerHTML = banner() + recordCard(row) +
       '<div class="msp-label">Units to book out (' + esc(row.factor > 1 ? row.uom + ' of ' + row.factor : 'EA') + ')</div>' + stepper('msp-units', R.bookUnits) +
-      '<div class="msp-hint" id="msp-bo-hint">' + esc(d.ok ? (row.factor > 1 ? d.base + ' EA. ' : '') + 'The stock is adjusted out of ' + row.locCode + ' (reason Cycle Count), then suspense is cleared.' : d.error) + '</div>' +
-      bookoutCommentField() +
+      '<div class="msp-hint" id="msp-bo-hint">' + esc(d.ok ? (row.factor > 1 ? d.base + ' EA. ' : '') + 'The stock is adjusted out of ' + row.locCode + ' with the reason below, then suspense is cleared.' : d.error) + '</div>' +
+      bookoutReasonField() + bookoutCommentField() +
       '<label class="msp-toggle"><input type="checkbox" class="msp-check" id="msp-also-ticket"' + (R.alsoTicket ? ' checked' : '') + '><span>Also send a ticket to the client<small>Insufficient stock moved to back order</small></span></label>' +
       (R.alsoTicket ? ticketPicker(row) : '');
   }
@@ -1320,7 +1539,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       '<label class="msp-toggle"><input type="checkbox" class="msp-check" id="msp-also-bookout"' + (R.alsoBookout ? ' checked' : '') + '><span>Also book out the stock<small>Adjusts it out of ' + esc(row.locCode) + ', then clears suspense</small></span></label>' +
       (R.alsoBookout ? '<div class="msp-label">Units to book out (' + esc(row.factor > 1 ? row.uom + ' of ' + row.factor : 'EA') + ')</div>' + stepper('msp-units', R.bookUnits) +
         '<div class="msp-hint" id="msp-bo-hint">' + esc((d => d.ok ? (row.factor > 1 ? d.base + ' EA.' : '') : d.error)(bookoutDecision(row, R.bookUnits))) + '</div>' +
-        bookoutCommentField() : '');
+        bookoutReasonField() + bookoutCommentField() : '');
   }
 
   function renderMoves(b) {
@@ -1330,7 +1549,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
         '<button role="tab" data-act="moveFilter" data-v="' + t.key + '" aria-selected="' + (R.moveFilter === t.key) + '">' + esc(t.label) + '</button>').join('') + '</div>';
     if (!c || (!c.rows && c.promise)) {
       if (!c) fetchLogs(row).then(render).catch(e => { R.logs[key] = { error: e.message }; render(); });
-      h += '<div class="msp-empty">Loading the last ' + MOVES_DAYS + ' days...</div>';
+      h += '<div class="msp-empty">Loading the last ' + MOVES_MONTHS + ' months...</div>';
     } else if (c.error) h += '<div class="msp-banner err">Could not read the inventory log: ' + esc(c.error) + '</div><button class="msp-btn" data-act="reloadMoves">Try again</button>';
     else {
       const rows = movementRows(c.rows, R.moveFilter);
@@ -1341,8 +1560,9 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
           '<span class="msp-ml' + (here ? ' here' : '') + '">' + esc(l.location_code || '-') + (l.direction ? ' <small>' + esc(l.direction) + '</small>' : '') + '</span>' +
           '<span class="msp-mq">' + esc(q == null ? '' : (q > 0 && l.direction === 'to' ? '+' : '') + q) + '</span>' +
           '<small><span class="msp-pill ' + l.kind + '">' + esc(MOVE_TYPES.find(t => t.key === l.kind).label) + '</span> ' + esc(l.username || '') + (l.reference ? ' · ' + esc(l.reference) : '') + '</small><span></span></div>';
-      }).join('') + '</div>' : '<div class="msp-empty">No ' + (R.moveFilter === 'all' ? 'transfers, adjustments, check-ins or replens' : MOVE_TYPES.find(t => t.key === R.moveFilter).label.toLowerCase() + ' movements') + ' for ' + esc(row.itemCode) + ' in the last ' + MOVES_DAYS + ' days.</div>';
-      h += '<div class="msp-hint">Every location for this item. Rows at ' + esc(row.locCode) + ' are highlighted.</div>';
+      }).join('') + '</div>' : '<div class="msp-empty">No ' + (R.moveFilter === 'all' ? 'transfers, adjustments, check-ins or replens' : MOVE_TYPES.find(t => t.key === R.moveFilter).label.toLowerCase() + ' movements') + ' for ' + esc(row.itemCode) + ' in the last ' + MOVES_MONTHS + ' months.</div>';
+      if (c.truncated) h += '<div class="msp-banner warn">Only the newest ' + (LOG_PAGE * LOG_MAX_PAGES) + ' log rows were read. Older movements are in Canary7\'s Inventory Logs.</div>';
+      h += '<div class="msp-hint">Last ' + MOVES_MONTHS + ' months (past that, Canary7 only gives a spreadsheet). Every location for this item; despatch rows (to DES) are left out. Rows at ' + esc(row.locCode) + ' are highlighted.</div>';
     }
     b.innerHTML = h;
   }
@@ -1353,6 +1573,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     b.innerHTML = banner() + recordCard(row) +
       (who ? '<div class="msp-banner info">Reports a false short pick by <b>' + esc(who) + '</b> to #further-training-required.</div>'
            : '<div class="msp-banner warn">The short-picker could not be found in the inventory log. The request still goes to #further-training-required with the record details.</div>') +
+      '<div class="msp-hint">Sending it also clears suspense: ' + esc(units(row, row.suspBase)) + ' goes back to available at ' + esc(row.locCode) + '. Only do this if the stock is physically there.</div>' +
       '<div class="msp-label">Comment (optional)</div>' +
       '<textarea class="msp-textarea" id="msp-train-comment" placeholder="What happened? e.g. stock was on the shelf behind another item">' + esc(R.trainComment) + '</textarea>';
   }
@@ -1363,21 +1584,21 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     const row = S.row;
     let h = '';
     if (S.screen === 'pool' && row) {
-      const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(c.rows.filter(o => o.kind === 'allocated'), R.poolSel).length : 0;
-      if (c && c.rows && c.rows.some(o => o.kind === 'allocated')) h = '<button class="msp-btn msp-primary" data-act="poolSelected"' + (n && !S.busy ? '' : ' disabled') + '>' +
+      const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(poolOrders(c.rows), R.poolSel).length : 0;
+      if (c && c.rows && poolOrders(c.rows).length) h = '<button class="msp-btn msp-primary" data-act="poolSelected"' + (n && !S.busy ? '' : ' disabled') + '>' +
         (S.busy ? 'Working...' : n ? 'Send ' + n + ' line' + (n > 1 ? 's' : '') + ' to pool' : 'Tick the orders to send') + '</button>';
     } else if (S.screen === 'bookout' && row) {
-      const ok = bookoutDecision(row, R.bookUnits).ok, cmt = bookoutCommentOk(R.bookComment);
-      const c = R.orders[row.invId], n = R.alsoTicket && c && c.rows ? selectedOrders(c.rows).length : 0;
-      h = '<button class="msp-btn msp-primary" data-act="doBookout"' + (ok && cmt && !S.busy && (!R.alsoTicket || n) ? '' : ' disabled') + '>' +
-        (S.busy ? 'Working...' : !cmt ? 'Enter a comment to book out' : 'Book out ' + esc(R.bookUnits || 0) + ' ' + esc(row.factor > 1 ? row.uom : 'EA') + (R.alsoTicket ? ' + ticket (' + n + ')' : '')) + '</button>';
+      const ok = bookoutDecision(row, R.bookUnits).ok, cmt = bookoutCommentOk(R.bookComment), rsn = bookoutReasonOk(R.bookReason);
+      const c = R.orders[row.invId], n = R.alsoTicket && c && c.rows ? selectedOrders(ticketOrders(c.rows)).length : 0;
+      h = '<button class="msp-btn msp-primary" data-act="doBookout"' + (ok && rsn && cmt && !S.busy && (!R.alsoTicket || n) ? '' : ' disabled') + '>' +
+        (S.busy ? 'Working...' : !rsn ? 'Choose a reason to book out' : !cmt ? 'Enter a comment to book out' : 'Book out ' + esc(R.bookUnits || 0) + ' ' + esc(row.factor > 1 ? row.uom : 'EA') + (R.alsoTicket ? ' + ticket (' + n + ')' : '')) + '</button>';
     } else if (S.screen === 'ticket' && row) {
-      const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(c.rows).length : 0;
-      const ok = !R.alsoBookout || (bookoutDecision(row, R.bookUnits).ok && bookoutCommentOk(R.bookComment));
+      const c = R.orders[row.invId], n = c && c.rows ? selectedOrders(ticketOrders(c.rows)).length : 0;
+      const ok = !R.alsoBookout || (bookoutDecision(row, R.bookUnits).ok && bookoutReasonOk(R.bookReason) && bookoutCommentOk(R.bookComment));
       h = '<button class="msp-btn msp-primary" data-act="doTicket"' + (n && ok && !S.busy ? '' : ' disabled') + '>' +
-        (S.busy ? 'Working...' : R.alsoBookout && !bookoutCommentOk(R.bookComment) ? 'Enter a book-out comment' : 'Send ticket to client (' + n + ')' + (R.alsoBookout ? ' + book out' : '')) + '</button>';
+        (S.busy ? 'Working...' : R.alsoBookout && !bookoutReasonOk(R.bookReason) ? 'Choose a book-out reason' : R.alsoBookout && !bookoutCommentOk(R.bookComment) ? 'Enter a book-out comment' : 'Send ticket to client (' + n + ')' + (R.alsoBookout ? ' + book out' : '')) + '</button>';
     } else if (S.screen === 'training' && row) {
-      h = '<button class="msp-btn msp-primary" data-act="doTraining"' + (S.busy ? ' disabled' : '') + '>' + (S.busy ? 'Sending...' : 'Send training request') + '</button>';
+      h = '<button class="msp-btn msp-primary" data-act="doTraining"' + (S.busy ? ' disabled' : '') + '>' + (S.busy ? 'Sending...' : 'Send training request + clear suspense') + '</button>';
     }
     d.hidden = !h; d.innerHTML = h;
   }
@@ -1392,13 +1613,13 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   }
 
   const ACTIONS = [
-    { act: 'openOrders', icon: 'orders', label: 'See allocated orders', sub: 'With Shipping Enquiry actions' },
-    { act: 'openPool', icon: 'pool', label: 'Send orders back to pool', sub: 'Tick orders - only this item\'s line goes back' },
+    { act: 'openOrders', icon: 'orders', label: 'See allocated orders', sub: 'Orders this stock holds up, with Shipping Enquiry actions' },
+    { act: 'openPool', icon: 'pool', label: 'Send orders back to pool', sub: 'Open picks on this record - only this item\'s line goes back' },
     { act: 'openBookout', icon: 'bookout', label: 'Book out inventory', sub: 'Enter a quantity, the rest is filled in' },
     { act: 'openTicket', icon: 'ticket', label: 'Send ticket to client', sub: 'Insufficient stock moved to back order' },
     { act: 'askClear', icon: 'clear', label: 'Clear suspense', sub: 'The stock is there - make it available' },
-    { act: 'openMoves', icon: 'moves', label: 'Last movements', sub: 'Transfer, adjustment, check in, replen - ' + MOVES_DAYS + ' days' },
-    { act: 'openTraining', icon: 'training', label: 'Request user training', sub: 'False short pick, to Slack' }
+    { act: 'openMoves', icon: 'moves', label: 'Last movements', sub: 'Transfer, adjustment, check in, replen - ' + MOVES_MONTHS + ' months' },
+    { act: 'openTraining', icon: 'training', label: 'Request user training', sub: 'False short pick, to Slack - then clears suspense' }
   ];
 
   function renderOverlay() {
@@ -1427,7 +1648,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     } else if (sh.kind === 'orderMenu') {
       const ord = sh.order;
       o.innerHTML = sheetHtml(ord.number, ord.statusName + (ord.onHold ? ' · on hold' : ''), '<div class="msp-opts">' +
-        (ord.kind === 'allocated' && ord.status !== 1 ? '<button class="msp-opt" data-act="orderPool">' + I.pool + '<b>Send ' + esc(r.itemCode) + ' line to pool</b><span>Only this line - the rest of the order stays</span></button>' : '') +
+        (ord.kind === 'picking' ? '<button class="msp-opt" data-act="orderPool">' + I.pool + '<b>Send ' + esc(r.itemCode) + ' line to pool</b><span>Only this line - the rest of the order stays</span></button>' : '') +
         (ord.onHold ? '<button class="msp-opt" data-act="orderRelease">' + I.clear + '<b>Release hold</b><span>Back into normal processing</span></button>'
                     : '<button class="msp-opt" data-act="orderHold">' + I.ticket + '<b>Place on hold</b><span>With a comment, as in Shipping Enquiry</span></button>') +
         '</div>', '');
@@ -1452,7 +1673,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   function openSub(screen, id) {
     const row = rowById(id);
     if (!row) return;
-    if (!S.row || S.row.invId !== row.invId) { R.sel = {}; R.bookUnits = ''; R.bookComment = ''; R.alsoTicket = false; R.alsoBookout = false; R.trainComment = ''; }
+    if (!S.row || S.row.invId !== row.invId) { R.sel = {}; R.bookUnits = ''; R.bookComment = ''; R.bookReason = ''; R.alsoTicket = false; R.alsoBookout = false; R.trainComment = ''; }
     go(screen, row);
   }
 
@@ -1466,12 +1687,22 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (act === 'theme') return toggleTheme();
       if (act === 'refresh') {
         S.msg = null;
-        if (S.screen === 'list') { S.listAt = 0; render(); return loadList(true).then(render); }
+        if (S.screen === 'list') { S.listAt = 0; R.locs = {}; render(); if (R.expanded != null) { const er = rowById(R.expanded); if (er) loadLocs(er, true).then(renderBody); } return loadList(true).then(render); }
         if (S.row) { delete R.orders[S.row.invId]; delete R.logs[S.row.itemCode + '|' + S.row.companyId]; }
         return render();
       }
       if (act === 'back') return backToList();
       if (act === 'menu') { S.menu = el.dataset.id; S.sheet = null; return render(); }
+      if (act === 'sort') { R.sort = nextSort(R.sort, el.dataset.col); return renderBody(); }
+      if (act === 'expand') {
+        // One accordion open at a time; tapping the open row closes it.
+        if (String(R.expanded) === String(el.dataset.id)) { R.expanded = null; return renderBody(); }
+        const row = rowById(el.dataset.id); if (!row) return;
+        R.expanded = row.invId;
+        loadLocs(row).then(() => { if (S.screen === 'list') renderBody(); });
+        return renderBody();
+      }
+      if (act === 'reloadLocs') { const row = rowById(el.dataset.id); if (row) { loadLocs(row, true).then(() => { if (S.screen === 'list') renderBody(); }); renderBody(); } return; }
       if (act === 'closeSheet') { S.menu = null; S.sheet = null; return render(); }
       if (act === 'openOrders') return openSub('orders', el.dataset.id);
       if (act === 'openPool') {
@@ -1484,7 +1715,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
         openSub('ticket', el.dataset.id);
         const row = S.row;
         if (!row) return;
-        loadOrders(row).then(rows => { if (!Object.keys(R.sel).length) (rows || []).forEach(o => { R.sel[o.id] = true; }); render(); });
+        loadOrders(row).then(rows => { if (!Object.keys(R.sel).length) ticketOrders(rows).forEach(o => { R.sel[o.id] = true; }); render(); });
         return;
       }
       if (act === 'openMoves') { R.moveFilter = 'all'; return openSub('moves', el.dataset.id); }
@@ -1496,7 +1727,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       if (act === 'moveFilter') { R.moveFilter = el.dataset.v; return renderBody(); }
       if (act === 'poolSelected') {
         const c = R.orders[S.row.invId];
-        const orders = selectedOrders(c && c.rows ? c.rows.filter(o => o.kind === 'allocated') : [], R.poolSel);
+        const orders = selectedOrders(c && c.rows ? poolOrders(c.rows) : [], R.poolSel);
         if (!orders.length) return;
         S.sheet = { kind: 'confirmPool', orders }; return render();
       }
@@ -1512,13 +1743,15 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
       }
       if (act === 'doBookout') {
         const c = R.orders[S.row.invId];
+        if (!bookoutReasonOk(R.bookReason)) { setMsg('err', 'Choose a reason for the book-out.'); return render(); }
         if (!bookoutCommentOk(R.bookComment)) { setMsg('err', 'Enter a comment for the book-out.'); return render(); }
-        return doResolve(S.row, { bookout: true, units: R.bookUnits, comment: R.bookComment, ticket: R.alsoTicket, orders: R.alsoTicket ? selectedOrders(c && c.rows) : [] });
+        return doResolve(S.row, { bookout: true, units: R.bookUnits, comment: R.bookComment, reason: R.bookReason, ticket: R.alsoTicket, orders: R.alsoTicket ? selectedOrders(ticketOrders(c && c.rows)) : [] });
       }
       if (act === 'doTicket') {
         const c = R.orders[S.row.invId];
+        if (R.alsoBookout && !bookoutReasonOk(R.bookReason)) { setMsg('err', 'Choose a reason for the book-out.'); return render(); }
         if (R.alsoBookout && !bookoutCommentOk(R.bookComment)) { setMsg('err', 'Enter a comment for the book-out.'); return render(); }
-        return doResolve(S.row, { bookout: R.alsoBookout, units: R.bookUnits, comment: R.bookComment, ticket: true, orders: selectedOrders(c && c.rows) });
+        return doResolve(S.row, { bookout: R.alsoBookout, units: R.bookUnits, comment: R.bookComment, reason: R.bookReason, ticket: true, orders: selectedOrders(ticketOrders(c && c.rows)) });
       }
       if (act === 'doTraining') { const i = document.getElementById('msp-train-comment'); return doTraining(S.row, i ? i.value : R.trainComment); }
     } catch (err) { crash(err); }
@@ -1529,16 +1762,18 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
     if (!t) return;
     if (t.dataset && t.dataset.sel) { if (t.checked) R.sel[t.dataset.sel] = true; else delete R.sel[t.dataset.sel]; renderDock(); refreshPickerLabel(); return; }
     if (t.dataset && t.dataset.psel) { if (t.checked) R.poolSel[t.dataset.psel] = true; else delete R.poolSel[t.dataset.psel]; renderDock(); refreshPickerLabel(); return; }
-    if (t.id === 'msp-also-ticket') { R.alsoTicket = !!t.checked; if (R.alsoTicket && S.row) loadOrders(S.row).then(rows => { if (!Object.keys(R.sel).length) (rows || []).forEach(o => { R.sel[o.id] = true; }); render(); }); return render(); }
+    if (t.id === 'msp-bo-reason') { R.bookReason = t.value; return renderDock(); }
+    if (t.id === 'msp-also-ticket') { R.alsoTicket = !!t.checked; if (R.alsoTicket && S.row) loadOrders(S.row).then(rows => { if (!Object.keys(R.sel).length) ticketOrders(rows).forEach(o => { R.sel[o.id] = true; }); render(); }); return render(); }
     if (t.id === 'msp-also-bookout') { R.alsoBookout = !!t.checked; return render(); }
   }
   function refreshPickerLabel() {
     // Ticking a box re-renders only the dock, so the list keeps its scroll position.
     const c = S.row && R.orders[S.row.invId];
     const lbl = document.querySelector('#msp-body .msp-label');
-    if (lbl && c && c.rows && /Orders on the ticket/.test(lbl.textContent)) lbl.textContent = 'Orders on the ticket (' + selectedOrders(c.rows).length + ' of ' + c.rows.length + ')';
+    const tl = Array.from(document.querySelectorAll('#msp-body .msp-label')).find(x => /Orders on the ticket/.test(x.textContent));
+    if (tl && c && c.rows) { const tr = ticketOrders(c.rows); tl.textContent = 'Orders on the ticket (' + selectedOrders(tr).length + ' of ' + tr.length + ')'; }
     const pl = document.getElementById('msp-pool-label');
-    if (pl && c && c.rows) { const alloc = c.rows.filter(o => o.kind === 'allocated'); pl.textContent = 'Tick the orders to send back to the pool (' + selectedOrders(alloc, R.poolSel).length + ' of ' + alloc.length + ')'; }
+    if (pl && c && c.rows) { const alloc = poolOrders(c.rows); pl.textContent = 'Tick the orders to send back to the pool (' + selectedOrders(alloc, R.poolSel).length + ' of ' + alloc.length + ')'; }
   }
 
   function onInput(e) {
@@ -1601,10 +1836,11 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   // ---------------------------------------------------------------------------
   window.__malpaSuspense = {
     VERSION, S, R, T7, open, closeUI, showOurs, hideOurs, toggleTheme, render, renderBody, renderDock, paintBadge, refreshBadge,
-    toMs, fmtAge, ageClass, normRow, sortRows, findSuspender, classifyMove, movementRows, logWindow,
-    bookoutDecision, defaultBookoutUnits, bookoutBody, normOrder, trainingPayload, ticketPayload,
-    loadList, loadOrders, fetchLogs, readRecord, clearSuspense, sendToPool, bookOut, doResolve, doClear, doPool, doHold, doTraining,
-    CONFIG: { BOOKOUT_ADJUSTMENT_TYPE_ID, BOOKOUT_REASON_CODE, BOOKOUT_CLEARS_SUSPENSE_FIRST, CLEAR_SUSPENSE_PARAMS, SUSPENSE_TX: String(SUSPENSE_TX), MOVES_DAYS, PROXY }
+    toMs, fmtAge, ageClass, normRow, sortRows, nextSort, SORT_COLS, findSuspender, classifyMove, isToDes, movementRows, logWindow, readAllLogs,
+    bookoutDecision, defaultBookoutUnits, bookoutBody, bookoutReasonOk, normOrder, isBlocking, ticketOrders, poolOrders, orderGroups, normLoc, ticketResultText,
+    poolRefusal, trainingPayload, ticketPayload,
+    loadList, loadOrders, loadLocs, fetchLogs, readRecord, clearSuspense, sendToPool, bookOut, doResolve, doClear, doPool, doHold, doTraining,
+    CONFIG: { BOOKOUT_ADJUSTMENT_TYPE_ID, BOOKOUT_REASONS, BOOKOUT_CLEARS_SUSPENSE_FIRST, CLEAR_SUSPENSE_PARAMS, SUSPENSE_TX: String(SUSPENSE_TX), MOVES_MONTHS, LOG_PAGE, LOG_MAX_PAGES, PROXY }
   };
 
   let _tries = 0;
