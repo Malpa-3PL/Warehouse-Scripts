@@ -18,7 +18,7 @@
 
 1. Injects a **"Malpa Receiving"** item into C7's left sidebar.
 2. Tapping it opens a new C7 tab with our own UI (C7's own tabs keep working alongside it).
-3. Optionally picks a **company** first (type to search, tap a row; remembered for the session). With a company picked, tapping **Receipt Number** lists that company's **open** receipts (`receiving/receipt-header&company_id=…&close=1` — `close=1` means *open only*), filtered as they type. Either way the operator can still just scan a **receipt number** → the script fetches the receipt **once** and caches every detail line.
+3. Optionally picks a **company** first (type to search, tap a row; remembered for the session). With a company picked, tapping **Receipt Number** lists that company's **open** receipts (`receiving/receipt-header&company_id=…&close=1` — `close=1` means *open only*), filtered as they type. **Returns (receipt type 2) are left out of this list** (2.7.1) but can still be scanned or typed. Either way the operator can still just scan a **receipt number** → the script fetches the receipt **once** and caches every detail line.
 4. Per item: **scan item barcode** → UoM auto-selected from the scanned reference → **type quantity** → (batch + expiry if the item is batch-tracked) → **check digit** on the suggested location, or **scan/type a location** if C7 suggested none.
 5. **Check In** posts the receive, then **re-fetches the receipt from C7** so lines-completed / units-open are live for every operator on the same receipt.
 6. A **History** button opens a scrollable table of everything already booked against this receipt — user, item, location, quantity, time.
