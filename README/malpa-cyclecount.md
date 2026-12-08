@@ -1,7 +1,7 @@
 # malpa-cyclecount.user.js — Malpa Cycle Count
 
 A Tampermonkey userscript that adds a **Malpa Cycle Count** item to the Canary7 sidebar, on the
-Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.1.0.
+Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.2.0.
 
 - **Everyone** gets a blind count: go to the bin, scan its check digit, scan each item, key the count.
   The items and the system quantity are never shown. Any item found in the bin is counted, including
@@ -44,11 +44,16 @@ When the bin is done:
 
 | Outcome | What happens |
 |---|---|
-| Every count matched | The location is completed in Canary7. |
+| Every count matched | The location is completed in Canary7. If that was the last thing the plan was waiting for (Canary7 shows it as Confirmation pending), the plan is confirmed straight away and the line above the next bin says so ("CC4135 is finished"). |
 | A count differs and there is a captain | The differing counts are cleared (Canary7 `recount`), and the same job is assigned to the captain. It appears under **Your recounts** on the captain's handheld. |
 | The captain's own count still differs, or there is no captain | The location is completed and waits in **Plans > Ready to reconcile** for a Receiver. |
 
-**Leave bin** releases the job. If the tab is closed or the handheld restarts in the middle of a bin,
+Then the **next bin opens straight away**: the same profile's next job, or for the captain the next
+recount. A line above it says how the last bin went ("A14-B11-S101 done · 1 count differs - waiting
+for a Receiver to reconcile") until the new bin's check digit is scanned. When the profile has no jobs
+left, it goes back to the profiles with that line and "No counts waiting".
+
+**Leave bin** releases the job (use it to change profile). If the tab is closed or the handheld restarts in the middle of a bin,
 reopening the tab resumes the same bin ("Back where you left off").
 
 Scanner input on the count screen is detected: a burst of digits ending in Enter is a scan, not a
@@ -61,9 +66,27 @@ count of 9312345, and it is refused.
 | Tab | What it is for |
 |---|---|
 | **Recipes** | Build a count from steps, in the same editor style as the internalsoft recipe editor. Each step is a list of conditions: Client, Item code, Aisle, Bay, Shelf, Location type, Quantity, Days since counted (is / is not / between / starts with / >, <). Conditions are joined with AND/OR and can be bracketed; drag the grip to reorder steps and conditions. **Every other bin these items are in** adds the item's other bins, even outside the range. Steps run as a waterfall: a bin taken by step 1 is not counted again by step 2. The live preview shows bins, records and units, and the split by profile (Forklift 24, Ground Level 7). Bins already in an open plan are skipped and counted separately. **Create counts** makes the plans in Canary7, 100 bins at a time. |
-| **Plans** | Open plans created here, with bins counted and status. **Ready to reconcile**: counts that still differ after the captain's recount. **Short-pick counts**: Canary7's own counts after a short pick. They are left alone and listed; a Receiver can close one that has no job. |
-| **Captain** | Choose the cycle count captain, one per warehouse. Every change is logged. |
+| **Plans** | **Ready to reconcile**: every count waiting in Canary7's Reconciliation pending on plans made here, one line per item, grouped by bin, with who counted it. The number on the tab and the panel counts items, the same as the Reconcile dialog. A bin the captain recounted says **Confirmed by Jo**. **With the captain**: recounts sent to the captain and not yet done (**Recount pending**). **Open plans**: bins counted and status. **Short-pick counts**: Canary7's own counts after a short pick. They are left alone and listed; a Receiver can close one that has no job. |
+| **Captain** | Choose the cycle count captain, one per warehouse. Anyone with an active Canary7 login can be chosen; only a Receiver can make the change. Every change is logged. |
 | **Clients** | **Declare fully counted** per client. From then on, any class-1 quantity adjustment or cycle-count reconcile for that client is held with a warning: "MA-TRL was fully counted on 27 Nov 2026 by Sam". **Adjust anyway** sends it; **Cancel** stops it. Transfers and status-only changes are not held. |
+
+### Reconcile
+
+**Reconcile** on a bin opens one card per item, like Canary7's own Reconcile dialog:
+
+- **Adjust** by an amount. It starts at what Canary7 offers, counted minus system (43 on hand, 1
+  counted: -42), and can be changed. The card shows what stock becomes.
+- **No adjustment**: stock stays as it is and the count is closed.
+- **Delete**: the count is taken off the plan. Stock is not changed.
+
+**Adjustment type** (Malpa has one, Adjustment), **Reason** (default Cycle Count; required for a client
+whose Canary7 setting asks for an adjustment reason, such as Ecoy) and **Comment** (default "Malpa Cycle
+Count") apply to the adjusted items. Nothing is sent until every card is valid: no amount that would
+leave less than 0, no part units for a whole-unit UOM. Once nothing in the plan is left to count or
+reconcile, the plan confirms itself and stock is updated.
+
+If the Malpa server refuses a Receiver action, it now says who it saw: "Canary7 does not list Alex as
+a Receiver". It asks Canary7 again before refusing, so a role given in the last 10 minutes counts.
 
 If the client check cannot answer within 4 seconds, the adjustment goes ahead with an amber notice.
 Every override, cancel and timeout is written to the audit log.
@@ -131,8 +154,15 @@ cached 10 minutes).
 Each of these is behind a confirmation and read back, and on failure the screen says to do it in
 Canary7:
 
-- **Reconcile** from Plans > Ready to reconcile: body taken from Canary7's bundle (adjustment type
-  11, reason 7).
+- **Reconcile, No adjustment and Delete count**: bodies and routes taken from Canary7's own Reconcile
+  dialog and count enquiry grid (bundle read 9 Dec 2026). Up to 1.1.0 the script sent the counted
+  number as `new_on_hand_quantity`, with adjustment type 11 and reason 7, which Malpa does not have.
+  Canary7 treats that field as the change, so 1.2.0 sends counted minus system, with type 8 and reason
+  26, read from Canary7 each time.
+- **Plan confirms itself**: `cycle-count/cc-plan/view` then `confirm-plan` when the plan reads 3. A
+  floor user may not be allowed to confirm; then the plan waits for a Receiver under Open plans.
+- **Part-unit UOMs** (factor above 1): the change offered is `-difference_at_count` as Canary7 stores
+  it. Only factor-1 items have been read live.
 - **Close plan** for a short-pick count with no job (`cycle-count/cc-plan/close`).
 - **Hand-off to the captain**: `assign-job` with this job is not yet run. (The captain picking the job
   up with `get-next-job-instruction&job_id=` is confirmed: it returns exactly that job.)
@@ -145,8 +175,8 @@ closed). The added record stays in the bin at 0 on hand afterwards, as any empti
 ## Tests
 
 ```
-node malpa-cyclecount.test.js                     # 113 checks: logic, the count flow, the guard
-cd proxy && python -m pytest -q test_cyclecount_route.py   # 11 tests
+node malpa-cyclecount.test.js                     # 142 checks: logic, the count flow, reconcile, the guard
+cd proxy && python -m pytest -q test_cyclecount_route.py   # 12 tests
 ```
 
 The node test runs the real script in a stubbed DOM with payloads captured on 8–9 Dec 2026.

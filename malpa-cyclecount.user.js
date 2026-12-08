@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.1.0
+// @version      1.2.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -84,12 +84,27 @@
  *  ME          GET configuration/user/me&expand=roles -> {id, name, username, roles:[{id}]}.
  *              Receiver = role 11.
  *
- * UNVERIFIED - from the bundle only; each is behind a confirm and read back:
+ * RECONCILE - Canary7's own Reconcile dialog (app_cycle_reconcile), read from the bundle 9 Dec 2026:
  *  RECONCILE   POST cycle-count/cc-plan-count/reconcile {inventory_id, item_id, location_id,
  *              item_unit_of_measure_id, adjustment_type_id, inventory_status, batch_no,
  *              license_plate_no, id, new_on_hand_quantity, quantity_entry_mode, reason_id, comment}
- *              Sent with adjustment_type 11 / reason 7, as the cycle-count templates carry.
- *              Success = the count reads status 3 afterwards; anything else says "do it in Canary7".
+ *              new_on_hand_quantity is the CHANGE, not the new total, whatever its name says:
+ *              the dialog seeds its "Adjustment Amount" with the signed difference. The count
+ *              stores difference_at_count as system - counted (CC3664: 43 on hand, 1 counted ->
+ *              42), so the change offered is -difference_at_count. inventory_status, batch_no
+ *              (the record's batch_id) and license_plate_no come from the count's inventory.
+ *  NO ADJUST   POST cycle-count/cc-plan-count/no-adjustment {inventory_id, new_on_hand_quantity:0,
+ *              id, quantity_entry_mode} - Canary7 only enables it when the amount is 0.
+ *  DELETE      DELETE cycle-count/cc-plan-count/delete-count&cc_plan_count_id=  (count enquiry grid)
+ *  TYPES       configuration/adjustment-type&adjustment_class=1 -> Malpa has one: 8 "Adjustment".
+ *  REASONS     configuration/reason, reason_class_id 1 ("Cycle Count" is 26). Required only when the
+ *              count's company has adjustment_reason_class 1 (Ecoy does; MA-TRL does not).
+ *              Success = none of the counts reads status 2 afterwards.
+ *  PLAN VIEW   GET cycle-count/cc-plan/view&id= -> {leading_status_id}. Status 3 (nothing left to
+ *              count or reconcile) -> confirm-plan straight away, so a plan whose counts all match
+ *              closes on its own.
+ *
+ * UNVERIFIED - from the bundle only; each is behind a confirm and read back:
  *  CLOSE PLAN  GET cycle-count/cc-plan/close&id=  (Plans > Short-pick counts, Receivers only)
  *  NEW RECORD  CONFIRMED 9 Dec 2026 (MA-TRL A0-B07-S32, plan CC4135, stock unchanged):
  *              POST cycle-count/cc-plan/create-inventory&expand=batch {location_id, item_id,
@@ -119,7 +134,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -129,7 +144,7 @@
   const GUARD_WAIT_MS = 4000;        // approved default 5
   const STATE_TTL = 5 * 60000;
   const NO_JOBS = 1150;
-  const ADJ_TYPE = 11, ADJ_REASON = 7;
+  const ADJ_TYPE_NAME = 'Adjustment', ADJ_REASON_NAME = 'Cycle Count', ADJ_COMMENT = 'Malpa Cycle Count';
   const NEXT_EXPAND = 'ccPlanLocation.plan,fromLocation,location.location_type';
 
   // ---------------------------------------------------------------------------
@@ -531,7 +546,7 @@
     msg: null,                      // { kind: ok|warn|err, text }
     sheet: null,                    // modal: { kind, ... }
     // count
-    screen: 'home',                 // home | locate | scan | found | qty | done
+    screen: 'home',                 // home | locate | scan | found | qty   (a finished bin goes straight to the next)
     found: null,                    // { scan, opts:[{item,uom}], pick, batch, lp } - an item not on record here
     job: null,                      // { jiId, jobId, planId, profileId, loc, escalation }
     recs: [],                       // check-cc-inventory rows for the bin
@@ -545,7 +560,7 @@
     // receivers
     recipes: [], recipeId: null, draft: null, dirty: false, stepId: null,
     runResult: null, running: null,
-    plans: null, planCounts: {}, shortpicks: null, escalations: null,
+    plans: null, planCounts: {}, shortpicks: null, escalations: null, ready: null, withCaptain: null,
     userQ: '', clientQ: ''
   };
   const R = {
@@ -668,6 +683,21 @@
 .mcc-pcard[aria-pressed=true]{border-color:var(--brand);background:var(--brand-subtle);color:var(--brand-on-subtle)}
 .mcc-pcard.opt{padding:10px 12px;font-family:var(--mono)}
 .mcc-flabel{display:block;font-size:var(--t-sm);color:var(--text-muted);margin:0 0 4px}
+.mcc-seg{display:flex;width:100%;border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden}
+.mcc-seg button{flex:1;height:var(--h-control);padding:0 8px;white-space:nowrap;border:0;border-right:1px solid var(--border);background:var(--bg-surface);color:var(--text);font:inherit;font-size:var(--t-sm);cursor:pointer}
+.mcc-seg button:last-child{border-right:0}
+.mcc-seg button[aria-pressed=true]{background:var(--brand-subtle);color:var(--brand-on-subtle);font-weight:var(--fw-semibold)}
+.mcc-seg button[data-mode=delete][aria-pressed=true]{background:var(--crit-bg);color:var(--crit-fg)}
+.mcc-rcamt{display:flex;align-items:flex-end;gap:10px;margin-top:8px}
+.mcc-rcamt label{width:110px}
+.mcc-rcform{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
+.mcc-rcform .wide{grid-column:1 / -1}
+.mcc-ro{display:flex;align-items:center;background:var(--bg-hover)}
+.mcc-rclist{display:flex;flex-direction:column;gap:10px}
+.mcc-rcitem{border:1px solid var(--border);border-radius:var(--r);padding:10px 12px;background:var(--bg-surface)}
+.mcc-rchead{display:flex;justify-content:space-between;gap:10px;margin-bottom:8px}
+.mcc-rcnums{display:flex;gap:14px;white-space:nowrap;color:var(--text-muted);font-size:var(--t-sm)}
+.mcc-rcnums b{color:var(--text);font-size:var(--t-lg);font-variant-numeric:tabular-nums}
 .mcc-loccard{background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--r);padding:16px;text-align:center}
 .mcc-loccode{font-family:var(--mono);font-size:34px;font-weight:var(--fw-semibold);letter-spacing:.02em;line-height:1.15;word-break:break-all}
 .mcc-stepper{display:flex;gap:4px;justify-content:center;margin-top:10px}
@@ -994,10 +1024,12 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   // ---------------------------------------------------------------------------
   // 7. DATA
   // ---------------------------------------------------------------------------
+  /** The signed-in user. Read again whenever the Canary7 session changes (a shared handheld changes hands). */
   async function loadMe() {
-    if (R.me) return R.me;
+    const tok = getToken();
+    if (R.me && R.meTok === tok) return R.me;
     const me = await apiGet('configuration/user/me', { expand: 'roles', fields: 'id,username,name,roles' });
-    R.me = me; R.receiver = isReceiver(me);
+    R.me = me; R.meTok = tok; R.receiver = isReceiver(me);
     return me;
   }
   async function loadProfiles() {
@@ -1098,12 +1130,11 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const v = String(raw || '').trim();
     if (!v || S.busy) return;
     if (S.screen === 'locate') {
-      if (locMatches(S.job.loc, v)) { S.screen = 'scan'; say(null); sound.ok(); }
+      if (locMatches(S.job.loc, v)) { S.screen = 'scan'; S.lastBin = null; say(null); sound.ok(); }
       else if (isLocLabel(S.job.loc, v)) { say('warn', 'Scan the check digit on ' + S.job.loc.location_code + ', not the location label.'); sound.warn(); }
       else { say('err', 'That is not the check digit for ' + S.job.loc.location_code + '. Go to ' + S.job.loc.location_code + ' and scan its check digit.'); sound.err(); }
       render(); return;
     }
-    if (S.screen === 'done') { nextBin(); return; }
     if (S.screen !== 'scan') return;
     if (locMatches(S.job.loc, v) || isLocLabel(S.job.loc, v)) { toast('Bin already scanned - now scan the items.'); return; }
     if (!S.binLoaded) { toast('Still reading the bin - scan again in a moment.'); sound.warn(); return; }
@@ -1246,14 +1277,15 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const differs = S.recs.filter(r => S.entries[r.inventory_id].state === 'differs');
     const counted = S.recs.filter(r => ['match', 'differs'].includes(S.entries[r.inventory_id].state)).length;
     S.busy = true; render();
-    let note = '';
+    let note = '', advance = false;
     try {
       // Who the captain is decides where a differing bin goes - make sure we know (cached for STATE_TTL).
       if (differs.length) await loadState().catch(() => null);
       if (!differs.length) {
         await apiPost('cycle-count/cc-plan-location/complete-location-count', { job_instruction_id: job.jiId });
         if (job.escalation) await resolveEscalation(job.escalation.id, 'matched');
-        note = counted ? 'Every count matched.' : 'Bin is empty, as expected.';
+        const fin = await confirmIfDone(job.planId);
+        note = (counted ? 'Every count matched.' : 'Bin is empty, as expected.') + (fin ? ' ' + fin + ' is finished.' : '');
       } else if (job.escalation || !captainFor()) {
         // The captain's own count (or no captain): it waits in Reconciliation Pending for a Receiver.
         try { await apiPost('cycle-count/cc-plan-location/complete-location-count', { job_instruction_id: job.jiId }); } catch (_) {}
@@ -1266,7 +1298,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
         note = differs.length + ' count' + (differs.length > 1 ? 's' : '') + ' sent to ' + cap.name + ' for a recount.';
       }
       S.lastBin = { code: job.loc.location_code, counted, differs: differs.length, note };
-      S.screen = 'done'; say(null);
+      say(null); advance = true;
       try { localStorage.removeItem('mcc_job'); } catch (_) {}
       sound.ok();
       audit('bin_done', { location: job.loc.location_code, plan_id: job.planId, job_id: job.jobId, counted, differs: differs.length, captain: !!job.escalation });
@@ -1274,6 +1306,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       say('err', 'The bin is not finished: ' + e.message + ' Tap Nothing else here to try again.');
       sound.err();
     } finally { S.busy = false; render(); }
+    if (advance) await nextBin();
   }
 
   function captainFor() {
@@ -1308,12 +1341,24 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!ok) throw new Error('The recount is in Canary7 for ' + cap.name + ', but the Malpa server did not record it, so it will not show on their list.');
   }
 
+  /** Straight on to the next bin: the same profile's next job, or the captain's next recount. */
   async function nextBin() {
     const pid = S.job ? S.job.profileId : null;
     const wasCaptain = S.job && S.job.escalation;
     resetBin(); S.screen = 'home';
-    if (wasCaptain) { await loadQueue(); render(); return; }
-    if (pid) startProfile(pid); else render();
+    if (wasCaptain) {
+      await loadQueue();
+      const q = R.queue || [];
+      if (q.length) { await startEscalation(q[0].id); return; }
+      say('ok', 'No more recounts for you.'); render(); return;
+    }
+    if (pid) await startProfile(pid); else render();
+  }
+  /** One line about the bin just finished, shown above the next one until its check digit is scanned. */
+  function lastBinHtml() {
+    const b = S.lastBin;
+    if (!b) return '';
+    return '<div class="mcc-callout ' + (b.differs ? '' : 'ok') + '" role="status"><b>' + esc(b.code) + '</b> done · ' + esc(b.note) + '</div>';
   }
   async function leaveBin(confirmed) {
     if (!S.job) { S.screen = 'home'; render(); return; }
@@ -1352,7 +1397,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const el = document.getElementById('mcc-tabs');
     if (!el) return;
     const tabs = R.receiver ? [['count', 'Count'], ['recipes', 'Recipes'], ['plans', 'Plans'], ['captain', 'Captain'], ['clients', 'Clients']] : [];
-    const rec = (S.escalations || []).length;
+    const rec = readyCount();
     el.innerHTML = tabs.map(([k, l]) => '<button role="tab" data-act="tab" data-tab="' + k + '" aria-selected="' + (S.tab === k) + '">' + l +
       (k === 'plans' && rec ? '<span class="n">' + rec + '</span>' : '') + '</button>').join('');
   }
@@ -1367,7 +1412,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (S.screen === 'home' || !S.job) {
       const profs = R.profiles;
       const q = R.queue || [];
-      let h = '<div class="mcc-wrap">' + m;
+      let h = '<div class="mcc-wrap">' + lastBinHtml() + m;
       if (q.length) {
         h += '<div class="mcc-panel"><div class="mcc-panel-head"><h2>Your recounts</h2><span class="mcc-pill brand">' + q.length + '</span></div>' +
           q.map(e => '<div class="mcc-qrow" data-act="esc" data-id="' + e.id + '" role="button" tabindex="0"><b>' + esc(e.location_code) + '</b>' +
@@ -1383,7 +1428,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const code = esc(S.job.loc.location_code);
     if (S.screen === 'locate') {
       return {
-        body: '<div class="mcc-wrap">' + m + '<div class="mcc-loccard"><div class="mcc-eyebrow">Go to</div><div class="mcc-loccode">' + code + '</div>' +
+        body: '<div class="mcc-wrap">' + lastBinHtml() + m + '<div class="mcc-loccard"><div class="mcc-eyebrow">Go to</div><div class="mcc-loccode">' + code + '</div>' +
           '<div class="mcc-hint">' + esc(profileName(S.job.profileId)) + (S.job.escalation ? ' · recount' : '') + '</div>' + stepper(1) + '</div>' +
           '<input class="mcc-scan" id="mcc-scan" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Scan the check digit" aria-label="Scan or type the check digit of this bin"></div>',
         dock: '<button class="mcc-btn ghost" data-act="leave">Leave bin</button>'
@@ -1431,15 +1476,6 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
           '<div class="mcc-keypad">' + keys.map(k => '<button data-act="key" data-k="' + k + '"' + (k === 'ok' ? ' class="ok"' : '') + (S.busy ? ' disabled' : '') + ' aria-label="' + (k === 'back' ? 'Delete' : k === 'ok' ? 'Enter count' : k) + '">' +
             (k === 'back' ? '&#9003;' : k === 'ok' ? 'Enter' : k) + '</button>').join('') + '</div></div>',
         dock: '<button class="mcc-btn ghost" data-act="qty-back">Back</button>'
-      };
-    }
-    if (S.screen === 'done') {
-      const b = S.lastBin || {};
-      return {
-        body: '<div class="mcc-wrap"><div class="mcc-loccard"><div class="mcc-eyebrow">Done</div><div class="mcc-loccode">' + esc(b.code) + '</div>' + stepper(3) + '</div>' +
-          '<div class="mcc-callout ' + (b.differs ? '' : 'ok') + '">' + esc(b.note) + '</div>' + m +
-          '<input class="mcc-scan" id="mcc-scan" autocomplete="off" placeholder="Scan or press Enter for the next bin" aria-label="Next bin"></div>',
-        dock: '<button class="mcc-btn" data-act="home">Change profile</button><button class="mcc-btn primary" data-act="next">Next bin</button>'
       };
     }
     return { body: '', dock: '' };
@@ -1823,15 +1859,46 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   // ---------------------------------------------------------------------------
   const PLAN_STATUS = { 1: ['Count pending', 'pick'], 2: ['Reconciliation pending', 'warn'], 3: ['Confirmation pending', 'consign'], 4: ['Closed', ''] };
   function statusPill(id) { const s = PLAN_STATUS[id] || ['Unknown', '']; return '<span class="mcc-pill ' + s[1] + '">' + s[0] + '</span>'; }
+  const COUNT_EXPAND = 'location,item,company,itemUnitOfMeasure.unitOfMeasure,inventory,countedUser,plan';
+  /** Plans made here, every count waiting to be reconciled on them (by bin), and the recounts with the captain. */
   async function loadPlans() {
-    S.plans = null; render();
-    try {
-      const rows = await apiGet('cycle-count/cc-plan', { 'per-page': 100, sort: '-id', expand: 'totalCcLocation,countedLocation' });
-      S.plans = (Array.isArray(rows) ? rows : []).filter(p => /^user_initiated_/.test(p.name || '') && Number(p.leading_status_id) < 4);
-    } catch (e) { S.plans = []; say('err', 'Could not read the plans: ' + e.message); }
-    const r = await proxyGet('/cyclecount/escalations?status=reconcile');
-    S.escalations = r.ok ? r.body.rows || [] : [];
+    S.plans = null; S.ready = null; render();
+    const [plans, pend, escR] = await Promise.all([
+      apiGet('cycle-count/cc-plan', { 'per-page': 100, sort: '-id', expand: 'totalCcLocation,countedLocation' }).catch(e => { say('err', 'Could not read the plans: ' + e.message); return []; }),
+      apiGet('cycle-count/cc-plan-count', { status_id: 2, 'per-page': 200, sort: '-id', expand: COUNT_EXPAND }).catch(e => { say('err', 'Could not read the counts waiting: ' + e.message); return []; }),
+      proxyGet('/cyclecount/escalations?status=all')
+    ]);
+    S.plans = (Array.isArray(plans) ? plans : []).filter(p => /^user_initiated_/.test(p.name || '') && Number(p.leading_status_id) < 4);
+    const escs = escR.ok ? escR.body.rows || [] : [];
+    S.escalations = escs;
+    S.withCaptain = escs.filter(e => e.status === 'open' && e.captain_user_id);
+    S.ready = readyBins(Array.isArray(pend) ? pend : [], escs);
     render();
+  }
+  /** Counts in Reconciliation Pending, one entry per bin, with the newest escalation for that bin. */
+  function readyBins(counts, escs) {
+    const bins = new Map();
+    counts.filter(c => Number(c.status_id) === 2 && (!c.plan || /^user_initiated_/.test(c.plan.name || ''))).forEach(c => {
+      const k = c.plan_id + ':' + c.location_id;
+      if (!bins.has(k)) {
+        const e = escs.filter(x => Number(x.plan_id) === Number(c.plan_id) && Number(x.location_id) === Number(c.location_id))
+          .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))[0] || null;
+        bins.set(k, { key: k, plan_id: c.plan_id, plan_no: (c.plan && c.plan.plan_no) || '', location_id: c.location_id,
+          location_code: (c.location && c.location.location_code) || (e && e.location_code) || String(c.location_id), counts: [], esc: e });
+      }
+      bins.get(k).counts.push(c);
+    });
+    return [...bins.values()];
+  }
+  function readyCount() { return (S.ready || []).reduce((n, b) => n + b.counts.length, 0); }
+  function itemCode(c) { return (c.item && c.item.item_code) || String(c.item_id); }
+  function uomName(c) { return (c.itemUnitOfMeasure && c.itemUnitOfMeasure.unitOfMeasure && c.itemUnitOfMeasure.unitOfMeasure.name) || ''; }
+  /** Whether the captain stands behind the counts in a bin. */
+  function captainPill(b) {
+    const e = b.esc;
+    if (!e || !e.captain_user_id) return '';
+    if (Number(e.resolved_by_user_id) === Number(e.captain_user_id)) return '<span class="mcc-pill ok">Confirmed by ' + esc(e.captain_name || 'the captain') + '</span>';
+    return '<span class="mcc-pill">Sent to ' + esc(e.captain_name || 'the captain') + '</span>';
   }
   async function loadShortpicks() {
     S.shortpicks = 'loading'; render();
@@ -1839,21 +1906,28 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     S.shortpicks = r.ok ? r.body.rows || [] : { error: proxyError(r) };
     render();
   }
+  const SKEL2 = '<div style="padding:10px 12px"><div class="mcc-skel"></div><div class="mcc-skel"></div></div>';
   function plansView() {
     if (S.plans === null && !_plansLoading) { _plansLoading = true; loadPlans().finally(() => { _plansLoading = false; }); }
-    const m = msgHtml(), esc2 = S.escalations || [];
+    const m = msgHtml(), ready = S.ready || [], n = readyCount(), wc = S.withCaptain || [];
     let h = '<div class="mcc-wrap wide">' + m;
-    h += '<div class="mcc-panel"><div class="mcc-panel-head"><h2>Ready to reconcile</h2>' + (esc2.length ? '<span class="mcc-pill warn">' + esc2.length + '</span>' : '') +
+    h += '<div class="mcc-panel"><div class="mcc-panel-head"><h2>Ready to reconcile</h2>' + (n ? '<span class="mcc-pill warn">' + n + ' item' + (n > 1 ? 's' : '') + '</span>' : '') +
       '<span class="mcc-spacer"></span><button class="mcc-iconbtn" data-act="plans-refresh" aria-label="Refresh">' + ICON.refresh + '</button></div>';
-    if (S.escalations === null) h += '<div style="padding:10px 12px"><div class="mcc-skel"></div><div class="mcc-skel"></div></div>';
-    else if (!esc2.length) h += '<div class="mcc-empty">Nothing waiting. Counts that still differ after a recount land here.</div>';
-    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Bin</th><th>Item</th><th class="mcc-num">Counted</th><th class="mcc-num">System</th><th>Counted by</th><th></th></tr></thead><tbody>' +
-      esc2.map(e => (e.items || []).map((it, k) => '<tr>' + (k === 0 ? '<td rowspan="' + e.items.length + '" class="mcc-mono">' + esc(e.location_code) + '<span class="mcc-sub">' + esc(dateText(e.created_at)) + '</span></td>' : '') +
-        '<td class="mcc-mono">' + esc(it.item_code) + '<span class="mcc-sub">' + esc(it.uom || '') + '</span></td><td class="mcc-num">' + esc((it.counts || []).slice(-1)[0]) + '</td><td class="mcc-num">' + esc(it.stock) + '</td>' +
-        (k === 0 ? '<td rowspan="' + e.items.length + '">' + esc(e.resolved_by_name || e.by_name || '') + '</td><td rowspan="' + e.items.length + '" class="mcc-num"><button class="mcc-btn sm" data-act="reconcile" data-id="' + e.id + '">Reconcile</button></td>' : '') + '</tr>').join('')).join('') +
+    if (S.ready === null) h += SKEL2;
+    else if (!ready.length) h += '<div class="mcc-empty">Nothing waiting. Counts that still differ after a recount land here.</div>';
+    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Bin</th><th>Item</th><th class="mcc-num">System</th><th class="mcc-num">Counted</th></tr></thead><tbody>' +
+      ready.map(b => b.counts.map((c, k) => '<tr>' + (k === 0 ? '<td rowspan="' + b.counts.length + '"><b class="mcc-mono">' + esc(b.location_code) + '</b><span class="mcc-sub">' + esc(b.plan_no) + '</span>' + captainPill(b) + '<div style="margin-top:8px"><button class="mcc-btn sm primary" data-act="reconcile" data-id="' + esc(b.key) + '">Reconcile</button></div></td>' : '') +
+        '<td class="mcc-mono">' + esc(itemCode(c)) + '<span class="mcc-sub">' + esc([(c.company && c.company.company_code) || '', uomName(c)].filter(Boolean).join(' · ')) + '</span></td>' +
+        '<td class="mcc-num">' + fmt(c.on_hand_quantity_at_count) + '</td><td class="mcc-num">' + fmt(c.counted_quantity) + (c.countedUser && c.countedUser.name ? '<span class="mcc-sub">' + esc(c.countedUser.name) + '</span>' : '') + '</td></tr>').join('')).join('') +
       '</tbody></table></div>';
+    h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>With the captain</h2>' + (wc.length ? '<span class="mcc-pill">' + wc.length + '</span>' : '') + '</div>';
+    if (S.ready === null) h += SKEL2;
+    else if (!wc.length) h += '<div class="mcc-empty">No recounts waiting for the captain.</div>';
+    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Bin</th><th>Items</th><th>Captain</th><th>Sent by</th><th>Status</th></tr></thead><tbody>' +
+      wc.map(e => '<tr><td><b class="mcc-mono">' + esc(e.location_code) + '</b><span class="mcc-sub">' + esc(dateText(e.created_at)) + '</span></td><td class="mcc-mono">' + esc((e.items || []).map(i => i.item_code).join(', ')) + '</td>' +
+        '<td>' + esc(e.captain_name || '') + '</td><td>' + esc(e.by_name || '') + '</td><td><span class="mcc-pill pick">Recount pending</span></td></tr>').join('') + '</tbody></table></div>';
     h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>Open plans</h2></div>';
-    if (S.plans === null) h += '<div style="padding:10px 12px"><div class="mcc-skel"></div><div class="mcc-skel"></div></div>';
+    if (S.plans === null) h += SKEL2;
     else if (!S.plans.length) h += '<div class="mcc-empty">No open plans made here.</div>';
     else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th></th></tr></thead><tbody>' +
       S.plans.map(p => '<tr><td class="mcc-mono">' + esc(p.plan_no) + '</td><td>' + esc(dateText(p.created_at)) + '</td><td class="mcc-num">' + fmt(p.countedLocation) + ' / ' + fmt(p.totalCcLocation) + '</td><td>' + statusPill(p.leading_status_id) + '</td>' +
@@ -1871,34 +1945,106 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   }
   let _plansLoading = false;
 
-  async function openReconcile(id) {
-    const e = (S.escalations || []).find(x => Number(x.id) === Number(id)); if (!e) return;
-    S.sheet = { kind: 'reconcile', e, counts: null }; render();
+  /** Canary7 keeps difference_at_count as system - counted; its own dialog offers the opposite as the change. */
+  function suggestedAmount(c) {
+    if (c.difference_at_count !== null && c.difference_at_count !== undefined && c.difference_at_count !== '' && Number.isFinite(Number(c.difference_at_count))) return -Number(c.difference_at_count);
+    return (Number(c.counted_quantity) || 0) - (Number(c.on_hand_quantity_at_count) || 0);
+  }
+  async function loadAdjLists() {
+    if (R.adjTypes && R.reasons) return;
+    const [types, reasons] = await Promise.all([
+      apiGet('configuration/adjustment-type', { adjustment_class: 1, 'per-page': 100, fields: 'id,name,adjustment_class,status' }),
+      apiGet('configuration/reason', { 'per-page': 100, fields: 'id,reason_code,reason_class_id,status' })
+    ]);
+    R.adjTypes = (Array.isArray(types) ? types : []).filter(x => Number(x.adjustment_class) === 1 && Number(x.status) !== 0);
+    R.reasons = (Array.isArray(reasons) ? reasons : []).filter(x => Number(x.reason_class_id) === 1 && Number(x.status) !== 0).sort((a, b) => natCmp(a.reason_code, b.reason_code));
+  }
+  function needsReason(counts) { return (counts || []).some(c => c.company && Number(c.company.adjustment_reason_class) === 1); }
+  async function readBinCounts(b) {
+    const rows = await apiGet('cycle-count/cc-plan-count', { plan_id: b.plan_id, 'per-page': 200, expand: COUNT_EXPAND });
+    return (Array.isArray(rows) ? rows : []).filter(c => Number(c.location_id) === Number(b.location_id) && Number(c.status_id) === 2);
+  }
+  async function openReconcile(key) {
+    const b = (S.ready || []).find(x => x.key === key); if (!b) return;
+    const sh = { kind: 'reconcile', b, counts: null, rows: {}, comment: ADJ_COMMENT, typeId: null, reasonId: null };
+    S.sheet = sh; render();
     try {
-      const rows = await apiGet('cycle-count/cc-plan-count', { plan_id: e.plan_id, 'per-page': 200, expand: 'item,company,itemUnitOfMeasure.unitOfMeasure' });
-      S.sheet.counts = (Array.isArray(rows) ? rows : []).filter(c => Number(c.location_id) === Number(e.location_id) && Number(c.status_id) === 2);
-    } catch (err) { S.sheet.error = err.message; }
-    render();
+      const [counts] = await Promise.all([readBinCounts(b), loadAdjLists()]);
+      sh.counts = counts;
+      counts.forEach(c => { const a = suggestedAmount(c); sh.rows[c.id] = { mode: a ? 'adjust' : 'none', amount: String(a) }; });
+      const ty = R.adjTypes.find(x => x.name === ADJ_TYPE_NAME) || R.adjTypes[0], rs = R.reasons.find(x => x.reason_code === ADJ_REASON_NAME);
+      sh.typeId = ty ? ty.id : null; sh.reasonId = rs ? rs.id : null;
+    } catch (err) { sh.error = err.message; }
+    if (S.sheet === sh) render();
+  }
+  /** Check every row before anything is sent. Returns an error sentence, or ''. */
+  function reconcileProblem(sh) {
+    for (const c of sh.counts) {
+      const r = sh.rows[c.id];
+      if (r.mode !== 'adjust') continue;
+      const v = String(r.amount).trim(), n = Number(v);
+      if (v === '' || !Number.isFinite(n)) return 'Enter the change for ' + itemCode(c) + ', or choose No adjustment.';
+      if (!Number.isInteger(n) && !Number(c.itemUnitOfMeasure && c.itemUnitOfMeasure.allow_partial_units)) return itemCode(c) + ' is counted in whole ' + (uomName(c) || 'units') + '.';
+      if ((Number(c.on_hand_quantity_at_count) || 0) + n < 0) return 'That would leave less than 0 of ' + itemCode(c) + '.';
+    }
+    const adj = sh.counts.some(c => sh.rows[c.id].mode === 'adjust' && Number(sh.rows[c.id].amount) !== 0);
+    if (adj && !sh.typeId) return 'Choose an adjustment type.';
+    if (adj && needsReason(sh.counts) && !sh.reasonId) return 'Choose a reason.';
+    return '';
   }
   async function doReconcile() {
-    const sh = S.sheet; if (!sh || !sh.counts) return;
-    sh.busy = true; render();
+    const sh = S.sheet; if (!sh || !sh.counts || !sh.counts.length || sh.busy) return;
+    const bad = reconcileProblem(sh);
+    if (bad) { sh.error = bad; render(); return; }
+    sh.busy = true; sh.error = null; render();
+    const done = [];
     try {
       for (const c of sh.counts) {
-        await apiPost('cycle-count/cc-plan-count/reconcile', {
-          inventory_id: c.inventory_id, item_id: c.item_id, location_id: c.location_id, item_unit_of_measure_id: c.item_unit_of_measure_id,
-          adjustment_type_id: ADJ_TYPE, inventory_status: 'available', batch_no: (c.batch && c.batch.batch_no) || null, license_plate_no: c.license_plate_no || null,
-          id: c.id, new_on_hand_quantity: c.counted_quantity, quantity_entry_mode: 'units', reason_id: ADJ_REASON, comment: 'Malpa Cycle Count'
-        });
+        const r = sh.rows[c.id], inv = c.inventory || {}, n = Number(r.amount);
+        const mode = r.mode === 'adjust' && n === 0 ? 'none' : r.mode;
+        if (mode === 'adjust') {
+          await apiPost('cycle-count/cc-plan-count/reconcile', {
+            inventory_id: c.inventory_id, item_id: c.item_id, location_id: c.location_id, item_unit_of_measure_id: c.item_unit_of_measure_id,
+            adjustment_type_id: Number(sh.typeId), inventory_status: inv.inventory_status || 'available',
+            batch_no: inv.batch_id !== undefined ? inv.batch_id : null, license_plate_no: inv.license_plate_no || null,
+            id: c.id, new_on_hand_quantity: n, quantity_entry_mode: 'units', reason_id: sh.reasonId ? Number(sh.reasonId) : null, comment: sh.comment || ADJ_COMMENT
+          });
+        } else if (mode === 'none') {
+          await apiPost('cycle-count/cc-plan-count/no-adjustment', { inventory_id: c.inventory_id, new_on_hand_quantity: 0, id: c.id, quantity_entry_mode: 'units' });
+        } else if (mode === 'delete') {
+          await api('DELETE', 'cycle-count/cc-plan-count/delete-count', { cc_plan_count_id: c.id });
+        }
+        done.push([c.id, mode, mode === 'adjust' ? n : 0]);
       }
-      const after = await apiGet('cycle-count/cc-plan-count', { plan_id: sh.e.plan_id, 'per-page': 200 });
+      const left = await readBinCounts(sh.b);
       const ids = new Set(sh.counts.map(c => c.id));
-      const left = (Array.isArray(after) ? after : []).filter(c => ids.has(c.id) && Number(c.status_id) === 2);
-      if (left.length) throw new Error('Canary7 answered, but ' + left.length + ' count' + (left.length > 1 ? 's are' : ' is') + ' still waiting. Reconcile plan ' + sh.e.plan_id + ' in Canary7.');
-      await resolveEscalation(sh.e.id, 'reconciled');
-      audit('reconcile', { escalation: sh.e.id, plan_id: sh.e.plan_id, counts: sh.counts.map(c => [c.id, c.counted_quantity]) });
-      S.sheet = null; toast('Reconciled. Confirm the plan to update stock.'); loadPlans();
-    } catch (err) { sh.busy = false; sh.error = err.message; render(); }
+      if (left.some(c => ids.has(c.id))) throw new Error('Canary7 answered, but some counts are still waiting. Check ' + (sh.b.plan_no || 'the plan') + ' in Canary7.');
+      if (sh.b.esc && sh.b.esc.status !== 'closed') await resolveEscalation(sh.b.esc.id, 'reconciled');
+      audit('reconcile', { plan_id: sh.b.plan_id, location: sh.b.location_code, counts: done, type: sh.typeId, reason: sh.reasonId });
+      const fin = await confirmIfDone(sh.b.plan_id);
+      S.sheet = null;
+      toast(fin ? sh.b.location_code + ' done. ' + fin + ' is finished and stock is updated.' : sh.b.location_code + ' done. The plan finishes once its other bins are done.');
+      loadPlans();
+    } catch (err) {
+      sh.busy = false;
+      sh.error = (done.length ? done.length + ' of ' + sh.counts.length + ' done. ' : '') + err.message;
+      if (done.length) {
+        // Show only what is still waiting, so pressing Apply again cannot send a count twice.
+        try { const keep = new Set((await readBinCounts(sh.b)).map(c => c.id)); sh.counts = sh.counts.filter(c => keep.has(c.id)); } catch (_) {}
+      }
+      render();
+    }
+  }
+  /** Confirm a plan once Canary7 has nothing left in it to count or reconcile. Returns its plan number, or ''. */
+  async function confirmIfDone(planId) {
+    if (!planId) return '';
+    try {
+      const p = await apiGet('cycle-count/cc-plan/view', { id: planId, fields: 'id,plan_no,leading_status_id' });
+      if (!p || Number(p.leading_status_id) !== 3) return '';
+      await apiGet('cycle-count/cc-plan/confirm-plan', { plan_id: planId });
+      audit('confirm_plan', { plan_id: planId, auto: true });
+      return p.plan_no || 'The plan';
+    } catch (e) { console.warn(TAG, 'plan not confirmed by itself', planId, e.message); return ''; }
   }
   async function confirmPlan(id) {
     S.sheet = null; render();
@@ -2001,26 +2147,49 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     else if (sh.kind === 'client-clear') h = modal('Clear fully counted for ' + esc(sh.c.company_code) + '?', '<p>Adjustments to ' + esc(sh.c.company_code) + ' stock stop showing the warning.</p>', CANCEL + '<button class="mcc-btn danger solid" data-act="client-clear-yes">Clear</button>');
     else if (sh.kind === 'confirm-plan') h = modal('Confirm ' + esc(sh.code) + '?', '<p>Every count in this plan is applied to stock in Canary7 at once. This cannot be undone.</p>', CANCEL + '<button class="mcc-btn primary" data-act="confirm-plan-yes">Confirm plan</button>');
     else if (sh.kind === 'close-plan') h = modal('Close ' + esc(sh.code) + '?', '<p>The short-pick count is cancelled without counting the bin.</p>', CANCEL + '<button class="mcc-btn danger solid" data-act="close-plan-yes">Close plan</button>');
-    else if (sh.kind === 'reconcile') {
-      const e = sh.e;
-      let b = '<p>Sets stock in <b class="mcc-mono">' + esc(e.location_code) + '</b> to what was counted. It changes stock when the plan is confirmed.</p>';
-      if (sh.error) b += '<div class="mcc-callout err">' + esc(sh.error) + '</div>';
-      if (!sh.counts) b += sh.error ? '' : '<div class="mcc-skel"></div>';
-      else if (!sh.counts.length) b += '<div class="mcc-callout ok">Already reconciled in Canary7.</div>';
-      else {
-        const warn = sh.counts.map(c => clientRecord(c.company_id || (c.company && c.company.id))).filter(x => x && Number(x.counted));
-        if (warn.length) b += '<div class="mcc-callout">' + esc(warn[0].company_code) + ' was fully counted on ' + esc(dateText(warn[0].counted_at)) + ' by ' + esc(warn[0].by_name || 'a Receiver') + '.</div>';
-        b += '<table class="mcc-table"><thead><tr><th>Item</th><th class="mcc-num">System</th><th class="mcc-num">Counted</th><th class="mcc-num">Change</th></tr></thead><tbody>' +
-          sh.counts.map(c => '<tr><td class="mcc-mono">' + esc((c.item && c.item.item_code) || c.item_id) + '</td><td class="mcc-num">' + fmt(c.on_hand_quantity_at_count) + '</td><td class="mcc-num">' + fmt(c.counted_quantity) + '</td><td class="mcc-num">' +
-            (Number(c.counted_quantity) - Number(c.on_hand_quantity_at_count) > 0 ? '+' : '') + fmt(Number(c.counted_quantity) - Number(c.on_hand_quantity_at_count)) + '</td></tr>').join('') + '</tbody></table>';
-      }
-      const can = sh.counts && sh.counts.length && !sh.busy;
-      h = modal('Reconcile ' + esc(e.location_code), b, CANCEL + (sh.counts && !sh.counts.length ? '<button class="mcc-btn primary" data-act="reconcile-done">Close it here</button>'
-        : '<button class="mcc-btn primary" data-act="reconcile-yes"' + (can ? '' : ' disabled') + '>' + (sh.busy ? 'Reconciling…' : 'Use the counts') + '</button>'));
-    }
+    else if (sh.kind === 'reconcile') h = reconcileModal(sh);
     el.innerHTML = h;
     const f = el.querySelector('input') || el.querySelector('.mf .mcc-btn.primary, .mf .mcc-btn.solid');
     if (f && !el.contains(document.activeElement)) setTimeout(() => f.focus(), 0);
+  }
+  function reconcileModal(sh) {
+    const bn = sh.b;
+    let b = '';
+    if (sh.error) b += '<div class="mcc-callout err" role="alert">' + esc(sh.error) + '</div>';
+    if (!sh.counts) return modal('Reconcile ' + esc(bn.location_code), b + (sh.error ? '' : '<div class="mcc-skel"></div><div class="mcc-skel"></div>'), CANCEL);
+    if (!sh.counts.length) return modal('Reconcile ' + esc(bn.location_code), b + '<div class="mcc-callout ok">Nothing is waiting here any more.</div>', CANCEL + '<button class="mcc-btn primary" data-act="reconcile-done">Close it here</button>');
+    const warn = sh.counts.map(c => clientRecord(c.company_id || (c.company && c.company.id))).filter(x => x && Number(x.counted));
+    if (warn.length) b += '<div class="mcc-callout">' + esc(warn[0].company_code) + ' was fully counted on ' + esc(dateText(warn[0].counted_at)) + ' by ' + esc(warn[0].by_name || 'a Receiver') + '.</div>';
+    b += '<p class="mcc-hint">' + esc(bn.plan_no || '') + (captainPill(bn) ? ' ' + captainPill(bn) : '') + '</p>';
+    b += '<div class="mcc-rclist">' + sh.counts.map(c => reconcileRow(c, sh.rows[c.id])).join('') + '</div>';
+    const modes = sh.counts.map(c => sh.rows[c.id].mode), adj = modes.includes('adjust'), del = modes.filter(x => x === 'delete').length;
+    if (adj) {
+      const types = R.adjTypes || [], reasons = R.reasons || [], must = needsReason(sh.counts);
+      b += '<div class="mcc-rcform"><label><span class="mcc-flabel">Adjustment type</span>' +
+        (types.length > 1 ? '<select class="mcc-inp" data-act="rc-type">' + types.map(x => '<option value="' + x.id + '"' + (Number(x.id) === Number(sh.typeId) ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select>'
+          : '<span class="mcc-inp mcc-ro">' + esc(types[0] ? types[0].name : 'None set up in Canary7') + '</span>') + '</label>' +
+        '<label><span class="mcc-flabel">Reason' + (must ? '' : ' (optional)') + '</span><select class="mcc-inp" data-act="rc-reason"><option value="">' + (must ? 'Choose a reason' : 'No reason') + '</option>' +
+        reasons.map(x => '<option value="' + x.id + '"' + (Number(x.id) === Number(sh.reasonId) ? ' selected' : '') + '>' + esc(x.reason_code) + '</option>').join('') + '</select></label>' +
+        '<label class="wide"><span class="mcc-flabel">Comment</span><input class="mcc-inp" data-act="rc-comment" maxlength="200" value="' + esc(sh.comment) + '"></label></div>';
+    }
+    if (del) b += '<div class="mcc-callout">Delete takes ' + (del > 1 ? 'those ' + del + ' counts' : 'that count') + ' off the plan. Stock is not changed.</div>';
+    if (adj) b += '<p class="mcc-hint">Stock changes when the plan is confirmed. Once nothing in the plan is left to count or reconcile, it confirms by itself.</p>';
+    const label = sh.busy ? 'Working…' : del ? 'Apply and delete' : 'Apply';
+    return modal('Reconcile ' + esc(bn.location_code), b, CANCEL + '<button class="mcc-btn ' + (del ? 'danger solid' : 'primary') + '" data-act="reconcile-yes"' + (sh.busy ? ' disabled' : '') + '>' + label + '</button>');
+  }
+  const RC_MODES = [['adjust', 'Adjust'], ['none', 'No adjustment'], ['delete', 'Delete']];
+  function newStockText(c, r) {
+    const n = Number(String(r.amount).trim());
+    return String(r.amount).trim() !== '' && Number.isFinite(n) ? 'Stock becomes ' + fmt((Number(c.on_hand_quantity_at_count) || 0) + n) : '';
+  }
+  function reconcileRow(c, r) {
+    const code = itemCode(c);
+    return '<div class="mcc-rcitem"><div class="mcc-rchead"><span><b class="mcc-mono">' + esc(code) + '</b><span class="mcc-sub">' + esc([(c.company && c.company.company_code) || '', uomName(c)].filter(Boolean).join(' · ')) + '</span></span>' +
+      '<span class="mcc-rcnums"><span>System <b>' + fmt(c.on_hand_quantity_at_count) + '</b></span><span>Counted <b>' + fmt(c.counted_quantity) + '</b></span></span></div>' +
+      '<div class="mcc-seg" role="group" aria-label="What to do with ' + esc(code) + '">' + RC_MODES.map(([k, l]) =>
+        '<button data-act="rc-mode" data-id="' + c.id + '" data-mode="' + k + '" aria-pressed="' + (r.mode === k) + '">' + l + '</button>').join('') + '</div>' +
+      (r.mode === 'adjust' ? '<div class="mcc-rcamt"><label><span class="mcc-flabel">Change by</span><input class="mcc-inp" data-act="rc-amt" data-id="' + c.id + '" value="' + esc(r.amount) + '" aria-label="Change ' + esc(code) + ' by"></label>' +
+        '<span class="mcc-sub" data-newstock="' + c.id + '">' + esc(newStockText(c, r)) + '</span></div>' : '') + '</div>';
   }
   function userListHtml(list) {
     return list.map(u => '<button role="option" data-act="captain-set" data-id="' + u.id + '"><span><b>' + esc(u.name) + '</b><span class="mcc-sub">' + esc(u.username) + '</span></span></button>').join('') ||
@@ -2125,6 +2294,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   // ---------------------------------------------------------------------------
   function enterTab(tab) {
     S.tab = tab; say(null); closeMenu();
+    if (R.me && R.meTok !== getToken()) loadMe().then(render, () => {});
     if (tab === 'recipes') {
       Promise.all([loadRules(), loadProfiles()]).then(render, e => { say('err', e.message); render(); });
       if (!R.universe) loadUniverse(false);
@@ -2154,7 +2324,6 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'found-add': addFound(); return;
       case 'found-back': S.found = null; S.screen = 'scan'; say(null); render(); return;
       case 'qty-back': S.queue = []; S.keypad = ''; S.screen = 'scan'; say(null); render(); return;
-      case 'next': nextBin(); return;
       case 'home': resetBin(); S.screen = 'home'; say(null); loadQueue().then(render); render(); return;
       case 'step': if (!e.target.closest('[data-grip]')) { S.stepId = id; R.lastLive = null; render(); } return;
       case 'add-step': edit(() => { const n = { id: uid(), name: 'Step ' + (S.draft.steps.length + 1), active: true, expand: true, blocks: [newBlock('client')] }; S.draft.steps.push(n); S.stepId = n.id; }); return;
@@ -2180,7 +2349,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'shortpicks': loadShortpicks(); return;
       case 'reconcile': openReconcile(id); return;
       case 'reconcile-yes': doReconcile(); return;
-      case 'reconcile-done': resolveEscalation(S.sheet.e.id, 'reconciled').then(loadPlans); S.sheet = null; render(); return;
+      case 'reconcile-done': { const e = S.sheet.b.esc; S.sheet = null; render(); if (e && e.status !== 'closed') resolveEscalation(e.id, 'reconciled').then(loadPlans); else loadPlans(); return; }
+      case 'rc-mode': { const sh = S.sheet, r = sh && sh.rows && sh.rows[id]; if (r && !sh.busy) { r.mode = t.dataset.mode; sh.error = null; render(); } return; }
       case 'confirm-plan': { const p = (S.plans || []).find(x => String(x.id) === id); S.sheet = { kind: 'confirm-plan', id, code: p ? p.plan_no : id }; render(); return; }
       case 'confirm-plan-yes': confirmPlan(S.sheet.id); return;
       case 'close-plan': S.sheet = { kind: 'close-plan', id, code: t.dataset.code }; render(); return;
@@ -2229,6 +2399,16 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const t = e.target, act = t.dataset && t.dataset.act, s = curStep(), b = t.dataset && t.dataset.id && s ? s.blocks.find(x => x.id === t.dataset.id) : null;
     if (t.id === 'mcc-batch' && S.found) { S.found.batch = t.value; return; }
     if (t.id === 'mcc-lp' && S.found) { S.found.lp = t.value; return; }
+    if (S.sheet && S.sheet.kind === 'reconcile') {
+      const sh = S.sheet;
+      if (act === 'rc-amt' && sh.rows[t.dataset.id]) {
+        sh.rows[t.dataset.id].amount = t.value;
+        const c = (sh.counts || []).find(x => String(x.id) === t.dataset.id), out = document.querySelector('[data-newstock="' + t.dataset.id + '"]');
+        if (c && out) out.textContent = newStockText(c, sh.rows[t.dataset.id]);
+        return;
+      }
+      if (act === 'rc-comment') { sh.comment = t.value.slice(0, 200); return; }
+    }
     if (t.id === 'mcc-userq') { S.userQ = t.value; const l = document.getElementById('mcc-userlist'); if (l) l.innerHTML = userListHtml(userFilter(R.users, S.userQ)); return; }
     if (t.id === 'mcc-clientq') { S.clientQ = t.value; keepFocus(() => {}); const el = document.getElementById('mcc-clientq'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } return; }
     if (act === 's-name' && s) { s.name = t.value.slice(0, 60); keepFocus(touch); return; }
@@ -2240,6 +2420,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   }
   function onChange(e) {
     const t = e.target, act = t.dataset && t.dataset.act, s = curStep();
+    if (act === 'rc-type' && S.sheet) { S.sheet.typeId = t.value ? Number(t.value) : null; return; }
+    if (act === 'rc-reason' && S.sheet) { S.sheet.reasonId = t.value ? Number(t.value) : null; return; }
     if (act === 's-active' && s) edit(() => { s.active = t.checked; });
     if (act === 's-expand' && s) edit(() => { s.expand = t.checked; });
   }
@@ -2251,7 +2433,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (S.sheet || _menu || S.tab !== 'count' || !S.job) return null;
     if (S.screen === 'qty') return document.getElementById('mcc-qty');
     if (S.screen === 'found') return document.getElementById('mcc-batch') || document.getElementById('mcc-lp');
-    if (['locate', 'scan', 'done'].includes(S.screen)) return document.getElementById('mcc-scan');
+    if (['locate', 'scan'].includes(S.screen)) return document.getElementById('mcc-scan');
     return null;
   }
   function hasSelection() {
@@ -2330,7 +2512,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     VERSION, S, R, T7, Guard, open, closeUI, render, enterTab,
     natCmp, rowsFrom, FIELDS, newBlock, complete, evalBlock, bracketState, compile, sqlCmp, c7Rule, jobTypeFor, profileFor, runPreview, chunk,
     countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
-    handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder
+    handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, startEscalation, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder,
+    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount
   };
 
   let _tries = 0;

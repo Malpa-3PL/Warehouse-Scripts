@@ -280,7 +280,14 @@ def _caller(kind: str = "write", receiver: bool = False):
     if not me:
         return None, (jsonify(ok=False, error="Canary7 session not recognised - sign in to Canary7 again"), 401)
     if receiver and not is_receiver(me):
-        return None, (jsonify(ok=False, error="Only a Receiver can do this"), 403)
+        # A role given in the last AUTH_TTL would still be refused from the cache: ask Canary7 once more.
+        _auth_cache.pop(hashlib.sha256(_bearer().encode()).hexdigest(), None)
+        me = who_is(_bearer(), _warehouse()) or me
+    if receiver and not is_receiver(me):
+        log.warning("[cyclecount] not a Receiver: user %s roles %s", me.get("id"), me.get("role_ids"))
+        who = me.get("name") or me.get("username") or f"user {me.get('id')}"
+        return None, (jsonify(ok=False, error=f"Canary7 does not list {who} as a Receiver, so the Malpa server refused this.",
+                              user_id=me.get("id"), role_ids=me.get("role_ids")), 403)
     if not rate_ok(kind, me["id"]):
         return None, (jsonify(ok=False, error="too many requests - wait a few minutes"), 429)
     return me, None
