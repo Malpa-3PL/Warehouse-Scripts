@@ -1,0 +1,139 @@
+# malpa-cyclecount.user.js — Malpa Cycle Count
+
+A Tampermonkey userscript that adds a **Malpa Cycle Count** item to the Canary7 sidebar, on the
+Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.0.0.
+
+- **Everyone** gets a blind count: go to the bin, scan it, scan each item, key the count. The items
+  and the system quantity are never shown.
+- **Receivers** (Canary7 role 11) also get **Recipes**, **Plans**, **Captain** and **Clients**.
+- **Everywhere**, a stock adjustment for a client a Receiver has declared fully counted is held and
+  a warning shows the date and who declared it.
+
+It needs the `/cyclecount/*` routes on canary7-proxy (`proxy/cyclecount_route.py`). Without them
+the count screen still works, but captain, recipes and the client warning do not.
+
+---
+
+## What the counter does
+
+1. Tap **Malpa Cycle Count**. It opens as its own tab at the end of Canary7's tab bar.
+2. Tap a profile (**Ground Level**, **Wave Pick**, **Forklift**). If the captain has recounts
+   waiting, **Your recounts** is at the top.
+3. **Go to** shows the bin. Scan the bin label or its check digit. Any other bin is refused.
+4. Scan each item (its code or any barcode). A carton barcode counts in cartons.
+5. Key the count on the keypad and press **Enter**.
+   - The count matches the system: it is saved, and you scan the next item.
+   - It differs: **Count it again.** If the two counts agree, the count is saved.
+   - Still different: count again, up to 4 counts. A count is accepted when it equals the system
+     or the previous count.
+6. Tap **Nothing else here**. An item in the system that you did not scan counts as 0, and a second
+   tap confirms it.
+
+When the bin is done:
+
+| Outcome | What happens |
+|---|---|
+| Every count matched | The location is completed in Canary7. |
+| A count differs and there is a captain | The differing counts are cleared (Canary7 `recount`), and the same job is assigned to the captain. It appears under **Your recounts** on the captain's handheld. |
+| The captain's own count still differs, or there is no captain | The location is completed and waits in **Plans > Ready to reconcile** for a Receiver. |
+
+**Leave bin** releases the job. If the tab is closed or the handheld restarts in the middle of a bin,
+reopening the tab resumes the same bin ("Back where you left off").
+
+Scanner input on the count screen is detected: a burst of digits ending in Enter is a scan, not a
+count of 9312345, and it is refused.
+
+---
+
+## What a Receiver does
+
+| Tab | What it is for |
+|---|---|
+| **Recipes** | Build a count from steps, in the same editor style as the internalsoft recipe editor. Each step is a list of conditions: Client, Item code, Aisle, Bay, Shelf, Location type, Quantity, Days since counted (is / is not / between / starts with / >, <). Conditions are joined with AND/OR and can be bracketed; drag the grip to reorder steps and conditions. **Every other bin these items are in** adds the item's other bins, even outside the range. Steps run as a waterfall: a bin taken by step 1 is not counted again by step 2. The live preview shows bins, records and units, and the split by profile (Forklift 24, Ground Level 7). Bins already in an open plan are skipped and counted separately. **Create counts** makes the plans in Canary7, 100 bins at a time. |
+| **Plans** | Open plans created here, with bins counted and status. **Ready to reconcile**: counts that still differ after the captain's recount. **Short-pick counts**: Canary7's own counts after a short pick. They are left alone and listed; a Receiver can close one that has no job. |
+| **Captain** | Choose the cycle count captain, one per warehouse. Every change is logged. |
+| **Clients** | **Declare fully counted** per client. From then on, any class-1 quantity adjustment or cycle-count reconcile for that client is held with a warning: "MA-TRL was fully counted on 27 Nov 2026 by Sam". **Adjust anyway** sends it; **Cancel** stops it. Transfers and status-only changes are not held. |
+
+If the client check cannot answer within 4 seconds, the adjustment goes ahead with an amber notice.
+Every override, cancel and timeout is written to the audit log.
+
+---
+
+## How the preview knows the profile
+
+A user-initiated plan in Canary7 does **not** always make job type 70. Canary7 runs its own
+job-creation rules (`configuration/cc-job-creation`, by sequence, first match wins). The script reads
+those rules live and evaluates them the way MySQL would, so the preview matches what Canary7 then
+does. A job shows in a profile when the profile has both its job type and the bin's work zone.
+
+The header comment of the script lists every endpoint and when it was confirmed. **Do not change one
+without re-probing.**
+
+---
+
+## Install
+
+1. Tampermonkey > Create a new script, then paste `malpa-cyclecount.user.js`, or open its raw GitHub
+   URL. It auto-updates from `main`.
+2. The script needs `@grant GM_xmlhttpRequest` and `@connect 192.168.1.27` to reach canary7-proxy.
+   Tampermonkey asks once per device.
+
+## Proxy (deploy this first)
+
+```
+cp proxy/cyclecount_route.py /opt/canary7-proxy/
+# canary7_proxy.py, next to the other blueprints:
+from cyclecount_route import cyclecount_bp
+app.register_blueprint(cyclecount_bp)
+systemctl restart canary7-proxy
+```
+
+Set these in `/etc/canary7-proxy/proxy.env`. If one is missing, only its own route answers
+503 `not_configured`, and the script shows which setting is missing.
+
+| Setting | Value |
+|---|---|
+| `METABASE_URL`, `METABASE_API_KEY` | already set |
+| `CYCLECOUNT_UNIVERSE_CARD_ID` / `_TAGS=warehouse_id` | card **UNIVERSE** in `proxy/sql/cyclecount-cards.sql` |
+| `CYCLECOUNT_COMPANY_CARD_ID` / `_TAGS=inventory_id,item_id` | card **COMPANY** |
+| `CYCLECOUNT_SHORTPICK_CARD_ID` / `_TAGS=warehouse_id` | card **SHORTPICK** |
+| `CYCLECOUNT_DB` | default `/opt/canary7-proxy/data/cyclecount.sqlite`, created on first use |
+| `CYCLECOUNT_RECEIVER_ROLE_ID` | `11` |
+
+The three cards are **not saved in Metabase yet**. Save them to database 3 in collection 83
+("Tamper Monkey"), with Number template tags. The universe card returns about 15,700 rows for
+warehouse 10. That is over Metabase's silent 2,000-row cap, so the proxy reads it through the export
+endpoint, never `/query`.
+
+The SQLite file holds Malpa's own records: captain, client fully counted, recipes, runs and
+escalations. Each change also goes to a `*_log` table with who and when, and nothing is deleted
+outright. The proxy identifies the caller from their own Canary7 token (`configuration/user/me`,
+cached 10 minutes).
+
+**Order:** proxy and cards first, then release the script.
+
+---
+
+## Not yet verified on live data
+
+Each of these is behind a confirmation and read back, and on failure the screen says to do it in
+Canary7:
+
+- **Reconcile** from Plans > Ready to reconcile: body taken from Canary7's bundle (adjustment type
+  11, reason 7).
+- **Close plan** for a short-pick count with no job (`cycle-count/cc-plan/close`).
+- **Hand-off to the captain**: `assign-job` is confirmed from Malpa Replen, but the captain picking
+  the job up with `get-next-job-instruction&job_id=` has not been run.
+- **Plans list order**: `sort=-id` on `cycle-count/cc-plan` is assumed to bind.
+
+Found stock (an item in the bin that Canary7 does not have there) is not created by v1. It is
+audited, and the counter is told to tell a Receiver.
+
+## Tests
+
+```
+node malpa-cyclecount.test.js                     # 89 checks: logic, the count flow, the guard
+cd proxy && python -m pytest -q test_cyclecount_route.py   # 11 tests
+```
+
+The node test runs the real script in a stubbed DOM with payloads captured on 8–9 Dec 2026.

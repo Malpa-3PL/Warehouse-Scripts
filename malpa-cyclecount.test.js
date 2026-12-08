@@ -1,0 +1,492 @@
+/* Offline test harness for a Canary7 userscript.
+ *
+ * Runs the REAL script source in a stubbed DOM under node - no browser, no jsdom
+ * (jsdom hangs in some sandboxes). Assert pure logic and DOM wiring against API
+ * payloads captured from live probing, so a regression is caught before the
+ * fleet auto-updates.
+ *
+ * Usage:  node malpa-cyclecount.test.js
+ *
+ * The script must expose its internals for testing, e.g.:
+ *     window.__malpaThing = { VERSION, State, open, close, groupRows, validateRow, ... };
+ */
+const fs = require('fs');
+const vm = require('vm');
+
+const SCRIPT = __dirname + '/malpa-cyclecount.user.js';
+const GLOBAL = '__malpaCycleCount';
+
+const src = fs.readFileSync(SCRIPT, 'utf8');
+
+/* ------------------------------------------------------------------ DOM stub */
+function makeEl(tag) {
+  const el = {
+    tagName: String(tag || 'div').toUpperCase(),
+    children: [], style: {}, dataset: {}, _text: '', _html: '',
+    id: '', checked: false, disabled: false, value: '',
+    classList: {
+      _s: new Set(),
+      add(...c) { c.forEach((x) => this._s.add(x)); },
+      remove(...c) { c.forEach((x) => this._s.delete(x)); },
+      toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+    appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+    insertBefore(c, ref) {
+      const i = this.children.indexOf(ref);
+      if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+      c.parentNode = this; return c;
+    },
+    get firstChild() { return this.children[0] || null; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    getBoundingClientRect() { return { top: 55, left: 0, width: 480, height: 700 }; },
+    _listeners: null,
+    addEventListener(type, fn) {
+      (this._listeners || (this._listeners = {}));
+      (this._listeners[type] || (this._listeners[type] = [])).push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (this._listeners && this._listeners[type]) {
+        this._listeners[type] = this._listeners[type].filter((f) => f !== fn);
+      }
+    },
+    _fire(type) {
+      const ev = { type, target: this, currentTarget: this,
+        preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {}, closest: () => null };
+      ((this._listeners && this._listeners[type]) || []).slice().forEach((f) => f.call(this, ev));
+    },
+    _fireKey(k) {
+      const ev = { type: 'keydown', key: k, keyCode: k === 'Enter' ? 13 : 0,
+        target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, closest: () => null };
+      ((this._listeners && this._listeners.keydown) || []).slice().forEach((f) => f.call(this, ev));
+    },
+    click() { this._fire('click'); },
+    focus() {}, blur() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+    querySelector(sel) { return findIn(this, sel); },
+    querySelectorAll(sel) { return findAllIn(this, sel); },
+    contains() { return false; },
+    get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); },
+    set textContent(v) { this._text = String(v); this.children = []; },
+    get innerText() { return this.textContent; },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = String(v); this.children = parseStub(v); },
+  };
+  // Real elements keep className and classList in sync; the stub must too.
+  Object.defineProperty(el, 'className', {
+    get() { return [...el.classList._s].join(' '); },
+    set(v) { el.classList._s = new Set(String(v).split(/\s+/).filter(Boolean)); },
+    enumerable: true,
+  });
+  return el;
+}
+
+// Parses only what innerHTML needs here: tags plus id / class / data-* attributes.
+function parseStub(html) {
+  const out = [];
+  const re = /<(\w+)([^>]*)>/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const el = makeEl(m[1]);
+    const attrs = m[2];
+    const id = /id="([^"]+)"/.exec(attrs);
+    const cls = /class="([^"]+)"/.exec(attrs);
+    if (id) el.id = id[1];
+    if (cls) el.className = cls[1];
+    let d; const dataRe = /data-([\w-]+)="([^"]*)"/g;
+    while ((d = dataRe.exec(attrs))) {
+      el.dataset[d[1].replace(/-([a-z])/g, (_x, c) => c.toUpperCase())] = d[2];
+    }
+    out.push(el);
+  }
+  return out;
+}
+
+function walk(root, fn) { for (const c of root.children || []) { fn(c); walk(c, fn); } }
+// Attribute filters are dropped; descendant selectors match on their last compound.
+function matchesCompound(el, sel) {
+  const m = /^([a-zA-Z]*)((?:[.#][\w-]+)*)$/.exec(String(sel).replace(/\[[^\]]*\]/g, ''));
+  if (!m) return false;
+  if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+  for (const tok of m[2].match(/[.#][\w-]+/g) || []) {
+    if (tok[0] === '#') { if (el.id !== tok.slice(1)) return false; }
+    else if (!el.classList.contains(tok.slice(1))) return false;
+  }
+  return true;
+}
+function matches(el, sel) {
+  return String(sel).split(',').some((one) => {
+    const parts = one.trim().split(/\s+/).filter(Boolean);
+    return parts.length ? matchesCompound(el, parts[parts.length - 1]) : false;
+  });
+}
+function findIn(root, sel) { let hit = null; walk(root, (e) => { if (!hit && matches(e, sel)) hit = e; }); return hit; }
+function findAllIn(root, sel) { const h = []; walk(root, (e) => { if (matches(e, sel)) h.push(e); }); return h; }
+
+const documentStub = (() => {
+  const doc = makeEl('document');
+  doc.head = makeEl('head'); doc.body = makeEl('body');
+  doc.appendChild(doc.head); doc.appendChild(doc.body);
+  doc.readyState = 'complete'; doc.visibilityState = 'visible'; doc.activeElement = null;
+  doc.createElement = (t) => makeEl(t);
+  doc.getElementById = (id) => findIn(doc, '#' + id);
+  doc.querySelector = (s) => findIn(doc, s);
+  doc.querySelectorAll = (s) => findAllIn(doc, s);
+  doc._docListeners = {};
+  doc.addEventListener = (t, fn) => { (doc._docListeners[t] || (doc._docListeners[t] = [])).push(fn); }; doc.removeEventListener = () => {};
+  doc.contains = (n) => { let hit = false; walk(doc, (e) => { if (e === n) hit = true; }); return hit; };
+  return doc;
+})();
+
+/** C7's Angular sidebar, so injectNav() has a real target. */
+function addFakeSidebar() {
+  const sidebar = makeEl('div'); sidebar.className = 'sidebar';
+  const nav = makeEl('nav');
+  const ul = makeEl('ul'); ul.className = 'nav';
+  const li = makeEl('li'); li.className = 'nav-item'; li.textContent = 'Inventory';
+  ul.appendChild(li); nav.appendChild(ul); sidebar.appendChild(nav);
+  documentStub.body.appendChild(sidebar);
+  return ul;
+}
+
+/** C7's tab bar + content with two tabs already open. */
+function addFakeTabs() {
+  const bar = makeEl('ul'); bar.className = 'nav nav-tabs';
+  const panes = makeEl('div'); panes.className = 'tab-content';
+  const mk = (name, active) => {
+    const li = makeEl('li'); li.className = 'nav-item' + (active ? ' active' : '');
+    const a = makeEl('a'); a.className = 'nav-link' + (active ? ' active' : '');
+    a.textContent = name; li.appendChild(a); bar.appendChild(li);
+    const pane = makeEl('div'); pane.className = 'tab-pane' + (active ? ' active' : '');
+    pane.id = 'pane-' + name; panes.appendChild(pane);
+    return { li, pane };
+  };
+  const first = mk('Shipments', false), second = mk('Enquiry', true);
+  documentStub.body.appendChild(bar); documentStub.body.appendChild(panes);
+  return { bar, panes, first, second };
+}
+
+/* --------------------------------------------------------------- run the script */
+function MutationObserverStub() {}
+MutationObserverStub.prototype.observe = function () {};
+MutationObserverStub.prototype.disconnect = function () {};
+
+const sandbox = {
+  console, document: documentStub,
+  localStorage: memStore(), sessionStorage: memStore(),
+  location: { href: 'https://malpa.canary7.com/index.php', origin: 'https://malpa.canary7.com' },
+  navigator: { clipboard: null },              // no vibrate - script must cope
+  MutationObserver: MutationObserverStub,
+  XMLHttpRequest: function () {},
+  fetch: () => Promise.reject(new Error('no network in harness')),
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  addEventListener: () => {}, removeEventListener: () => {},
+  getSelection: () => sandbox._sel,
+  encodeURIComponent, URL, Date, Math, JSON, Number, String, Array, Object, Boolean, Error, Map, Set,
+  // AudioContext deliberately absent - the script must degrade quietly.
+};
+function memStore() {
+  const m = new Map();
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)),
+           key: (i) => [...m.keys()][i], get length() { return m.size; } };
+}
+sandbox.window = sandbox;
+sandbox.XMLHttpRequest.prototype = { open() {}, setRequestHeader() {}, send(b) { (this._sent = this._sent || []).push(b); sandbox._xhrSent.push(b); }, dispatchEvent(ev) { (sandbox._xhrEvents).push(ev.type); } };
+sandbox._xhrSent = []; sandbox._xhrEvents = []; sandbox.ProgressEvent = function (type) { this.type = type; };
+sandbox.localStorage.setItem('access_token', 'ey' + 'x'.repeat(40) + '.abc.def');
+
+const fakeNavUl = addFakeSidebar();
+vm.createContext(sandbox);
+try { vm.runInContext(src, sandbox, { filename: SCRIPT }); }
+catch (e) { console.log('script threw while booting: ' + e.message); }
+
+const T = sandbox.window[GLOBAL];
+if (!T) { console.log('FATAL: script did not expose window.' + GLOBAL); process.exit(1); }
+
+/* ------------------------------------------------------------------- assertions */
+let pass = 0, fail = 0;
+const eq = (name, got, want) => {
+  const g = JSON.stringify(got), w = JSON.stringify(want);
+  if (g === w) { pass++; console.log('  PASS  ' + name); }
+  else { fail++; console.log('  FAIL  ' + name + '\n        got  ' + g + '\n        want ' + w); }
+};
+const ok = (name, cond, detail) => {
+  if (cond) { pass++; console.log('  PASS  ' + name); }
+  else { fail++; console.log('  FAIL  ' + name + (detail ? '  (' + detail + ')' : '')); }
+};
+const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+
+/* ---------------------------------------------------------------- live payloads (8-9 Dec 2026) */
+const RULES = [
+  { id: 6, name: 'Pick Face Cycle Count', job_type_id: 93, sequence: 1, whereCondition: { whereClauses: [
+    { binary_operator: 'AND', opening_parenthesis: 1, column: 'location.allocation_zone_id', comparision_operator: '=', value: '119', closing_parenthesis: 1, sequence: 1 }] } },
+  { id: 7, name: 'Wave Pick Cycle Count', job_type_id: 94, sequence: 2, whereCondition: { whereClauses: [
+    { binary_operator: 'OR', opening_parenthesis: 2, column: 'location.template_field_4', comparision_operator: '>=', value: 'S500', closing_parenthesis: 1, sequence: 1 },
+    { binary_operator: 'OR', opening_parenthesis: 1, column: 'location.allocation_zone_id', comparision_operator: '=', value: '120', closing_parenthesis: 2, sequence: 2 },
+    { binary_operator: 'AND', opening_parenthesis: 2, column: 'location.work_zone_id', comparision_operator: '=', value: '1', closing_parenthesis: 1, sequence: 3 },
+    { binary_operator: 'OR', opening_parenthesis: 1, column: 'location.work_zone_id', comparision_operator: '=', value: '2', closing_parenthesis: 2, sequence: 4 }] } },
+  { id: 8, name: 'Forklift Cycle Count', job_type_id: 95, sequence: 3, whereCondition: { whereClauses: [
+    { binary_operator: 'AND', opening_parenthesis: 1, column: 'location.allocation_zone_id', comparision_operator: '<>', value: 'Pick Zone', closing_parenthesis: 1, sequence: 4 },
+    { binary_operator: 'AND', opening_parenthesis: 1, column: 'location.work_zone_id', comparision_operator: '<>', value: '1', closing_parenthesis: 1, sequence: 5 }] } }
+];
+const ZONES = [106, 116, 114, 117, 115, 118].map(z => ({ zone_id: z }));
+const PROFILES = [
+  { id: 10, name: 'Ground Level Cycle Count', jobTypes: [{ job_type_id: 93 }, { job_type_id: 70 }], jobZones: ZONES },
+  { id: 11, name: 'Wave Pick Cycle Count', jobTypes: [{ job_type_id: 94 }], jobZones: ZONES },
+  { id: 12, name: 'Forklift Cycle Count', jobTypes: [{ job_type_id: 95 }], jobZones: ZONES }
+];
+const CC_ROW = { inventory_id: 2249789, inventory_status: 'available', on_hand_quantity: 1, license_plate_no: null, item_id: 25338, item_code: 'MC210',
+  item_description: 'RSC - MC210 - 210x210x210mm', enable_batch: 0, item_unit_of_measure_id: 25443, unit_of_measure_name: 'Each', factor: 1,
+  allow_partial_units: 0, company_id: 46, company_code: 'MA-TRL', batch_number: null, Counted: 0 };
+const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2,
+  fromLocation: { id: 77884, location_code: 'A0-B07-S32', check_digit: '435', work_zone_id: 114, allocation_zone_id: 121 },
+  ccPlanLocation: { id: 14544, location_id: 77884, plan_id: 4130, plan: { id: 4130, plan_no: 'CC4130' } } };
+
+(async () => {
+  console.log('\nboot');
+  ok('sidebar entry injected', !!fakeNavUl.children.find(c => c.id === 'mcc-nav-li'));
+  ok('guard installed on XMLHttpRequest', T.Guard.patched === true);
+
+  console.log('\nnatural order + conditions');
+  eq('natCmp sorts A2 < A10 < B1', ['A10', 'B1', 'A2', 'a3'].sort(T.natCmp), ['A2', 'a3', 'A10', 'B1']);
+  eq('S101 < S1001', T.natCmp('S101', 'S1001') < 0, true);
+  const row = { co: 46, coCode: 'MA-TRL', itemCode: 'MC210', aisle: 'A9', bay: 'B07', shelf: 'S32', ltype: 34, qty: 5, lastcc: 0 };
+  const blk = (field, op, value) => Object.assign(T.newBlock(field), { op, value });
+  ok('between is natural: A9 is between A8 and A12', T.evalBlock(blk('aisle', 'between', ['A8', 'A12']), row));
+  ok('A9 is not between A10 and A12', !T.evalBlock(blk('aisle', 'between', ['A10', 'A12']), row));
+  ok('starts with, case-blind', T.evalBlock(blk('item', 'starts with', ['mc2']), row));
+  ok('client is any of', T.evalBlock(blk('client', 'is any of', [46]), row) && !T.evalBlock(blk('client', 'is none of', [46]), row));
+  ok('quantity ≥', T.evalBlock(blk('qty', '≥', 5), row) && !T.evalBlock(blk('qty', '>', 5), row));
+  ok('never counted = very old', T.evalBlock(blk('age', '>', 365), row));
+  ok('an incomplete condition takes nothing away', T.evalBlock(blk('client', 'is any of', []), row));
+  const A = blk('client', 'is any of', [99]), B = blk('aisle', 'is any of', ['A9']), C = blk('qty', '>', 100);
+  B.join = 'OR'; C.join = 'AND';
+  ok('AND binds tighter than OR: false OR (true AND false) = false', !T.compile([A, B, C])(row));
+  const B2 = Object.assign({}, B, { open: 1 }), C2 = Object.assign({}, C, { close: 0 }), A2 = Object.assign({}, A, { open: 1, close: 1 });
+  eq('brackets that do not close are reported', T.bracketState([A2, B2, C2]).ok, false);
+  const A3 = Object.assign({}, A, { open: 1 }), B3 = Object.assign({}, B, { close: 1 });
+  ok('(false OR true) AND false = false; brackets respected', !T.compile([A3, B3, C])(row) && T.bracketState([A3, B3, C]).ok);
+
+  console.log("\nCanary7's job-creation rules (live 9 Dec 2026)");
+  const rules = RULES.map(T.c7Rule);
+  eq('A0-B07-S32 (alloc 121, work zone 114) -> 95 Forklift, as Canary7 did for CC4130', T.jobTypeFor({ az: 121, wz: 114, l4: '' }, rules), 95);
+  eq('pick face (alloc 119) -> 93', T.jobTypeFor({ az: 119, wz: 116, l4: '' }, rules), 93);
+  eq('level S600 in work zone 1 -> 94', T.jobTypeFor({ az: 121, wz: 1, l4: 'S600' }, rules), 94);
+  eq("level S400 in work zone 1 -> 70 (rule 8 excludes zone 1)", T.jobTypeFor({ az: 121, wz: 1, l4: 'S400' }, rules), 70);
+  eq("'Pick Zone' compares as 0 (MySQL): allocation zone 0 -> 70", T.jobTypeFor({ az: 0, wz: 114, l4: '' }, rules), 70);
+  eq('job 95 in zone 114 shows in Forklift (12)', T.profileFor(95, 114, PROFILES).id, 12);
+  eq('job 93 in zone 116 shows in Ground Level (10)', T.profileFor(93, 116, PROFILES).id, 10);
+  eq('job 95 in zone 107 shows nowhere', T.profileFor(95, 107, PROFILES), null);
+
+  console.log('\npreview waterfall + "every bin for these items"');
+  const cols = ['inventory_id', 'location_id', 'location_code', 'aisle', 'bay', 'shelf', 'level4', 'location_type_id', 'location_type', 'work_zone_id', 'allocation_zone_id', 'pick_sequence', 'last_cycle_count_date', 'item_id', 'item_code', 'company_id', 'company_code', 'on_hand_quantity', 'factor', 'uom', 'open_plan'];
+  const U = T.rowsFrom(cols, [
+    [1, 101, 'A1-B01-S11', 'A1', 'B01', 'S11', '', 33, 'Shelf', 114, 119, 1, 0, 500, 'SKU-A', 46, 'MA-TRL', 10, 1, 'Each', 0],
+    [2, 102, 'A1-B02-S11', 'A1', 'B02', 'S11', '', 33, 'Shelf', 114, 121, 2, 0, 501, 'SKU-B', 46, 'MA-TRL', 4, 1, 'Each', 0],
+    [3, 201, 'A5-B01-S31', 'A5', 'B01', 'S31', '', 34, 'Pallet', 114, 121, 3, 0, 500, 'SKU-A', 46, 'MA-TRL', 24, 12, 'Carton', 0],
+    [4, 202, 'A5-B02-S31', 'A5', 'B02', 'S31', '', 34, 'Pallet', 114, 121, 4, 0, 777, 'OTHER', 57, 'CL-B', 3, 1, 'Each', 0],
+    [5, 103, 'A1-B03-S11', 'A1', 'B03', 'S11', '', 33, 'Shelf', 114, 119, 5, 0, 502, 'SKU-C', 46, 'MA-TRL', 1, 1, 'Each', 1],
+    [6, 301, 'A9-B01-S11', 'A9', 'B01', 'S11', '', 33, 'Shelf', 107, 121, 6, 0, 503, 'SKU-D', 46, 'MA-TRL', 2, 1, 'Each', 0]
+  ]);
+  eq('rowsFrom keeps units in the record UOM', U[2].units, 2);
+  const step = (name, blocks, extra) => Object.assign({ id: name, name, active: true, expand: true, blocks }, extra || {});
+  const recipe = { steps: [
+    step('aisle A1', [blk('aisle', 'is any of', ['A1'])]),
+    step('MA-TRL', [blk('client', 'is any of', [46])]),
+    step('off', [blk('client', 'is any of', [57])], { active: false }),
+    step('broken', [Object.assign(blk('client', 'is any of', [57]), { open: 1 })])
+  ] };
+  const pv = T.runPreview(recipe, U, { rules, profiles: PROFILES, now: Date.now() });
+  const s1 = pv.steps[0], s2 = pv.steps[1];
+  eq('step 1: bins 101, 102 match; 201 added because SKU-A is also there; 103 skipped (already in a plan)', [s1.matched, s1.added, s1.locs, s1.busy], [3, 1, [101, 102, 201], 1]);
+  eq('step 1 by profile: 101 pick face -> Ground 10; 102 + 201 -> Forklift 12', s1.byProfile, { 10: 1, 12: 2 });
+  eq('step 2 takes only what step 1 left: 301 (zone 107 - no profile)', [s2.locs, s2.taken, s2.unreachable], [[301], 3, 1]);
+  ok('an inactive step takes nothing; broken brackets take nothing', pv.steps[2].skipped && pv.steps[3].broken);
+  eq('totals', [pv.locs.length, pv.unreachable, pv.byProfile], [4, 1, { 10: 1, 12: 2 }]);
+  const noExpand = T.runPreview({ steps: [step('a', [blk('aisle', 'is any of', ['A1'])], { expand: false })] }, U, { rules, profiles: PROFILES });
+  eq('with "every other bin" off, 201 is not added', noExpand.steps[0].locs, [101, 102]);
+  eq('chunk 250 bins into plans of 100', T.chunk(Array.from({ length: 250 }, (_, i) => i), 100).map(c => c.length), [100, 100, 50]);
+
+  console.log('\ncount rule (approved default 1)');
+  const d = (stock, counts) => T.countDecision(stock, counts).state;
+  eq('[5] of 5 -> match', d(5, [5]), 'match');
+  eq('[4] of 5 -> count again', d(5, [4]), 'again');
+  eq('[4,4] -> confirmed (two counts agree)', d(5, [4, 4]), 'confirmed');
+  eq('[4,6] -> again', d(5, [4, 6]), 'again');
+  eq('[4,6,5] -> match (newest equals the system)', d(5, [4, 6, 5]), 'match');
+  eq('[4,6,6] -> confirmed', d(5, [4, 6, 6]), 'confirmed');
+  eq('[4,6,7,8] -> cap at 4 counts', d(5, [4, 6, 7, 8]), 'cap');
+  eq('stock in the record UOM: 24 each as cartons of 12 = 2', T.stockUnits({ on_hand_quantity: 24, factor: 12 }), 2);
+  ok('valid: whole number', T.validCount('3', CC_ROW).ok);
+  ok('invalid: a fraction when partial units are off', !T.validCount('3.5', CC_ROW).ok);
+  ok('invalid: text', !T.validCount('abc', CC_ROW).ok);
+  eq('uomText: carton of 12', T.uomText({ unit_of_measure_name: 'Carton', factor: 12 }, 2), 'cartons of 12');
+
+  console.log('\nscans');
+  const recs = [CC_ROW, Object.assign({}, CC_ROW, { inventory_id: 9, item_unit_of_measure_id: 26000, unit_of_measure_name: 'Carton', factor: 12 })];
+  eq('item code matches every UOM record of the item', T.matchScan('mc210', recs, []).map(r => r.inventory_id), [2249789, 9]);
+  eq('a carton barcode picks the carton record', T.matchScan('9300000000017', recs, [{ ref: '9300000000017', itemId: 25338, iuomId: 26000 }]).map(r => r.inventory_id), [9]);
+  eq('unknown scan matches nothing', T.matchScan('NOPE', recs, []), []);
+  ok('bin by check digit or code', T.locMatches(JI.fromLocation, '435') && T.locMatches(JI.fromLocation, 'a0-b07-s32') && !T.locMatches(JI.fromLocation, '436'));
+  ok('Receiver = role 11', T.isReceiver({ roles: [{ id: 11 }] }) && !T.isReceiver({ roles: [{ id: 15 }] }));
+
+  console.log('\nadjustment guard: what it watches');
+  const API = 'https://stgauth.canary7.com/index.php?r=';
+  eq('transfer (type 7) is not watched', T.guardTargets('POST', API + 'inventory/inventory/adjust', JSON.stringify({ adjustment_type_id: '7', item_id: 1, quantity: 3 })), null);
+  eq('multi-adjust book-out is watched, by inventory id', T.guardTargets('POST', API + 'inventory/inventory/multi-adjust', JSON.stringify([{ id: 11, adjustment_type_id: '8', quantity: -1 }])), { ids: [{ inventory_id: 11 }] });
+  eq('status-only change is not watched', T.guardTargets('POST', API + 'inventory/inventory/adjust', JSON.stringify({ adjustment_type_id: '9', item_id: 1, quantity: 0, inventory_status: 'damaged' })), null);
+  eq('cycle-count reconcile is watched (encoded route too)', T.guardTargets('POST', API + 'cycle-count%2Fcc-plan-count%2Freconcile&x=1', JSON.stringify({ item_id: 5, inventory_id: 6 })), { ids: [{ item_id: 5 }] });
+  eq('a GET is never held', T.guardTargets('GET', API + 'inventory/inventory/adjust', ''), null);
+  eq('other routes are never held', T.guardTargets('POST', API + 'inventory/inventory/clear-suspense', '{}'), null);
+
+  /* ------------------------------------------------------------- network stubs for the flows */
+  let fetchCalls = [], NET = {};
+  function reset(cfg) {
+    fetchCalls = [];
+    NET = Object.assign({ recs: [Object.assign({}, CC_ROW)], countsList: [], next: [JI], captain: { user_id: 9, name: 'Jo' }, clients: [] }, cfg || {});
+  }
+  sandbox.fetch = (url, opt) => {
+    const u = String(url), body = opt && opt.body ? JSON.parse(opt.body) : null;
+    fetchCalls.push({ u, body, m: (opt && opt.method) || 'GET' });
+    const reply = (status, data) => Promise.resolve({ ok: status < 400, status, text: () => Promise.resolve(JSON.stringify(data)) });
+    if (u.includes('configuration/user/me')) return reply(200, { id: 7, name: 'Sam', username: 'sam@x', roles: [{ id: 15 }] });
+    if (u.includes('cycle-count/cc-profile')) return reply(200, PROFILES);
+    if (u.includes('get-next-job-instruction')) return NET.next ? reply(200, NET.next) : reply(500, { message: 'No Jobs Available For Selected Profile', 'error-info': 1150 });
+    if (u.includes('r=inventory/inventory&')) return reply(200, NET.recs.map(r => ({ id: r.inventory_id, location_id: 77884, item_unit_of_measure_id: r.item_unit_of_measure_id })));
+    if (u.includes('check-cc-inventory')) { const uom = Number(/uom_id=(\d+)/.exec(u)[1]); return reply(200, NET.recs.filter(r => r.item_unit_of_measure_id === uom)); }
+    if (u.includes('r=configuration/item&')) return reply(200, [{ id: 25338, item_code: 'MC210', itemUnitOfMeasures: [{ id: 25443, itemUnitOfMeasureReference: [{ reference: '93123' }] }] }]);
+    if (u.includes('create-cc-record')) return reply(200, { id: 3651406 });
+    if (u.includes('complete-location-count')) return reply(200, { id: 3651406, status_id: 3 });
+    if (u.includes('r=cycle-count/cc-plan-count&')) return reply(200, NET.countsList);
+    if (u.includes('cc-plan-count/recount')) return reply(200, { status: 200 });
+    if (u.includes('job/job/assign-job')) return reply(200, {});
+    if (u.includes('job/job/unassign-job')) return reply(200, {});
+    return reply(404, { message: 'no stub for ' + u });
+  };
+  let gmCalls = [];
+  sandbox.GM_xmlhttpRequest = (o) => {
+    const body = o.data ? JSON.parse(o.data) : null;
+    gmCalls.push({ url: o.url, body, method: o.method });
+    const send = (status, data) => setImmediate(() => o.onload({ status, responseText: JSON.stringify(data) }));
+    if (o.url.includes('/cyclecount/state')) return send(200, { ok: true, me: { id: 7 }, receiver: false, captain: NET.captain, clients: NET.clients, recipes: [] });
+    if (o.url.includes('/cyclecount/queue')) return send(200, { ok: true, rows: [] });
+    if (o.url.includes('/cyclecount/escalations/resolve')) return send(200, { ok: true, status: 'closed' });
+    if (o.url.includes('/cyclecount/escalations')) return send(200, { ok: true, id: 55 });
+    if (o.url.includes('/cyclecount/inventory-company')) return NET.coFail ? undefined : send(200, { ok: true, company_id: 46, company_code: 'MA-TRL' });
+    if (o.url.includes('/cyclecount/audit')) return send(200, { ok: true });
+    return send(404, { ok: false });
+  };
+  const cc = () => fetchCalls.filter(c => c.u.includes('create-cc-record')).map(c => c.body.count);
+  const called = (frag) => fetchCalls.some(c => c.u.includes(frag));
+  const body = () => sandbox.document.getElementById('mcc-body').innerHTML;
+
+  console.log('\nflow: a count that matches');
+  reset();
+  addFakeTabs();
+  T.open(); await flush(12);
+  ok('opened as a real C7 tab', !!sandbox.document.getElementById('mcc-tab-li'));
+  ok('a non-Receiver gets no Receiver tabs', T.R.me && !T.R.receiver && !/data-tab="recipes"/.test(sandbox.document.getElementById('mcc-tabs').innerHTML));
+  ok('profile cards drawn', /Forklift/.test(body()) && /Ground Level/.test(body()));
+  await T.startProfile(12); await flush(12);
+  eq('job opened at the bin, items not shown', [T.S.screen, /A0-B07-S32/.test(body()), /MC210/.test(body())], ['locate', true, false]);
+  T.handleScan('A1-B01-S11');
+  ok('wrong bin refused', T.S.screen === 'locate' && /That is not A0-B07-S32/.test(T.S.msg.text));
+  T.handleScan('435');
+  eq('check digit accepted', T.S.screen, 'scan');
+  T.handleScan('93123');
+  eq('item barcode -> count screen', T.S.screen, 'qty');
+  ok('the system quantity is never on screen', !/on_hand|>1</.test(body().replace(/data-k="1"[^<]*<\/button>/g, '')));
+  T.keypadPress('1'); await T.confirmCount(); await flush();
+  eq('matching count sent at once', cc(), [1]);
+  eq('back to scanning', T.S.screen, 'scan');
+  T.handleScan('MC210');
+  ok('a second scan of a counted item says so', T.S.screen === 'scan');
+  await T.nothingElse(); await flush();
+  ok('location completed', called('complete-location-count'));
+  eq('done screen', [T.S.screen, T.S.lastBin.note], ['done', 'Every count matched.']);
+
+  console.log('\nflow: counts that differ go to the captain');
+  reset({ countsList: [{ id: 777, location_id: 77884, inventory_id: 2249789, status_id: 2 }, { id: 778, location_id: 99, inventory_id: 2249789, status_id: 2 }] });
+  T.R.state = null; await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210');
+  T.keypadPress('2'); await T.confirmCount();
+  eq('first count differs: nothing sent, count again', [cc(), T.S.msg && T.S.msg.text], [[], 'Count it again.']);
+  T.keypadPress('2'); await T.confirmCount(); await flush();
+  eq('second count agrees: sent', cc(), [2]);
+  await T.nothingElse(); await flush(12);
+  const rc = fetchCalls.filter(c => c.u.includes('cc-plan-count/recount'));
+  eq('recount only this bin\'s differing count', rc.map(c => /cc_plan_count_id=(\d+)/.exec(c.u)[1]), ['777']);
+  ok('job assigned to the captain', fetchCalls.some(c => c.u.includes('assign-job') && c.u.includes('user_id=9')));
+  const escPost = gmCalls.find(c => /\/cyclecount\/escalations\?/.test(c.url) && c.method === 'POST');
+  eq('escalation recorded with both counts', escPost && [escPost.body.captain_user_id, escPost.body.items[0].counts, escPost.body.profile_id], [9, [2, 2], 12]);
+  ok('location NOT completed (the captain finishes it)', !called('complete-location-count'));
+  ok('done note names the captain', /sent to Jo/.test(T.S.lastBin.note));
+
+  console.log('\nflow: an item not scanned is a count of 0, confirmed by a second tap');
+  reset({ recs: [Object.assign({}, CC_ROW), Object.assign({}, CC_ROW, { inventory_id: 5, item_id: 26000, item_code: 'OTHER-1', item_unit_of_measure_id: 25443, on_hand_quantity: 3 })],
+    countsList: [{ id: 801, location_id: 77884, inventory_id: 5, status_id: 2 }] });
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush();
+  eq('first tap: not sent, told to look again', [cc(), T.S.screen, /Look again/.test(T.S.msg.text)], [[1], 'scan', true]);
+  await T.nothingElse(); await flush(12);
+  eq('second tap: 0 sent for the missing record', cc(), [1, 0]);
+  ok('and it went to the captain', fetchCalls.some(c => c.u.includes('cc_plan_count_id=801')));
+
+  console.log('\nflow: no captain -> waits for a Receiver');
+  reset({ captain: null, countsList: [] });
+  T.R.state = null; await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('3'); await T.confirmCount(); T.keypadPress('3'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush(12);
+  ok('no recount, no assign', !called('recount') && !called('assign-job'));
+  ok('escalation raised then parked for reconciling', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.outcome === 'reconcile'));
+  ok('done note says a Receiver reconciles', /Receiver to reconcile/.test(T.S.lastBin.note));
+
+  console.log('\nflow: no jobs');
+  reset({ next: null });
+  T.S.screen = 'home'; T.S.job = null;
+  await T.startProfile(12); await flush();
+  eq('friendly message, not the Canary7 stack trace', T.S.msg.text, 'No counts waiting in Forklift.');
+
+  console.log('\nflow: a scanner burst on the count screen is not a count');
+  reset();
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210');
+  const qty = sandbox.document.getElementById('mcc-qty');
+  const root = sandbox.document.getElementById('mcc-root');
+  const key = (k) => (root._listeners.keydown || []).forEach(f => f({ key: k, target: qty, preventDefault() {}, stopPropagation() {} }));
+  '9312345'.split('').forEach(key); key('Enter'); await flush();
+  eq('burst rejected, nothing sent', [cc(), T.S.keypad, /That was a scan/.test(T.S.msg.text)], [[], '', true]);
+
+  console.log('\nguard: a fully counted client');
+  const XHR = sandbox.XMLHttpRequest;
+  reset({ clients: [{ company_id: 46, company_code: 'MA-TRL', counted: 1, counted_at: 1796700000, by_name: 'Sam' }] });
+  T.R.state = null; T.Guard.clients = null;
+  let x = new XHR(); x.open('POST', API + 'inventory/inventory/multi-adjust');
+  sandbox._xhrSent.length = 0; sandbox._xhrEvents.length = 0;
+  x.send(JSON.stringify([{ id: 11, adjustment_type_id: '8', quantity: -1 }])); await flush(12);
+  const g = sandbox.document.getElementById('mcc-guard');
+  ok('send held and the warning shown with the date and who', sandbox._xhrSent.length === 0 && /MA-TRL was fully counted/.test(g.innerHTML) && /by Sam/.test(g.innerHTML));
+  g.children.find(c => c.dataset && c.dataset.g === 'no').click(); await flush();
+  eq('Cancel: nothing sent, the page gets an error event', [sandbox._xhrSent.length, sandbox._xhrEvents], [0, ['error', 'loadend']]);
+  ok('cancel audited', gmCalls.some(c => c.url.includes('/audit') && c.body.kind === 'guard_cancel'));
+  x = new XHR(); x.open('POST', API + 'inventory/inventory/multi-adjust');
+  x.send('[{"id":11,"adjustment_type_id":"8","quantity":-1}]'); await flush(12);
+  sandbox.document.getElementById('mcc-guard').children.find(c => c.dataset && c.dataset.g === 'yes').click(); await flush();
+  eq('Adjust anyway: the original request goes', sandbox._xhrSent, ['[{"id":11,"adjustment_type_id":"8","quantity":-1}]']);
+  ok('override audited', gmCalls.some(c => c.url.includes('/audit') && c.body.kind === 'guard_override'));
+
+  console.log('\nguard: no client counted -> straight through');
+  reset({ clients: [] }); T.R.state = null; T.Guard.clients = null; sandbox._xhrSent.length = 0;
+  x = new XHR(); x.open('POST', API + 'inventory/inventory/multi-adjust'); x.send('[{"id":12,"adjustment_type_id":"8","quantity":-2}]'); await flush(12);
+  eq('sent without a lookup', [sandbox._xhrSent.length, gmCalls.some(c => c.url.includes('inventory-company?inventory_id=12'))], [1, false]);
+  sandbox._xhrSent.length = 0;
+  x = new XHR(); x.open('POST', API + 'inventory/inventory/adjust'); x.send('{"adjustment_type_id":"7","item_id":1,"quantity":3}'); await flush();
+  eq('a transfer is sent immediately', sandbox._xhrSent.length, 1);
+
+  console.log('\nproxy errors read as sentences');
+  eq('Canary7 stack traces never reach the screen', T.friendly(500, { message: 'SQLSTATE[23000] ... /var/app/current/x.php' }), 'Canary7 could not do that (HTTP 500). Try again.');
+
+  console.log('\n' + (fail === 0 ? 'ALL ' + pass + ' CHECKS PASSED' : pass + ' passed, ' + fail + ' FAILED'));
+  process.exit(fail === 0 ? 0 : 1);
+})();
