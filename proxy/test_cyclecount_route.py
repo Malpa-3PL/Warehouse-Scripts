@@ -1,0 +1,180 @@
+"""Offline tests for cyclecount_route.py - no Metabase or Canary7 calls.
+
+    cd proxy && python -m pytest -q test_cyclecount_route.py
+"""
+
+import os
+import sys
+
+import pytest
+from flask import Flask
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cyclecount_route as cr  # noqa: E402
+
+TOKEN_R = "R" * 40   # a Receiver
+TOKEN_P = "P" * 40   # a picker
+USERS = {
+    TOKEN_R: {"id": 7, "name": "Sam", "username": "sam@x", "roles": [{"id": 11, "name": "Receiver"}]},
+    TOKEN_P: {"id": 8, "name": "Alex", "username": "alex@x", "roles": [{"id": 15, "name": "PickPack Level 1"}]},
+}
+
+
+@pytest.fixture()
+def app(monkeypatch, tmp_path):
+    for k in list(os.environ):
+        if k.startswith(("CYCLECOUNT_", "METABASE_")):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CYCLECOUNT_DB", str(tmp_path / "cc.sqlite"))
+    monkeypatch.setattr(cr, "AUDIT_LOG", str(tmp_path / "audit.ndjson"))
+    cr._uni_cache.clear(); cr._auth_cache.clear(); cr._rate.clear(); cr._co_cache.clear()
+    real = cr.who_is
+    monkeypatch.setattr(cr, "who_is", lambda token, wh, probe=None, now=None: real(token, wh, probe=lambda: USERS.get(token), now=now))
+    a = Flask(__name__)
+    a.register_blueprint(cr.cyclecount_bp)
+    return a
+
+
+def H(token):
+    return {"Authorization": "Bearer " + token, "x-warehouse-id": "10"}
+
+
+def test_state_needs_a_session(app):
+    c = app.test_client()
+    assert c.get("/cyclecount/state").status_code == 401
+    r = c.get("/cyclecount/state", headers=H(TOKEN_P)).get_json()
+    assert r["ok"] and r["receiver"] is False and r["captain"] is None and r["me"]["id"] == 8
+    assert c.get("/cyclecount/state", headers=H(TOKEN_R)).get_json()["receiver"] is True
+
+
+def test_captain_is_receiver_only_and_logged(app):
+    c = app.test_client()
+    assert c.post("/cyclecount/captain", json={"user_id": 8, "name": "Alex"}, headers=H(TOKEN_P)).status_code == 403
+    r = c.post("/cyclecount/captain", json={"user_id": 8, "name": "Alex"}, headers=H(TOKEN_R)).get_json()
+    assert r["captain"]["user_id"] == 8 and r["captain"]["by_name"] == "Sam"
+    c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_R))
+    con = cr.db()
+    assert [row[0] for row in con.execute("SELECT user_id FROM captain_log ORDER BY id")] == [8, 9]
+    assert con.execute("SELECT COUNT(*) FROM captain").fetchone()[0] == 1   # one per warehouse
+    con.close()
+
+
+def test_client_fully_counted_round_trip(app):
+    c = app.test_client()
+    r = c.post("/cyclecount/client", json={"company_id": 46, "company_code": "MA-TRL", "counted": True}, headers=H(TOKEN_R)).get_json()
+    assert r["clients"][0]["counted"] == 1 and r["clients"][0]["counted_at"]
+    r = c.post("/cyclecount/client", json={"company_id": 46, "company_code": "MA-TRL", "counted": False}, headers=H(TOKEN_R)).get_json()
+    assert r["clients"][0]["counted"] == 0
+    assert c.post("/cyclecount/client", json={"company_id": "x"}, headers=H(TOKEN_R)).status_code == 400
+    assert c.post("/cyclecount/client", json={"company_id": 46, "counted": True}, headers=H(TOKEN_P)).status_code == 403
+
+
+def test_recipe_save_is_optimistic(app):
+    c = app.test_client()
+    steps = [{"id": "s1", "name": "Pick faces", "blocks": []}]
+    r = c.post("/cyclecount/recipes/save", json={"name": "Weekly", "steps": steps}, headers=H(TOKEN_R)).get_json()
+    rid = r["id"]
+    assert r["version"] == 1 and r["recipes"][0]["steps"] == steps
+    r = c.post("/cyclecount/recipes/save", json={"id": rid, "version": 1, "name": "Weekly", "steps": steps}, headers=H(TOKEN_R))
+    assert r.get_json()["version"] == 2
+    r = c.post("/cyclecount/recipes/save", json={"id": rid, "version": 1, "name": "Weekly", "steps": steps}, headers=H(TOKEN_R))
+    assert r.status_code == 409 and "Someone else saved" in r.get_json()["error"]
+    assert c.post("/cyclecount/recipes/save", json={"name": "", "steps": steps}, headers=H(TOKEN_R)).status_code == 400
+    assert c.post("/cyclecount/recipes/save", json={"name": "x", "steps": []}, headers=H(TOKEN_R)).status_code == 400
+    r = c.post("/cyclecount/recipes/delete", json={"id": rid, "version": 2}, headers=H(TOKEN_R)).get_json()
+    assert r["recipes"] == []
+    con = cr.db()
+    assert con.execute("SELECT COUNT(*) FROM recipe_version WHERE recipe_id=?", (rid,)).fetchone()[0] == 3
+    con.close()
+
+
+def test_escalation_lifecycle(app):
+    c = app.test_client()
+    body = {"plan_id": 4130, "job_id": 2213643, "location_id": 77884, "profile_id": 12, "location_code": "A0-B07-S32",
+            "items": [{"item_code": "MC210", "counts": [2, 2], "stock": 1}], "captain_user_id": 9, "captain_name": "Jo"}
+    eid = c.post("/cyclecount/escalations", json=body, headers=H(TOKEN_P)).get_json()["id"]
+    # the same open job again updates, never duplicates
+    assert c.post("/cyclecount/escalations", json=body, headers=H(TOKEN_P)).get_json()["id"] == eid
+    q = c.get("/cyclecount/queue?user_id=9", headers=H(TOKEN_P)).get_json()["rows"]
+    assert len(q) == 1 and q[0]["items"][0]["counts"] == [2, 2] and q[0]["profile_id"] == 12
+    r = c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "reconcile"}, headers=H(TOKEN_P))
+    assert r.get_json()["status"] == "reconcile"
+    assert c.get("/cyclecount/queue?user_id=9", headers=H(TOKEN_P)).get_json()["rows"] == []
+    assert len(c.get("/cyclecount/escalations?status=reconcile", headers=H(TOKEN_R)).get_json()["rows"]) == 1
+    assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "reconciled"}, headers=H(TOKEN_R)).get_json()["status"] == "closed"
+    assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "reconciled"}, headers=H(TOKEN_R)).status_code == 404
+    assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "nope"}, headers=H(TOKEN_R)).status_code == 400
+
+
+def test_universe_unconfigured_then_receiver_only(app, monkeypatch):
+    c = app.test_client()
+    assert "METABASE" in c.get("/cyclecount/universe", headers=H(TOKEN_R)).get_json()["not_configured"]
+    monkeypatch.setenv("METABASE_URL", "https://mb"); monkeypatch.setenv("METABASE_API_KEY", "k")
+    assert c.get("/cyclecount/universe", headers=H(TOKEN_R)).get_json()["not_configured"] == "CYCLECOUNT_UNIVERSE_CARD_ID"
+    monkeypatch.setenv("CYCLECOUNT_UNIVERSE_CARD_ID", "1200")
+    monkeypatch.setattr(cr, "run_card_export", lambda card, params: [{"inventory_id": 1, "location_code": "A1"}, {"inventory_id": 2, "location_code": "A2"}])
+    assert c.get("/cyclecount/universe", headers=H(TOKEN_P)).status_code == 403
+    r = c.get("/cyclecount/universe", headers=H(TOKEN_R)).get_json()
+    assert r["cols"] == ["inventory_id", "location_code"] and r["rows"] == [[1, "A1"], [2, "A2"]] and r["stale"] is False
+
+
+def test_universe_serves_last_good_answer_when_metabase_fails():
+    calls = {"n": 0}
+
+    def ok():
+        calls["n"] += 1
+        return [{"a": 1}]
+
+    def boom():
+        raise RuntimeError("down")
+
+    cr._uni_cache.clear()
+    cols, rows, at, stale = cr.get_universe("10", now=1000, fetch=ok)
+    assert rows == [[1]] and not stale
+    cols, rows, at, stale = cr.get_universe("10", now=1000 + cr.UNIVERSE_TTL + 1, fetch=boom)
+    assert rows == [[1]] and stale
+    cols, rows, at, stale = cr.get_universe("10", now=1000 + cr.STALE_MAX + 1, fetch=boom)
+    assert rows is None
+
+
+def test_card_params_only_declared_tags():
+    assert cr.card_params(["inventory_id", "item_id"], {"inventory_id": "", "item_id": 5}) == [
+        {"type": "category", "target": ["variable", ["template-tag", "item_id"]], "value": "5"}]
+
+
+def test_inventory_company_cached(app, monkeypatch):
+    monkeypatch.setenv("METABASE_URL", "https://mb"); monkeypatch.setenv("METABASE_API_KEY", "k")
+    monkeypatch.setenv("CYCLECOUNT_COMPANY_CARD_ID", "1201")
+    seen = []
+    monkeypatch.setattr(cr, "run_card", lambda card, params: seen.append(params) or [{"company_id": 46, "company_code": "MA-TRL"}])
+    c = app.test_client()
+    assert c.get("/cyclecount/inventory-company?inventory_id=2249789").get_json()["company_id"] == 46
+    c.get("/cyclecount/inventory-company?inventory_id=2249789")
+    assert len(seen) == 1
+    assert c.get("/cyclecount/inventory-company").status_code == 400
+
+
+def test_who_is_caches_and_reads_roles():
+    cr._auth_cache.clear()
+    n = {"c": 0}
+
+    def probe():
+        n["c"] += 1
+        return USERS[TOKEN_R]
+    me = cr.who_is(TOKEN_R, "10", probe=probe, now=0)
+    assert me["role_ids"] == [11]
+    cr.who_is(TOKEN_R, "10", probe=probe, now=10)
+    assert n["c"] == 1
+    cr.who_is(TOKEN_R, "10", probe=probe, now=cr.AUTH_TTL + 1)
+    assert n["c"] == 2
+    assert cr.who_is("short", "10", probe=probe) is None
+
+
+def test_shortpicks_receiver_only(app, monkeypatch):
+    monkeypatch.setenv("METABASE_URL", "https://mb"); monkeypatch.setenv("METABASE_API_KEY", "k")
+    c = app.test_client()
+    assert c.get("/cyclecount/shortpicks", headers=H(TOKEN_R)).get_json()["not_configured"] == "CYCLECOUNT_SHORTPICK_CARD_ID"
+    monkeypatch.setenv("CYCLECOUNT_SHORTPICK_CARD_ID", "1202")
+    monkeypatch.setattr(cr, "run_card_export", lambda card, params: [{"plan_id": 4000, "job_id": None}])
+    assert c.get("/cyclecount/shortpicks", headers=H(TOKEN_P)).status_code == 403
+    assert c.get("/cyclecount/shortpicks", headers=H(TOKEN_R)).get_json()["rows"] == [{"plan_id": 4000, "job_id": None}]
