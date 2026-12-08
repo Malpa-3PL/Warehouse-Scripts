@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.0.0
+// @version      1.1.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -60,6 +60,11 @@
  *              location_id ignored - malpa-replen-menu) and this is called once per UOM.
  *  BARCODES    configuration/item&id=<id>&expand=itemUnitOfMeasures.itemUnitOfMeasureReference
  *              (id binds). reference -> its UOM.
+ *  ANY ITEM    GET configuration/item/get-all-items-cc&item_code=<scan>&expand=company,
+ *              itemUnitOfMeasures.unitOfMeasure (confirmed 9 Dec 2026, read-only). Matches an item
+ *              code OR a barcode, across every client. A barcode match comes back with
+ *              item_unit_of_measure_id set and only that UOM ('yenahyenah' -> WBT-001 Carton of 6).
+ *              Canary7's own count screen uses it (getItemList) for anything scanned.
  *  COUNT       POST cycle-count/cc-plan-location/create-cc-record
  *                {job_instruction_id, count, item_id, inventory_id, quantity_entry_mode:"units"}
  *              count is in the RECORD's UOM. The response echoes the instruction (useless):
@@ -86,6 +91,13 @@
  *              Sent with adjustment_type 11 / reason 7, as the cycle-count templates carry.
  *              Success = the count reads status 3 afterwards; anything else says "do it in Canary7".
  *  CLOSE PLAN  GET cycle-count/cc-plan/close&id=  (Plans > Short-pick counts, Receivers only)
+ *  NEW RECORD  POST cycle-count/cc-plan/create-inventory&expand=batch {location_id, item_id,
+ *              item_unit_of_measure_id, batch_no, batch_expiry, license_plate_no, inventory_status,
+ *              job_instruction_id} -> the new inventory record (on hand 0). Exactly what Canary7's
+ *              screen sends for an item not on record in the bin (createInventory); the count then
+ *              goes against it with create-cc-record and the plan's confirm books the stock in.
+ *              Status is always 'available'; batch_no when the item has enable_batch; licence plate
+ *              when the bin has enable_license_plate. Read back via check-cc-inventory in that UOM.
  *
  * ADJUSTMENT GUARD - XMLHttpRequest.prototype (still reachable from the sandbox; window.fetch is
  * not). Watched: POST inventory/inventory/adjust and multi-adjust (except adjustment_type 7,
@@ -101,7 +113,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -443,14 +455,39 @@
     const items = new Set(byRef.map(x => x.itemId));
     const hits = recs.filter(r => String(r.item_code).toUpperCase() === v || items.has(r.item_id));
     const uoms = new Set(byRef.map(x => x.iuomId).filter(Boolean));
-    const narrowed = hits.filter(r => uoms.has(r.item_unit_of_measure_id));
-    return narrowed.length ? narrowed : hits;
+    if (!uoms.size) return hits;
+    // A barcode names one UOM. If this bin has no record in that UOM, it is a new record - never
+    // count cartons against the each record.
+    return hits.filter(r => uoms.has(r.item_unit_of_measure_id));
   }
+  /** The bin opens on its check digit only. A bin with no check digit set falls back to its code. */
   function locMatches(loc, scan) {
     const v = String(scan || '').trim().toUpperCase();
     if (!v || !loc) return false;
-    if (loc.check_digit && v === String(loc.check_digit).trim().toUpperCase()) return true;
+    const cd = String(loc.check_digit == null ? '' : loc.check_digit).trim().toUpperCase();
+    if (cd) return v === cd;
     return v === String(loc.location_code || '').toUpperCase();
+  }
+  function isLocLabel(loc, scan) {
+    return !!loc && String(scan || '').trim().toUpperCase() === String(loc.location_code || '').toUpperCase();
+  }
+  /**
+   * get-all-items-cc rows -> what a scanned item that is not on record here could be: [{item, uom}].
+   * A barcode match comes back with item_unit_of_measure_id set (that UOM only); an item code
+   * offers every UOM. A non-batch item/UOM the bin already holds is left out (it is not new).
+   */
+  function foundOptions(items, recs) {
+    const have = new Set((recs || []).map(r => r.item_id + ':' + r.item_unit_of_measure_id));
+    const out = [];
+    (items || []).forEach(it => {
+      const uoms = (it.itemUnitOfMeasures || []).filter(u => !it.item_unit_of_measure_id || Number(u.id) === Number(it.item_unit_of_measure_id));
+      uoms.forEach(u => { if (Number(it.enable_batch) === 1 || !have.has(it.id + ':' + u.id)) out.push({ item: it, uom: u }); });
+    });
+    return out;
+  }
+  function optionText(o) {
+    const name = (o.uom.unitOfMeasure && o.uom.unitOfMeasure.name) || 'Each', f = Number(o.uom.factor) || 1;
+    return ((o.item.company && o.item.company.company_code) || '') + ' · ' + o.item.item_code + ' · ' + (f > 1 ? name + ' of ' + f : name);
   }
   function isReceiver(me) { return !!(me && (me.roles || []).some(r => Number(r.id) === RECEIVER_ROLE_ID)); }
   function userFilter(list, q) {
@@ -488,7 +525,8 @@
     msg: null,                      // { kind: ok|warn|err, text }
     sheet: null,                    // modal: { kind, ... }
     // count
-    screen: 'home',                 // home | locate | scan | qty | done
+    screen: 'home',                 // home | locate | scan | found | qty | done
+    found: null,                    // { scan, opts:[{item,uom}], pick, batch, lp } - an item not on record here
     job: null,                      // { jiId, jobId, planId, profileId, loc, escalation }
     recs: [],                       // check-cc-inventory rows for the bin
     refs: [],                       // { ref, itemId, iuomId }
@@ -621,6 +659,9 @@
 .mcc-pcard b{display:block;font-size:var(--t-lg);font-weight:var(--fw-semibold)}
 .mcc-pcard .go{margin-left:auto;color:var(--text-faint)}
 .mcc-pcard.cap{border-left:4px solid var(--brand)}
+.mcc-pcard[aria-pressed=true]{border-color:var(--brand);background:var(--brand-subtle);color:var(--brand-on-subtle)}
+.mcc-pcard.opt{padding:10px 12px;font-family:var(--mono)}
+.mcc-flabel{display:block;font-size:var(--t-sm);color:var(--text-muted);margin:0 0 4px}
 .mcc-loccard{background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--r);padding:16px;text-align:center}
 .mcc-loccode{font-family:var(--mono);font-size:34px;font-weight:var(--fw-semibold);letter-spacing:.02em;line-height:1.15;word-break:break-all}
 .mcc-stepper{display:flex;gap:4px;justify-content:center;margin-top:10px}
@@ -988,7 +1029,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   // ---------------------------------------------------------------------------
   // 8. COUNT FLOW
   // ---------------------------------------------------------------------------
-  function resetBin() { S.job = null; S.recs = []; S.refs = []; S.entries = {}; S.queue = []; S.missing = 0; S.keypad = ''; S.binLoaded = false; }
+  function resetBin() { S.job = null; S.recs = []; S.refs = []; S.entries = {}; S.queue = []; S.missing = 0; S.keypad = ''; S.binLoaded = false; S.found = null; }
 
   async function startProfile(profileId) {
     if (S.busy) return;
@@ -1029,7 +1070,9 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const job = S.job;
     const inv = await apiGet('inventory/inventory', { location_code: job.loc.location_code, 'per-page': 100 });
     const here = (Array.isArray(inv) ? inv : []).filter(r => Number(r.location_id) === Number(job.loc.id));
-    const uoms = Array.from(new Set(here.map(r => r.item_unit_of_measure_id).filter(Boolean)));
+    // A record added during the count starts at 0 on hand; the recount names its UOM so it is read back too.
+    const escUoms = ((job.escalation && job.escalation.items) || []).map(x => x.item_unit_of_measure_id);
+    const uoms = Array.from(new Set(here.map(r => r.item_unit_of_measure_id).concat(escUoms).filter(Boolean)));
     const lists = await Promise.all(uoms.map(u => apiGet('configuration/item/check-cc-inventory', { location_id: job.loc.id, plan_id: job.planId, uom_id: u })));
     const seen = new Set(), recs = [];
     lists.forEach(l => (Array.isArray(l) ? l : []).forEach(r => { if (!seen.has(r.inventory_id)) { seen.add(r.inventory_id); recs.push(r); } }));
@@ -1050,21 +1093,80 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!v || S.busy) return;
     if (S.screen === 'locate') {
       if (locMatches(S.job.loc, v)) { S.screen = 'scan'; say(null); sound.ok(); }
-      else { say('err', 'That is not ' + S.job.loc.location_code + '. Go to ' + S.job.loc.location_code + ' and scan it.'); sound.err(); }
+      else if (isLocLabel(S.job.loc, v)) { say('warn', 'Scan the check digit on ' + S.job.loc.location_code + ', not the location label.'); sound.warn(); }
+      else { say('err', 'That is not the check digit for ' + S.job.loc.location_code + '. Go to ' + S.job.loc.location_code + ' and scan its check digit.'); sound.err(); }
       render(); return;
     }
     if (S.screen === 'done') { nextBin(); return; }
     if (S.screen !== 'scan') return;
-    if (locMatches(S.job.loc, v)) { toast('Bin already scanned - now scan the items.'); return; }
+    if (locMatches(S.job.loc, v) || isLocLabel(S.job.loc, v)) { toast('Bin already scanned - now scan the items.'); return; }
     if (!S.binLoaded) { toast('Still reading the bin - scan again in a moment.'); sound.warn(); return; }
     const hits = matchScan(v, todoRecs(), S.refs);
     if (hits.length) {
       S.queue = hits.map(r => r.inventory_id); S.keypad = ''; S.screen = 'qty'; say(null); sound.scan(); render(); return;
     }
     if (matchScan(v, S.recs, S.refs).length) { toast('Already counted.'); sound.warn(); return; }
-    say('warn', v + ' is not on record in this bin. Put it to one side and tell a Receiver.');
-    audit('found_stock', { location: S.job.loc.location_code, plan_id: S.job.planId, scan: v });
-    sound.warn(); render();
+    lookupFound(v);
+  }
+
+  /**
+   * A scan that is none of the bin's records: any item Canary7 knows, any client. Canary7's own
+   * screen does the same - it creates an empty inventory record in the bin and counts against it,
+   * so the plan's confirm books the stock in.
+   */
+  async function lookupFound(v) {
+    S.busy = true; render();
+    try {
+      const rows = await apiGet('configuration/item/get-all-items-cc', { item_code: v, expand: 'company,itemUnitOfMeasures.unitOfMeasure' });
+      const opts = foundOptions(Array.isArray(rows) ? rows : [], S.recs);
+      if (!opts.length) {
+        if (Array.isArray(rows) && rows.length) { toast('Already counted.'); sound.warn(); return; }
+        say('err', v + ' is not an item in Canary7. Scan the barcode on the item or its packaging.'); sound.err(); return;
+      }
+      S.found = { scan: v, opts, pick: opts.length === 1 ? 0 : null, batch: '', lp: '' };
+      S.screen = 'found'; say(null); sound.scan();
+    } catch (e) {
+      say('err', 'Could not look up ' + v + ': ' + e.message); sound.err();
+    } finally { S.busy = false; render(); }
+  }
+  function foundNeeds(o) {
+    return { batch: !!o && Number(o.item.enable_batch) === 1, lp: !!(S.job && S.job.loc && Number(S.job.loc.enable_license_plate)) };
+  }
+  async function addFound() {
+    const f = S.found, o = f && f.pick != null ? f.opts[f.pick] : null;
+    if (!o || S.busy) return;
+    const need = foundNeeds(o);
+    const batch = String(f.batch || '').trim(), lp = String(f.lp || '').trim();
+    if (need.batch && !batch) { say('err', 'Enter the batch number on the item.'); sound.err(); render(); return; }
+    if (need.lp && !lp) { say('err', 'Scan or type the licence plate.'); sound.err(); render(); return; }
+    const job = S.job;
+    S.busy = true; say(null); render();
+    try {
+      // Same body Canary7's own count screen sends (CycleCountJobExecutionComponent.createInventory).
+      const made = await apiPost('cycle-count/cc-plan/create-inventory', {
+        location_id: job.loc.id, item_id: o.item.id, item_unit_of_measure_id: o.uom.id,
+        batch_no: need.batch ? batch : null, batch_expiry: null, license_plate_no: need.lp ? lp : null,
+        inventory_status: 'available', job_instruction_id: job.jiId
+      }, { expand: 'batch' });
+      const newId = made && Number(made.id);
+      // Never trust a write's answer: read the bin's records in that UOM back and find it.
+      const rows = await apiGet('configuration/item/check-cc-inventory', { location_id: job.loc.id, plan_id: job.planId, uom_id: o.uom.id });
+      const rec = (Array.isArray(rows) ? rows : []).find(r => Number(r.inventory_id) === newId) ||
+        (Array.isArray(rows) ? rows : []).find(r => Number(r.item_id) === Number(o.item.id) && !Number(r.Counted) && !S.entries[r.inventory_id] &&
+          (!need.batch || String(r.batch_number || '') === batch));
+      if (S.job !== job) return;
+      if (!rec) throw new Error('Canary7 did not add it to this bin. Put it to one side and tell a Receiver.');
+      rec.found = true;
+      if (!rec.item_description) rec.item_description = o.item.description;
+      S.recs.push(rec);
+      S.refs.push({ ref: f.scan, itemId: o.item.id, iuomId: o.uom.id });
+      S.entries[rec.inventory_id] = { counts: [], state: 'todo', value: null };
+      S.queue = [rec.inventory_id]; S.keypad = ''; S.found = null; S.screen = 'qty';
+      audit('found_added', { location: job.loc.location_code, plan_id: job.planId, job_id: job.jobId, item_id: o.item.id, iuom_id: o.uom.id, inventory_id: rec.inventory_id, scan: f.scan });
+      sound.ok();
+    } catch (e) {
+      say('err', e.message); sound.err();
+    } finally { S.busy = false; render(); }
   }
 
   function keypadPress(k) {
@@ -1173,7 +1275,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     return c && R.me && Number(c.user_id) !== Number(R.me.id) ? c : null;
   }
   function escalationItems(recs) {
-    return recs.map(r => ({ inventory_id: r.inventory_id, item_id: r.item_id, item_code: r.item_code, uom: r.unit_of_measure_name, factor: r.factor,
+    return recs.map(r => ({ inventory_id: r.inventory_id, item_id: r.item_id, item_code: r.item_code, item_unit_of_measure_id: r.item_unit_of_measure_id, uom: r.unit_of_measure_name, factor: r.factor, found: !!r.found,
       stock: stockUnits(r), counts: S.entries[r.inventory_id].counts.slice() }));
   }
   async function raiseEscalation(recs, cap) {
@@ -1277,7 +1379,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       return {
         body: '<div class="mcc-wrap">' + m + '<div class="mcc-loccard"><div class="mcc-eyebrow">Go to</div><div class="mcc-loccode">' + code + '</div>' +
           '<div class="mcc-hint">' + esc(profileName(S.job.profileId)) + (S.job.escalation ? ' · recount' : '') + '</div>' + stepper(1) + '</div>' +
-          '<input class="mcc-scan" id="mcc-scan" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Scan the bin" aria-label="Scan the bin or type its check digit"></div>',
+          '<input class="mcc-scan" id="mcc-scan" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Scan the check digit" aria-label="Scan or type the check digit of this bin"></div>',
         dock: '<button class="mcc-btn ghost" data-act="leave">Leave bin</button>'
       };
     }
@@ -1289,6 +1391,23 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
           '<div class="mcc-row" style="justify-content:center">' + (done ? '<span class="mcc-pill ok">' + done + ' counted</span>' : '<span class="mcc-hint">Scan each item in the bin.</span>') + '</div></div>',
         dock: '<button class="mcc-btn ghost" data-act="leave"' + (S.busy ? ' disabled' : '') + '>Leave bin</button>' +
           '<button class="mcc-btn primary" data-act="nothing"' + (S.busy || !S.job ? ' disabled' : '') + '>Nothing else here</button>'
+      };
+    }
+    if (S.screen === 'found') {
+      const f = S.found;
+      if (!f) { S.screen = 'scan'; return countView(); }
+      const o = f.pick != null ? f.opts[f.pick] : null, need = foundNeeds(o);
+      let h = '<div class="mcc-wrap">' + m + '<div class="mcc-loccard"><div class="mcc-loccode">' + code + '</div>' + stepper(2) + '</div>' +
+        '<div class="mcc-callout info">' + esc(f.scan) + ' is not on record in this bin. Add it, then count it.</div>';
+      if (f.opts.length > 1) h += '<div class="mcc-eyebrow">Which one is it?</div>' + f.opts.map((x, i) => '<button class="mcc-pcard opt" data-act="found-pick" data-id="' + i + '" aria-pressed="' + (f.pick === i) + '">' + esc(optionText(x)) + '</button>').join('');
+      else h += '<div class="mcc-qtyhead"><b>' + esc(o.item.item_code) + '</b><span class="mcc-muted">' + esc(optionText(o).split(' · ').slice(-1)[0]) + ' · ' + esc((o.item.company && o.item.company.company_code) || '') + '</span></div>' +
+        (o.item.description ? '<div class="mcc-hint" style="text-align:center">' + esc(o.item.description) + '</div>' : '');
+      if (need.batch) h += '<label><span class="mcc-flabel">Batch number</span><input class="mcc-inp" id="mcc-batch" autocomplete="off" autocapitalize="characters" spellcheck="false" value="' + esc(f.batch) + '"></label>';
+      if (need.lp) h += '<label><span class="mcc-flabel">Licence plate</span><input class="mcc-inp" id="mcc-lp" autocomplete="off" autocapitalize="characters" spellcheck="false" value="' + esc(f.lp) + '"></label>';
+      return {
+        body: h + '</div>',
+        dock: '<button class="mcc-btn ghost" data-act="found-back"' + (S.busy ? ' disabled' : '') + '>Back</button>' +
+          '<button class="mcc-btn primary" data-act="found-add"' + (S.busy || !o ? ' disabled' : '') + '>Add to bin</button>'
       };
     }
     if (S.screen === 'qty') {
@@ -2025,6 +2144,9 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'leave-yes': leaveBin(true); return;
       case 'nothing': nothingElse(); return;
       case 'key': keypadPress(t.dataset.k); return;
+      case 'found-pick': if (S.found) { S.found.pick = Number(id); render(); } return;
+      case 'found-add': addFound(); return;
+      case 'found-back': S.found = null; S.screen = 'scan'; say(null); render(); return;
       case 'qty-back': S.queue = []; S.keypad = ''; S.screen = 'scan'; say(null); render(); return;
       case 'next': nextBin(); return;
       case 'home': resetBin(); S.screen = 'home'; say(null); loadQueue().then(render); render(); return;
@@ -2086,6 +2208,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       if (e.key.length === 1) e.preventDefault();
       return;
     }
+    if (t && (t.id === 'mcc-batch' || t.id === 'mcc-lp') && e.key === 'Enter') { e.preventDefault(); if (t.id === 'mcc-batch' && document.getElementById('mcc-lp')) document.getElementById('mcc-lp').focus(); else addFound(); return; }
     if (t && t.id === 'mcc-rename' && e.key === 'Enter') { e.preventDefault(); onClick({ target: document.querySelector('[data-act="rename-yes"]') }); }
   }
   /** Re-render while keeping the caret in the field being typed in. */
@@ -2098,6 +2221,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   }
   function onInput(e) {
     const t = e.target, act = t.dataset && t.dataset.act, s = curStep(), b = t.dataset && t.dataset.id && s ? s.blocks.find(x => x.id === t.dataset.id) : null;
+    if (t.id === 'mcc-batch' && S.found) { S.found.batch = t.value; return; }
+    if (t.id === 'mcc-lp' && S.found) { S.found.lp = t.value; return; }
     if (t.id === 'mcc-userq') { S.userQ = t.value; const l = document.getElementById('mcc-userlist'); if (l) l.innerHTML = userListHtml(userFilter(R.users, S.userQ)); return; }
     if (t.id === 'mcc-clientq') { S.clientQ = t.value; keepFocus(() => {}); const el = document.getElementById('mcc-clientq'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } return; }
     if (act === 's-name' && s) { s.name = t.value.slice(0, 60); keepFocus(touch); return; }
@@ -2119,6 +2244,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   function focusTarget() {
     if (S.sheet || _menu || S.tab !== 'count' || !S.job) return null;
     if (S.screen === 'qty') return document.getElementById('mcc-qty');
+    if (S.screen === 'found') return document.getElementById('mcc-batch') || document.getElementById('mcc-lp');
     if (['locate', 'scan', 'done'].includes(S.screen)) return document.getElementById('mcc-scan');
     return null;
   }
@@ -2197,8 +2323,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   window.__malpaCycleCount = {
     VERSION, S, R, T7, Guard, open, closeUI, render, enterTab,
     natCmp, rowsFrom, FIELDS, newBlock, complete, evalBlock, bracketState, compile, sqlCmp, c7Rule, jobTypeFor, profileFor, runPreview, chunk,
-    countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
-    handleScan, keypadPress, confirmCount, nothingElse, finishBin, startProfile, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder
+    countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
+    handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder
   };
 
   let _tries = 0;

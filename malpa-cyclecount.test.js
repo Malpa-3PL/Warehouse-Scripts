@@ -327,7 +327,17 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   eq('item code matches every UOM record of the item', T.matchScan('mc210', recs, []).map(r => r.inventory_id), [2249789, 9]);
   eq('a carton barcode picks the carton record', T.matchScan('9300000000017', recs, [{ ref: '9300000000017', itemId: 25338, iuomId: 26000 }]).map(r => r.inventory_id), [9]);
   eq('unknown scan matches nothing', T.matchScan('NOPE', recs, []), []);
-  ok('bin by check digit or code', T.locMatches(JI.fromLocation, '435') && T.locMatches(JI.fromLocation, 'a0-b07-s32') && !T.locMatches(JI.fromLocation, '436'));
+  ok('bin opens on its check digit only', T.locMatches(JI.fromLocation, '435') && !T.locMatches(JI.fromLocation, 'a0-b07-s32') && !T.locMatches(JI.fromLocation, '436'));
+  ok('a bin with no check digit set falls back to its code', T.locMatches({ location_code: 'X1-B01-S11', check_digit: '' }, 'x1-b01-s11'));
+  ok('the location label is recognised (to say "scan the check digit")', T.isLocLabel(JI.fromLocation, 'a0-b07-s32') && !T.isLocLabel(JI.fromLocation, '435'));
+  eq('a carton barcode when the bin only has an each record matches nothing (it is a new record)', T.matchScan('9300000000017', [CC_ROW], [{ ref: '9300000000017', itemId: 25338, iuomId: 26000 }]), []);
+  const WBT = { id: 33, item_code: 'WBT-001', description: 'Waterbottle 1L', enable_batch: null, company: { company_code: 'MA-TRL' },
+    itemUnitOfMeasures: [{ id: 39, factor: 1, unitOfMeasure: { name: 'Each' } }, { id: 13528, factor: 6, unitOfMeasure: { name: 'Carton' } }] };
+  eq('item code -> every UOM is offered', T.foundOptions([WBT], []).map(o => o.uom.id), [39, 13528]);
+  eq('barcode -> only its UOM (get-all-items-cc sets item_unit_of_measure_id)', T.foundOptions([Object.assign({}, WBT, { item_unit_of_measure_id: 13528 })], []).map(o => o.uom.id), [13528]);
+  eq('a UOM the bin already holds is not offered again', T.foundOptions([WBT], [{ item_id: 33, item_unit_of_measure_id: 39 }]).map(o => o.uom.id), [13528]);
+  eq('a batch item is always offered (a new batch is a new record)', T.foundOptions([Object.assign({}, WBT, { enable_batch: 1 })], [{ item_id: 33, item_unit_of_measure_id: 39 }]).length, 2);
+  eq('option text names client, item and UOM', T.optionText(T.foundOptions([WBT], [])[1]), 'MA-TRL · WBT-001 · Carton of 6');
   ok('Receiver = role 11', T.isReceiver({ roles: [{ id: 11 }] }) && !T.isReceiver({ roles: [{ id: 15 }] }));
 
   console.log('\nadjustment guard: what it watches');
@@ -356,6 +366,12 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
     if (u.includes('check-cc-inventory')) { const uom = Number(/uom_id=(\d+)/.exec(u)[1]); return reply(200, NET.recs.filter(r => r.item_unit_of_measure_id === uom)); }
     if (u.includes('r=configuration/item&')) return reply(200, [{ id: 25338, item_code: 'MC210', itemUnitOfMeasures: [{ id: 25443, itemUnitOfMeasureReference: [{ reference: '93123' }] }] }]);
     if (u.includes('create-cc-record')) return reply(200, { id: 3651406 });
+    if (u.includes('get-all-items-cc')) { const code = decodeURIComponent(/item_code=([^&]*)/.exec(u)[1]); return reply(200, (NET.items || {})[code] || []); }
+    if (u.includes('cc-plan/create-inventory')) {
+      const id = 9001; NET.recs.push({ inventory_id: id, inventory_status: 'available', on_hand_quantity: 0, item_id: body.item_id, item_code: 'WBT-001', item_unit_of_measure_id: body.item_unit_of_measure_id,
+        unit_of_measure_name: 'Carton', factor: 6, allow_partial_units: 0, company_id: 46, company_code: 'MA-TRL', batch_number: body.batch_no, Counted: 0 });
+      return reply(200, { id, location_id: body.location_id, item_id: body.item_id, on_hand_quantity: 0 });
+    }
     if (u.includes('complete-location-count')) return reply(200, { id: 3651406, status_id: 3 });
     if (u.includes('r=cycle-count/cc-plan-count&')) return reply(200, NET.countsList);
     if (u.includes('cc-plan-count/recount')) return reply(200, { status: 200 });
@@ -390,7 +406,9 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   await T.startProfile(12); await flush(12);
   eq('job opened at the bin, items not shown', [T.S.screen, /A0-B07-S32/.test(body()), /MC210/.test(body())], ['locate', true, false]);
   T.handleScan('A1-B01-S11');
-  ok('wrong bin refused', T.S.screen === 'locate' && /That is not A0-B07-S32/.test(T.S.msg.text));
+  ok('wrong bin refused', T.S.screen === 'locate' && /not the check digit for A0-B07-S32/.test(T.S.msg.text));
+  T.handleScan('A0-B07-S32');
+  ok('the location label is refused: scan the check digit', T.S.screen === 'locate' && /Scan the check digit on A0-B07-S32/.test(T.S.msg.text));
   T.handleScan('435');
   eq('check digit accepted', T.S.screen, 'scan');
   T.handleScan('93123');
@@ -441,6 +459,57 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   ok('no recount, no assign', !called('recount') && !called('assign-job'));
   ok('escalation raised then parked for reconciling', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.outcome === 'reconcile'));
   ok('done note says a Receiver reconciles', /Receiver to reconcile/.test(T.S.lastBin.note));
+
+  console.log('\nflow: an item not on record in the bin is added and counted');
+  const WBT_C = { id: 33, item_code: 'WBT-001', description: 'Waterbottle 1L', enable_batch: null, company: { company_code: 'MA-TRL' }, item_unit_of_measure_id: 13528,
+    itemUnitOfMeasures: [{ id: 13528, factor: 6, unitOfMeasure: { name: 'Carton' } }] };
+  reset({ items: { yenahyenah: [WBT_C] }, countsList: [{ id: 901, location_id: 77884, inventory_id: 9001, status_id: 2 }] });
+  T.R.state = null; T.S.screen = 'home'; T.S.job = null;
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('yenahyenah'); await flush();
+  eq('looked up across Canary7 -> Add to bin screen, one choice', [T.S.screen, T.S.found && T.S.found.opts.length, T.S.found && T.S.found.pick], ['found', 1, 0]);
+  ok('the screen says it is not on record here and offers Add to bin', /not on record in this bin/.test(body()) && /data-act="found-add"/.test(sandbox.document.getElementById('mcc-dock').innerHTML));
+  ok('nothing written yet', !called('create-inventory'));
+  await T.addFound(); await flush();
+  const mk = fetchCalls.find(c => c.u.includes('cc-plan/create-inventory'));
+  eq('create-inventory sent as Canary7 sends it', mk && [mk.m, /expand=batch/.test(mk.u), mk.body.location_id, mk.body.item_id, mk.body.item_unit_of_measure_id, mk.body.inventory_status, mk.body.job_instruction_id, mk.body.batch_no],
+    ['POST', true, 77884, 33, 13528, 'available', 3651406, null]);
+  ok('read back through check-cc-inventory in that UOM', fetchCalls.some(c => c.u.includes('check-cc-inventory') && c.u.includes('uom_id=13528')));
+  eq('straight to the count screen for the new record', [T.S.screen, T.S.queue], ['qty', [9001]]);
+  T.keypadPress('2'); await T.confirmCount();
+  eq('0 on record, 2 counted: count again', [cc(), T.S.msg && T.S.msg.text], [[], 'Count it again.']);
+  T.keypadPress('2'); await T.confirmCount(); await flush();
+  const sentNew = fetchCalls.filter(c => c.u.includes('create-cc-record')).pop();
+  eq('second count agrees: 2 cartons sent against the new record', sentNew && [sentNew.body.count, sentNew.body.inventory_id, sentNew.body.item_id], [2, 9001, 33]);
+  T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush(12);
+  const escNew = gmCalls.filter(c => /\/cyclecount\/escalations\?/.test(c.url) && c.method === 'POST').pop();
+  const it = escNew && escNew.body.items.find(x => x.inventory_id === 9001);
+  eq('it goes to the captain, marked as added, with its UOM', it && [it.found, it.item_unit_of_measure_id, it.stock, it.counts], [true, 13528, 0, [2, 2]]);
+  ok('found_added audited', gmCalls.some(c => c.url.includes('/audit') && c.body.kind === 'found_added' && c.body.inventory_id === 9001));
+
+  console.log('\nflow: the captain recount reads the added record back');
+  reset();
+  await T.openJob(JI, 12, { id: 55, job_id: 2213643, items: [{ inventory_id: 9001, item_unit_of_measure_id: 13528 }] }); await flush(12);
+  ok('check-cc-inventory asked for the recount item UOM too', fetchCalls.some(c => c.u.includes('check-cc-inventory') && c.u.includes('uom_id=13528')));
+
+  console.log('\nflow: a batch item needs its batch number');
+  reset({ items: { 'BAT-1': [{ id: 77, item_code: 'BAT-1', enable_batch: 1, company: { company_code: 'MA-TRL' }, itemUnitOfMeasures: [{ id: 700, factor: 1, unitOfMeasure: { name: 'Each' } }] }] } });
+  T.S.screen = 'home'; T.S.job = null;
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('BAT-1'); await flush();
+  ok('batch field shown', /id="mcc-batch"/.test(body()));
+  await T.addFound(); await flush();
+  eq('no batch typed: refused, nothing written', [/batch number/.test(T.S.msg.text), called('create-inventory')], [true, false]);
+  T.S.found.batch = 'L2026-12'; await T.addFound(); await flush();
+  eq('with a batch: sent with batch_no', (fetchCalls.find(c => c.u.includes('cc-plan/create-inventory')) || { body: {} }).body.batch_no, 'L2026-12');
+
+  console.log('\nflow: a code Canary7 does not know');
+  reset({ items: {} });
+  T.S.screen = 'home'; T.S.job = null;
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('ZZZ-NOPE'); await flush();
+  eq('told it is not an item; stays on the scan screen', [T.S.screen, /is not an item in Canary7/.test(T.S.msg.text)], ['scan', true]);
 
   console.log('\nflow: no jobs');
   reset({ next: null });
