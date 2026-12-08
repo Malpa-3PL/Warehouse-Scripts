@@ -373,7 +373,14 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
       return reply(200, { id, location_id: body.location_id, item_id: body.item_id, on_hand_quantity: 0 });
     }
     if (u.includes('complete-location-count')) return reply(200, { id: 3651406, status_id: 3 });
+    if (u.includes('cc-plan-count/reconcile') || u.includes('cc-plan-count/no-adjustment')) { NET.countsList = NET.countsList.filter(c => c.id !== body.id); return reply(200, { status: 200 }); }
+    if (u.includes('cc-plan-count/delete-count')) { const id = Number(/cc_plan_count_id=(\d+)/.exec(u)[1]); NET.countsList = NET.countsList.filter(c => c.id !== id); return reply(200, { status: 200 }); }
     if (u.includes('r=cycle-count/cc-plan-count&')) return reply(200, NET.countsList);
+    if (u.includes('r=cycle-count/cc-plan&')) return reply(200, NET.plansList || []);
+    if (u.includes('cc-plan/view')) return NET.planView ? reply(200, NET.planView) : reply(404, { message: 'no plan' });
+    if (u.includes('cc-plan/confirm-plan')) return reply(200, { id: 1, leading_status_id: 4 });
+    if (u.includes('configuration/adjustment-type')) return reply(200, [{ id: 8, name: 'Adjustment', adjustment_class: 1, status: 1 }]);
+    if (u.includes('configuration/reason')) return reply(200, [{ id: 26, reason_code: 'Cycle Count', reason_class_id: 1, status: 1 }, { id: 13, reason_code: 'Client Directed', reason_class_id: 3, status: 1 }]);
     if (u.includes('cc-plan-count/recount')) return reply(200, { status: 200 });
     if (u.includes('job/job/assign-job')) return reply(200, {});
     if (u.includes('job/job/unassign-job')) return reply(200, {});
@@ -385,8 +392,9 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
     gmCalls.push({ url: o.url, body, method: o.method });
     const send = (status, data) => setImmediate(() => o.onload({ status, responseText: JSON.stringify(data) }));
     if (o.url.includes('/cyclecount/state')) return send(200, { ok: true, me: { id: 7 }, receiver: false, captain: NET.captain, clients: NET.clients, recipes: [] });
-    if (o.url.includes('/cyclecount/queue')) return send(200, { ok: true, rows: [] });
+    if (o.url.includes('/cyclecount/queue')) return send(200, { ok: true, rows: NET.queue || [] });
     if (o.url.includes('/cyclecount/escalations/resolve')) return send(200, { ok: true, status: 'closed' });
+    if (o.url.includes('/cyclecount/escalations') && o.method === 'GET') return send(200, { ok: true, rows: NET.escs || [] });
     if (o.url.includes('/cyclecount/escalations')) return send(200, { ok: true, id: 55 });
     if (o.url.includes('/cyclecount/inventory-company')) return NET.coFail ? undefined : send(200, { ok: true, company_id: 46, company_code: 'MA-TRL' });
     if (o.url.includes('/cyclecount/audit')) return send(200, { ok: true });
@@ -421,7 +429,34 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   ok('a second scan of a counted item says so', T.S.screen === 'scan');
   await T.nothingElse(); await flush();
   ok('location completed', called('complete-location-count'));
-  eq('done screen', [T.S.screen, T.S.lastBin.note], ['done', 'Every count matched.']);
+  eq('no Done screen: straight on to the next bin in the profile', [T.S.screen, fetchCalls.filter(c => c.u.includes('get-next-job-instruction')).length], ['locate', 2]);
+  ok('the bin just finished is shown above the next one', T.S.lastBin.note === 'Every count matched.' && /A0-B07-S32<\/b> done · Every count matched\./.test(body()));
+  T.handleScan('435');
+  ok('and cleared once the new bin\'s check digit is scanned', T.S.screen === 'scan' && T.S.lastBin === null && !/ done · /.test(body()));
+
+  console.log('\nflow: the last bin in the profile goes back to the profiles');
+  reset({ next: [JI] });
+  T.S.screen = 'home'; T.S.job = null;
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
+  NET.next = null;
+  await T.nothingElse(); await flush(12);
+  eq('profiles, with the result and "no counts waiting"', [T.S.screen, T.S.msg && T.S.msg.text, /A0-B07-S32<\/b> done/.test(body())], ['home', 'No counts waiting in Forklift.', true]);
+
+  console.log('\nflow: the captain goes on to the next recount');
+  const ESC = { id: 56, job_id: 2213643, profile_id: 12, location_code: 'A0-B07-S32', items: [] };
+  reset({ queue: [ESC] });
+  T.R.queue = [ESC]; T.S.screen = 'home'; T.S.job = null;
+  await T.startEscalation(56); await flush(12);
+  eq('recount opened by its job', [T.S.screen, !!T.S.job.escalation, fetchCalls.some(c => c.u.includes('get-next-job-instruction') && c.u.includes('job_id=2213643'))], ['locate', true, true]);
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush(12);
+  ok('recount resolved as matched', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.outcome === 'matched'));
+  eq('next recount opened straight away', [T.S.screen, !!(T.S.job && T.S.job.escalation)], ['locate', true]);
+  NET.queue = [];
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush(12);
+  eq('no recounts left: back to the profiles', [T.S.screen, T.S.msg && T.S.msg.text], ['home', 'No more recounts for you.']);
 
   console.log('\nflow: counts that differ go to the captain');
   reset({ countsList: [{ id: 777, location_id: 77884, inventory_id: 2249789, status_id: 2 }, { id: 778, location_id: 99, inventory_id: 2249789, status_id: 2 }] });
@@ -526,6 +561,77 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   const key = (k) => (root._listeners.keydown || []).forEach(f => f({ key: k, target: qty, preventDefault() {}, stopPropagation() {} }));
   '9312345'.split('').forEach(key); key('Enter'); await flush();
   eq('burst rejected, nothing sent', [cc(), T.S.keypad, /That was a scan/.test(T.S.msg.text)], [[], '', true]);
+
+  const layer = () => sandbox.document.getElementById('mcc-layer').innerHTML;
+  console.log('\nplans: what is waiting, item by item, and who stands behind it');
+  const CNT = (id, item, onhand, counted) => { const q = item === 'QCO'; return { id, plan_id: 3664, location_id: 78526, item_id: q ? 26484 : 33, inventory_id: q ? 3215314 : 3424048, item_unit_of_measure_id: q ? 26593 : 39, status_id: 2,
+    counted_quantity: counted, on_hand_quantity_at_count: onhand, difference_at_count: onhand - counted, location: { location_code: 'A14-B11-S101' }, plan: { plan_no: 'CC3664', name: 'user_initiated_job_1' },
+    item: { item_code: q ? 'QCO-Q-CARAMELPOLKA' : 'WBT-001' }, company: { id: q ? 84 : 46, company_code: q ? 'Ecoy' : 'MA-TRL', adjustment_reason_class: q ? 1 : 0 },
+    inventory: { inventory_status: 'available', batch_id: null, license_plate_no: null }, itemUnitOfMeasure: { factor: 1, allow_partial_units: 0, unitOfMeasure: { name: 'Each' } }, countedUser: { name: 'Sam' } }; };
+  reset({ countsList: [CNT(19687, 'QCO', 43, 1), CNT(19698, 'WBT', 0, 70)], planView: { id: 3664, plan_no: 'CC3664', leading_status_id: 3 },
+    escs: [{ id: 60, status: 'reconcile', plan_id: 3664, location_id: 78526, location_code: 'A14-B11-S101', captain_user_id: 9, captain_name: 'Jo', resolved_by_user_id: 9, items: [], created_at: 2 },
+      { id: 61, status: 'open', plan_id: 3700, location_id: 1, location_code: 'A0-B01-S11', captain_user_id: 9, captain_name: 'Jo', by_name: 'Alex', items: [{ item_code: 'MC210' }], created_at: 3 }] });
+  T.S.sheet = null; T.S.job = null; T.R.receiver = true;
+  await T.loadPlans(); await flush(12);
+  eq('both items waiting in the one bin are counted', [T.readyCount(), T.S.ready.length], [2, 1]);
+  T.S.tab = 'plans'; T.render();
+  ok('the panel and the tab both say 2', /2 items/.test(body()) && /<span class="n">2<\/span>/.test(sandbox.document.getElementById('mcc-tabs').innerHTML));
+  ok('the captain\'s recount is marked', /Confirmed by Jo/.test(body()));
+  ok('a recount still with the captain is listed', /With the captain/.test(body()) && /A0-B01-S11/.test(body()) && /Recount pending/.test(body()));
+
+  console.log('\nreconcile: change the amount, no adjustment, type, reason, comment');
+  await T.openReconcile('3664:78526'); await flush(12);
+  let sh = T.S.sheet;
+  eq('the change offered is counted minus system', [sh.rows[19687].amount, sh.rows[19698].amount], ['-42', '70']);
+  ok('Adjust / No adjustment / Delete for each item', (layer().match(/data-act="rc-mode"/g) || []).length === 6);
+  eq('type and reason default to Adjustment and Cycle Count', [sh.typeId, sh.reasonId], [8, 26]);
+  ok('Ecoy must give a reason', /Reason<\/span>/.test(layer()) && !/Reason \(optional\)/.test(layer()));
+  sh.reasonId = null; await T.doReconcile();
+  ok('no reason, nothing sent', /Choose a reason/.test(sh.error) && !called('cc-plan-count/reconcile'));
+  sh.reasonId = 26; sh.rows[19687].mode = 'none'; sh.rows[19698].amount = '60';
+  await T.doReconcile(); await flush(12);
+  const rcb = fetchCalls.find(c => c.u.includes('cc-plan-count/reconcile'));
+  eq('the change is sent the way Canary7 sends it', [rcb.body.id, rcb.body.new_on_hand_quantity, rcb.body.adjustment_type_id, rcb.body.reason_id, rcb.body.inventory_status, rcb.body.batch_no, rcb.body.comment],
+    [19698, 60, 8, 26, 'available', null, 'Malpa Cycle Count']);
+  const na = fetchCalls.find(c => c.u.includes('no-adjustment'));
+  eq('No adjustment sends 0 for that count', [na.body.id, na.body.new_on_hand_quantity], [19687, 0]);
+  ok('the escalation closes as reconciled', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.id === 60 && c.body.outcome === 'reconciled'));
+  ok('nothing left in the plan: it is confirmed by itself', called('cc-plan/view') && called('cc-plan/confirm-plan') && T.S.sheet === null);
+
+  reset({ countsList: [CNT(19687, 'QCO', 43, 1)], escs: [] });
+  await T.loadPlans(); await flush(12); await T.openReconcile('3664:78526'); await flush(12);
+  T.S.sheet.rows[19687].mode = 'delete'; T.render();
+  ok('Delete says what it does and the button says so', /off the plan\. Stock is not changed/.test(layer()) && /Apply and delete/.test(layer()));
+  await T.doReconcile(); await flush(12);
+  const del = fetchCalls.find(c => c.u.includes('delete-count'));
+  eq('Delete sends that count with DELETE', [del && del.m, del && /cc_plan_count_id=19687/.test(del.u)], ['DELETE', true]);
+  ok('a plan that is not finished is not confirmed', !called('cc-plan/confirm-plan'));
+
+  reset({ countsList: [CNT(19698, 'WBT', 0, 70)], escs: [] });
+  await T.loadPlans(); await flush(12); await T.openReconcile('3664:78526'); await flush(12);
+  ok('MA-TRL needs no reason', /Reason \(optional\)/.test(layer()));
+  T.S.sheet.rows[19698].amount = '-5'; await T.doReconcile();
+  ok('below 0 refused before anything is sent', /less than 0/.test(T.S.sheet.error) && !called('cc-plan-count/reconcile'));
+  T.S.sheet.rows[19698].amount = '2.5'; await T.doReconcile();
+  ok('part units refused for a whole-unit UOM', /whole Each/.test(T.S.sheet.error));
+  T.S.sheet = null; T.R.receiver = false; T.S.tab = 'count';
+
+  console.log('\na bin that matches finishes its plan');
+  reset({ planView: { id: 4135, plan_no: 'CC4135', leading_status_id: 3 } });
+  T.S.screen = 'home'; T.S.job = null;
+  await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush(12);
+  ok('plan confirmed by itself and the note says so', called('cc-plan/confirm-plan') && /CC4135 is finished/.test(T.S.lastBin.note));
+  await T.leaveBin(true); await flush();
+
+  console.log('\nthe signed-in user is read again when the session changes');
+  const meCalls = () => fetchCalls.filter(c => c.u.includes('configuration/user/me')).length;
+  reset(); await T.loadMe();
+  eq('kept while the session is the same', meCalls(), 0);
+  sandbox.localStorage.setItem('access_token', 'ey' + 'y'.repeat(40) + '.abc.def');
+  await T.loadMe();
+  eq('read again after someone else signs in', meCalls(), 1);
 
   console.log('\nguard: a fully counted client');
   const XHR = sandbox.XMLHttpRequest;

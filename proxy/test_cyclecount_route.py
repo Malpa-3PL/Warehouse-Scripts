@@ -47,6 +47,16 @@ def test_state_needs_a_session(app):
     assert c.get("/cyclecount/state", headers=H(TOKEN_R)).get_json()["receiver"] is True
 
 
+def test_refusal_names_the_user_and_rechecks_a_cached_session(app, monkeypatch):
+    c = app.test_client()
+    r = c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_P))
+    body = r.get_json()
+    assert r.status_code == 403 and "Alex" in body["error"] and body["role_ids"] == [15] and body["user_id"] == 8
+    # Alex is made a Receiver in Canary7: the cached answer is not trusted for a refusal.
+    monkeypatch.setitem(USERS, TOKEN_P, dict(USERS[TOKEN_P], roles=[{"id": 15}, {"id": 11}]))
+    assert c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_P)).status_code == 200
+
+
 def test_captain_is_receiver_only_and_logged(app):
     c = app.test_client()
     assert c.post("/cyclecount/captain", json={"user_id": 8, "name": "Alex"}, headers=H(TOKEN_P)).status_code == 403
