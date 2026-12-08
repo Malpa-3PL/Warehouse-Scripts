@@ -111,8 +111,9 @@ Set these in `/etc/canary7-proxy/proxy.env`. If one is missing, only its own rou
 | `CYCLECOUNT_DB` | default `/opt/canary7-proxy/data/cyclecount.sqlite`, created on first use |
 | `CYCLECOUNT_RECEIVER_ROLE_ID` | `11` |
 
-The three cards are **not saved in Metabase yet**. Save them to database 3 in collection 83
-("Tamper Monkey"), with Number template tags. The universe card returns about 15,700 rows for
+The three cards were saved on 9 Dec 2026 to database 3, collection 69 ("Claude Questions", where the
+suspense cards the proxy already reads live), with Number template tags: **1190** universe, **1191**
+client lookup, **1192** short-picks. Those ids are set in `proxy.env` on the VM. The universe card returns about 15,700 rows for
 warehouse 10. That is over Metabase's silent 2,000-row cap, so the proxy reads it through the export
 endpoint, never `/query`.
 
@@ -133,13 +134,13 @@ Canary7:
 - **Reconcile** from Plans > Ready to reconcile: body taken from Canary7's bundle (adjustment type
   11, reason 7).
 - **Close plan** for a short-pick count with no job (`cycle-count/cc-plan/close`).
-- **Hand-off to the captain**: `assign-job` is confirmed from Malpa Replen, but the captain picking
-  the job up with `get-next-job-instruction&job_id=` has not been run.
+- **Hand-off to the captain**: `assign-job` with this job is not yet run. (The captain picking the job
+  up with `get-next-job-instruction&job_id=` is confirmed: it returns exactly that job.)
 - **Plans list order**: `sort=-id` on `cycle-count/cc-plan` is assumed to bind.
 
-- **Adding an item not on record** (`cycle-count/cc-plan/create-inventory`): the request body is the
-  one Canary7's own count screen sends, and the new record is read back before it is counted, but it
-  has not been run on live data. Status is always `available`.
+Confirmed on live data on 9 Dec 2026 (MA-TRL bin A0-B07-S32, plan CC4135, stock unchanged): adding an
+item not on record (`create-inventory` -> a 0 record, read back, counted, completed, plan confirmed and
+closed). The added record stays in the bin at 0 on hand afterwards, as any emptied record does.
 
 ## Tests
 

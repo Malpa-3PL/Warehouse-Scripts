@@ -91,13 +91,19 @@
  *              Sent with adjustment_type 11 / reason 7, as the cycle-count templates carry.
  *              Success = the count reads status 3 afterwards; anything else says "do it in Canary7".
  *  CLOSE PLAN  GET cycle-count/cc-plan/close&id=  (Plans > Short-pick counts, Receivers only)
- *  NEW RECORD  POST cycle-count/cc-plan/create-inventory&expand=batch {location_id, item_id,
+ *  NEW RECORD  CONFIRMED 9 Dec 2026 (MA-TRL A0-B07-S32, plan CC4135, stock unchanged):
+ *              POST cycle-count/cc-plan/create-inventory&expand=batch {location_id, item_id,
  *              item_unit_of_measure_id, batch_no, batch_expiry, license_plate_no, inventory_status,
  *              job_instruction_id} -> the new inventory record (on hand 0). Exactly what Canary7's
  *              screen sends for an item not on record in the bin (createInventory); the count then
  *              goes against it with create-cc-record and the plan's confirm books the stock in.
  *              Status is always 'available'; batch_no when the item has enable_batch; licence plate
  *              when the bin has enable_license_plate. Read back via check-cc-inventory in that UOM.
+ *              Returned {id, on_hand_quantity:0, ...}; check-cc-inventory and inventory/inventory
+ *              both list the new record (so a recount sees it). Count 0 -> cc_plan_count status 3;
+ *              the record stays in the bin at 0 after the plan closes.
+ *  BY JOB      get-next-job-instruction&profile_id=&job_id= returns exactly that job and assigns
+ *              it (confirmed 9 Dec 2026) - how the captain picks up a recount.
  *
  * ADJUSTMENT GUARD - XMLHttpRequest.prototype (still reachable from the sandbox; window.fetch is
  * not). Watched: POST inventory/inventory/adjust and multi-adjust (except adjustment_type 7,
