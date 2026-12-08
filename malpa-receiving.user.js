@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Receiving
 // @namespace    https://malpa.canary7.com
-// @version      2.7.0
+// @version      2.7.1
 // @description  Fast single-screen receiving for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-receiving.user.js
@@ -36,6 +36,11 @@
   const LIST_MAX_PAGES      = 10;
   const OPEN_RCPT_TTL_MS    = 60 * 1000;   // re-ask after a minute: receipts close
   const RCPT_STATUS_LABEL   = { 101: 'Check-in pending', 103: 'Putaway pending' };
+  // 2.7.1: returns (receipt_type_id 2 - a return is a receipt row of type 2,
+  // there is no separate returns table) are left OUT of the open-receipt
+  // picker. Filtered here rather than upstream: no type filter on
+  // receipt-header has been measured. A return can still be scanned or typed.
+  const RETURN_RECEIPT_TYPE_ID = 2;
 
   // Receipt history paging (receiving/receipt-container).
   const LOG_PAGE_SIZE = 200;
@@ -1069,10 +1074,12 @@
       .then((list) => {
         entry.rows = list
           // Belt and braces: never offer another company's or a closed receipt.
+          // And no returns (2.7.1) - see RETURN_RECEIPT_TYPE_ID.
           .filter(r => r && r.receipt_num && String(r.company_id) === String(companyId) &&
-                       Number(r.leading_status) !== 104)
+                       Number(r.leading_status) !== 104 &&
+                       Number(r.receipt_type_id) !== RETURN_RECEIPT_TYPE_ID)
           .map(r => ({ num: String(r.receipt_num), status: Number(r.leading_status),
-                       date: r.receipt_date || '', isReturn: Number(r.receipt_type_id) === 2 }));
+                       date: r.receipt_date || '' }));
         entry.at = Date.now();
         return entry.rows;
       })
@@ -2514,7 +2521,7 @@
       <button type="button" class="mrc-ipick-row" role="option" data-rnum="${_esc(r.num)}">
         <span class="mrc-ipick-main">
           <span class="mrc-ipick-code">${_esc(r.num)}</span>
-          <span class="mrc-ipick-desc">${_esc([r.isReturn ? 'Return' : '', r.date].filter(Boolean).join(' - '))}</span>
+          <span class="mrc-ipick-desc">${_esc(r.date)}</span>
         </span>
         <span class="mrc-pill ${r.status === 103 ? 'warn' : 'info'}">${
           _esc(RCPT_STATUS_LABEL[r.status] || 'Open')}</span>
