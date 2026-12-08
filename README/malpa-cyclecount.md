@@ -1,10 +1,11 @@
 # malpa-cyclecount.user.js — Malpa Cycle Count
 
 A Tampermonkey userscript that adds a **Malpa Cycle Count** item to the Canary7 sidebar, on the
-Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.0.0.
+Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.1.0.
 
-- **Everyone** gets a blind count: go to the bin, scan it, scan each item, key the count. The items
-  and the system quantity are never shown.
+- **Everyone** gets a blind count: go to the bin, scan its check digit, scan each item, key the count.
+  The items and the system quantity are never shown. Any item found in the bin is counted, including
+  one Canary7 does not have there.
 - **Receivers** (Canary7 role 11) also get **Recipes**, **Plans**, **Captain** and **Clients**.
 - **Everywhere**, a stock adjustment for a client a Receiver has declared fully counted is held and
   a warning shows the date and who declared it.
@@ -19,8 +20,18 @@ the count screen still works, but captain, recipes and the client warning do not
 1. Tap **Malpa Cycle Count**. It opens as its own tab at the end of Canary7's tab bar.
 2. Tap a profile (**Ground Level**, **Wave Pick**, **Forklift**). If the captain has recounts
    waiting, **Your recounts** is at the top.
-3. **Go to** shows the bin. Scan the bin label or its check digit. Any other bin is refused.
+3. **Go to** shows the bin. Scan its **check digit**. The location label is not accepted ("Scan the
+   check digit on ..."); a bin with no check digit set accepts its code.
 4. Scan each item (its code or any barcode). A carton barcode counts in cartons.
+   - **Not on record in this bin?** Any item Canary7 knows is accepted, for any client. The screen
+     says it is not on record here; if the scan could be more than one thing (the same code at two
+     clients, or an item code with several UOMs), pick which. Batch items ask for the batch number,
+     and a licence-plate bin asks for the plate. **Add to bin** creates an empty record in the bin,
+     exactly as Canary7's own count screen does, and you count it like any other. Its system
+     quantity is 0, so any count goes to the captain or a Receiver, and the plan's confirm books the
+     stock in.
+   - A carton barcode when the bin only holds eaches is a new carton record. It is never counted as
+     eaches.
 5. Key the count on the keypad and press **Enter**.
    - The count matches the system: it is saved, and you scan the next item.
    - It differs: **Count it again.** If the two counts agree, the count is saved.
@@ -100,8 +111,9 @@ Set these in `/etc/canary7-proxy/proxy.env`. If one is missing, only its own rou
 | `CYCLECOUNT_DB` | default `/opt/canary7-proxy/data/cyclecount.sqlite`, created on first use |
 | `CYCLECOUNT_RECEIVER_ROLE_ID` | `11` |
 
-The three cards are **not saved in Metabase yet**. Save them to database 3 in collection 83
-("Tamper Monkey"), with Number template tags. The universe card returns about 15,700 rows for
+The three cards were saved on 9 Dec 2026 to database 3, collection 69 ("Claude Questions", where the
+suspense cards the proxy already reads live), with Number template tags: **1190** universe, **1191**
+client lookup, **1192** short-picks. Those ids are set in `proxy.env` on the VM. The universe card returns about 15,700 rows for
 warehouse 10. That is over Metabase's silent 2,000-row cap, so the proxy reads it through the export
 endpoint, never `/query`.
 
@@ -122,17 +134,18 @@ Canary7:
 - **Reconcile** from Plans > Ready to reconcile: body taken from Canary7's bundle (adjustment type
   11, reason 7).
 - **Close plan** for a short-pick count with no job (`cycle-count/cc-plan/close`).
-- **Hand-off to the captain**: `assign-job` is confirmed from Malpa Replen, but the captain picking
-  the job up with `get-next-job-instruction&job_id=` has not been run.
+- **Hand-off to the captain**: `assign-job` with this job is not yet run. (The captain picking the job
+  up with `get-next-job-instruction&job_id=` is confirmed: it returns exactly that job.)
 - **Plans list order**: `sort=-id` on `cycle-count/cc-plan` is assumed to bind.
 
-Found stock (an item in the bin that Canary7 does not have there) is not created by v1. It is
-audited, and the counter is told to tell a Receiver.
+Confirmed on live data on 9 Dec 2026 (MA-TRL bin A0-B07-S32, plan CC4135, stock unchanged): adding an
+item not on record (`create-inventory` -> a 0 record, read back, counted, completed, plan confirmed and
+closed). The added record stays in the bin at 0 on hand afterwards, as any emptied record does.
 
 ## Tests
 
 ```
-node malpa-cyclecount.test.js                     # 89 checks: logic, the count flow, the guard
+node malpa-cyclecount.test.js                     # 113 checks: logic, the count flow, the guard
 cd proxy && python -m pytest -q test_cyclecount_route.py   # 11 tests
 ```
 

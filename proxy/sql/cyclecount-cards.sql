@@ -1,11 +1,12 @@
 -- =============================================================================
 -- Malpa Cycle Count - the Metabase cards behind canary7-proxy /cyclecount/*
 --
--- NOT SAVED YET. Save all three to database 3 ("Canary7 malpa") in a collection the proxy's Metabase
--- key can read (83 "Tamper Monkey"), then set in /etc/canary7-proxy/proxy.env:
---   CYCLECOUNT_UNIVERSE_CARD_ID=<id>      CYCLECOUNT_UNIVERSE_CARD_TAGS=warehouse_id
---   CYCLECOUNT_COMPANY_CARD_ID=<id>       CYCLECOUNT_COMPANY_CARD_TAGS=inventory_id,item_id
---   CYCLECOUNT_SHORTPICK_CARD_ID=<id>     CYCLECOUNT_SHORTPICK_CARD_TAGS=warehouse_id
+-- SAVED 9 Dec 2026 to database 3 ("Canary7 malpa"), collection 69 ("Claude Questions"), and set in
+-- /etc/canary7-proxy/proxy.env:
+--   CYCLECOUNT_UNIVERSE_CARD_ID=1190      CYCLECOUNT_UNIVERSE_CARD_TAGS=warehouse_id
+--   CYCLECOUNT_COMPANY_CARD_ID=1191       CYCLECOUNT_COMPANY_CARD_TAGS=inventory_id,item_id
+--   CYCLECOUNT_SHORTPICK_CARD_ID=1192     CYCLECOUNT_SHORTPICK_CARD_TAGS=warehouse_id
+-- Change a query here AND in its card.
 -- Template tags are type Number. The proxy reads columns BY NAME - keep the aliases.
 --
 -- All three were run against live data on 9 Dec 2026 before this file was written:
