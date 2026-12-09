@@ -17,7 +17,10 @@
 
 
 -- -----------------------------------------------------------------------------
--- UNIVERSE: every class-1 (Inventory) record with stock, joined to its location.
+-- UNIVERSE: every class-1 (Inventory) record with stock, joined to its location, plus one row per
+-- empty class-1 location (inventory_id NULL, on_hand_quantity 0) - malpa-cyclecount 1.9.0 and later
+-- bring those in only for a step with a Quantity condition ("Quantity = 0"). Changed 10 Dec 2026;
+-- warehouse 10 then: 25,922 rows, 19,492 locations, 10,264 of them empty.
 -- tag {{warehouse_id}} (Number, required, default 10)
 -- The recipe preview runs entirely on these rows in the browser. open_plan = the location is
 -- already in a cycle-count plan that is not Closed (leading_status_id < 4: 1 Count Pending,
@@ -26,7 +29,7 @@
 -- -----------------------------------------------------------------------------
 SELECT
   inv.id                         AS inventory_id,
-  inv.location_id,
+  l.id                           AS location_id,
   l.location_code,
   l.template_field_1             AS aisle,
   l.template_field_2             AS bay,
@@ -43,25 +46,24 @@ SELECT
   i.description                  AS item_description,
   i.company_id,
   c.company_code,
-  inv.on_hand_quantity,
+  COALESCE(inv.on_hand_quantity, 0) AS on_hand_quantity,
   inv.item_unit_of_measure_id,
   iu.factor,
   u.name                         AS uom,
   IF(op.location_id IS NULL, 0, 1) AS open_plan
-FROM inventory inv
-JOIN location l               ON l.id = inv.location_id
-JOIN item i                   ON i.id = inv.item_id
-JOIN company c                ON c.id = i.company_id
+FROM location l
+LEFT JOIN inventory inv       ON inv.location_id = l.id AND inv.on_hand_quantity > 0
+LEFT JOIN item i              ON i.id = inv.item_id
+LEFT JOIN company c           ON c.id = i.company_id
 LEFT JOIN location_type lt    ON lt.id = l.location_type_id
 LEFT JOIN item_unit_of_measure iu ON iu.id = inv.item_unit_of_measure_id
 LEFT JOIN unit_of_measure u   ON u.id = iu.unit_of_measure_id
 -- A correlated EXISTS here timed Metabase out (HTTP 500, 9 Dec 2026); the derived table does not.
 LEFT JOIN (SELECT DISTINCT location_id FROM cc_plan_location WHERE leading_status_id < 4) op
-                              ON op.location_id = inv.location_id
+                              ON op.location_id = l.id
 WHERE l.warehouse_id = {{warehouse_id}}
   AND l.location_class_id = 1
   AND l.status = 1
-  AND inv.on_hand_quantity > 0
 ORDER BY l.pick_sequence, l.location_code, i.item_code;
 
 
