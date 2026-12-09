@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.8.1
+// @version      1.9.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -170,7 +170,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.8.1';
+  const VERSION = '1.9.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -312,7 +312,8 @@
         ltype: g(r, 'location_type_id'), ltypeName: g(r, 'location_type') || '', wz: g(r, 'work_zone_id'), az: g(r, 'allocation_zone_id'),
         seq: Number(g(r, 'pick_sequence')) || 0, lastcc: Number(g(r, 'last_cycle_count_date')) || 0,
         item: g(r, 'item_id'), itemCode: g(r, 'item_code') || '', co: g(r, 'company_id'), coCode: g(r, 'company_code') || '',
-        qty, factor, units: qty / factor, uom: g(r, 'uom') || '', open: !!Number(g(r, 'open_plan'))
+        qty, factor, units: qty / factor, uom: g(r, 'uom') || '', open: !!Number(g(r, 'open_plan')),
+        empty: g(r, 'inventory_id') == null
       };
     });
   }
@@ -445,6 +446,7 @@
     rows.forEach(r => {
       if (!byLoc.has(r.loc)) byLoc.set(r.loc, []);
       byLoc.get(r.loc).push(r);
+      if (r.empty) return;
       if (!byItem.has(r.item)) byItem.set(r.item, new Set());
       byItem.get(r.item).add(r.loc);
     });
@@ -460,9 +462,12 @@
       if (s.active === false) { out.skipped = true; steps.push(out); return; }
       const bs = bracketState(s.blocks || []);
       if (!bs.ok) { out.broken = true; steps.push(out); return; }
-      const fn = compile(liveBlocks(s.blocks));
+      const live = liveBlocks(s.blocks), fn = compile(live);
+      // An empty bin (quantity 0) comes in only when the step asks about Quantity: "Quantity = 0".
+      const wantsEmpty = live.some(b => b.field === 'qty');
       const hit = new Set(), items = new Set();
-      rows.forEach(r => { if (fn(r, now)) { hit.add(r.loc); items.add(r.item); } });
+      rows.forEach(r => { if (r.empty && !wantsEmpty) return; if (fn(r, now)) { hit.add(r.loc); if (!r.empty) items.add(r.item); } });
+      out.empty = 0;
       const all = new Set(hit);
       if (s.expand !== false) items.forEach(it => byItem.get(it).forEach(l => all.add(l)));
       out.matched = hit.size; out.added = all.size - hit.size;
@@ -473,8 +478,10 @@
         used.set(loc, idx);
         out.locs.push(loc);
         if (!hit.has(loc)) out.extra.add(loc);
-        out.records += recs.length;
-        out.units += recs.reduce((a, r) => a + r.qty, 0);
+        const stock = recs.filter(r => !r.empty);
+        if (!stock.length) out.empty++;
+        out.records += stock.length;
+        out.units += stock.reduce((a, r) => a + r.qty, 0);
         const pf = profileOfLoc(loc);
         if (pf.profileId == null) out.unreachable++;
         else out.byProfile[pf.profileId] = (out.byProfile[pf.profileId] || 0) + 1;
@@ -1709,34 +1716,45 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     return pv;
   }
   /** A step's bins grouped by aisle, natural order, each bin with its records. */
-  function aisleGroups(p, byLoc) {
+  /** which: 'hit' (the bins the conditions match), 'extra' (added by Also count) or all. */
+  function aisleGroups(p, byLoc, which) {
     const m = new Map();
     p.locs.forEach(loc => {
-      const recs = byLoc.get(loc) || [], a = (recs[0] && recs[0].aisle) || '-';
-      if (!m.has(a)) m.set(a, { aisle: a, locs: [], records: 0, units: 0 });
+      if ((which === 'hit' && p.extra.has(loc)) || (which === 'extra' && !p.extra.has(loc))) return;
+      const recs = byLoc.get(loc) || [], stock = recs.filter(r => !r.empty), a = (recs[0] && recs[0].aisle) || '-';
+      if (!m.has(a)) m.set(a, { aisle: a, locs: [], records: 0, units: 0, empty: 0 });
       const g = m.get(a);
-      g.locs.push(loc); g.records += recs.length; g.units += recs.reduce((x, r) => x + r.qty, 0);
+      g.locs.push(loc); g.records += stock.length; g.units += stock.reduce((x, r) => x + r.qty, 0);
+      if (!stock.length) g.empty++;
     });
     return Array.from(m.values()).sort((x, y) => natCmp(x.aisle, y.aisle));
   }
   const AISLE_ROWS = 400;
   function aisleAccordion(s, p, byLoc) {
-    const groups = aisleGroups(p, byLoc);
+    const hit = aisleGroups(p, byLoc, 'hit'), extra = aisleGroups(p, byLoc, 'extra');
+    if (!hit.length && !extra.length) return '';
+    const n = extra.reduce((a, g) => a + g.locs.length, 0);
+    return aisleList(s, p, byLoc, hit, 'm') +
+      (extra.length ? '<div class="mcc-eyebrow" style="margin-top:12px">Also counted · ' + fmt(n) + ' other bin' + (n === 1 ? '' : 's') + ' holding the same items</div>' +
+        '<div class="mcc-hint">From "Every other bin these items are in". These bins do not match the conditions; switch it off to count only the bins above.</div>' + aisleList(s, p, byLoc, extra, 'x') : '');
+  }
+  function aisleList(s, p, byLoc, groups, tag) {
     if (!groups.length) return '';
     return '<div class="mcc-acc">' + groups.map(g => {
-      const key = s.id + '|' + g.aisle, open = S.pvOpen.has(key);
+      const key = s.id + '|' + tag + '|' + g.aisle, open = S.pvOpen.has(key);
       let body = '';
       if (open) {
         const rows = [];
         g.locs.forEach(loc => (byLoc.get(loc) || []).slice().sort((a, b) => natCmp(a.itemCode, b.itemCode)).forEach((r, k) => rows.push({ r, first: k === 0, loc })));
         body = '<div class="mcc-acc-body"><table class="mcc-table"><thead><tr><th>Location</th><th>Item code</th><th>Client</th><th class="mcc-num">Quantity</th></tr></thead><tbody>' +
-          rows.slice(0, AISLE_ROWS).map(x => '<tr' + (x.first ? ' class="first"' : '') + '><td class="mcc-mono">' + (x.first ? esc(x.r.code) + (p.extra.has(x.loc) ? ' <span class="mcc-pill brand" title="Added by Every other bin these items are in">also</span>' : '') : '') + '</td>' +
-            '<td class="mcc-mono">' + esc(x.r.itemCode) + '</td><td>' + esc(x.r.coCode) + '</td><td class="mcc-num">' + fmt(x.r.units) + (x.r.uom ? ' <span class="mcc-muted">' + esc(x.r.uom) + '</span>' : '') + '</td></tr>').join('') +
+          rows.slice(0, AISLE_ROWS).map(x => '<tr' + (x.first ? ' class="first"' : '') + '><td class="mcc-mono">' + (x.first ? esc(x.r.code) : '') + '</td>' +
+            (x.r.empty ? '<td class="mcc-muted">Empty</td><td></td><td class="mcc-num">0</td></tr>'
+              : '<td class="mcc-mono">' + esc(x.r.itemCode) + '</td><td>' + esc(x.r.coCode) + '</td><td class="mcc-num">' + fmt(x.r.units) + (x.r.uom ? ' <span class="mcc-muted">' + esc(x.r.uom) + '</span>' : '') + '</td></tr>')).join('') +
           '</tbody></table>' + (rows.length > AISLE_ROWS ? '<div class="mcc-hint" style="padding:6px 10px">' + fmt(rows.length - AISLE_ROWS) + ' more records in ' + esc(g.aisle) + ' are not listed here. They are still counted.</div>' : '') + '</div>';
       }
       return '<div class="mcc-acc-item"><button class="mcc-acc-head" data-act="aisle" data-id="' + esc(key) + '" aria-expanded="' + open + '">' +
         '<span class="chev" aria-hidden="true">' + (open ? '▾' : '▸') + '</span><b class="mcc-mono">' + esc(g.aisle) + '</b>' +
-        '<span class="mcc-muted">' + fmt(g.locs.length) + ' bin' + (g.locs.length === 1 ? '' : 's') + ' · ' + fmt(g.records) + ' records · ' + fmt(g.units) + ' units</span></button>' + body + '</div>';
+        '<span class="mcc-muted">' + fmt(g.locs.length) + ' bin' + (g.locs.length === 1 ? '' : 's') + (g.empty ? ' (' + fmt(g.empty) + ' empty)' : '') + ' · ' + fmt(g.records) + ' records · ' + fmt(g.units) + ' units</span></button>' + body + '</div>';
     }).join('') + '</div>';
   }
   function runnableLocs(pv) {
@@ -1808,7 +1826,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       const prev = R.lastLive && R.lastLive.id === s.id ? R.lastLive.v : null; R.lastLive = { id: s.id, v: cur };
       const n = (k, label) => '<span class="mcc-pvn' + (prev && prev[k] !== cur[k] ? ' bump' : '') + '">' + fmt(cur[k]) + '</span> ' + label;
       const bits = [fmt(p.matched) + ' bins match'];
-      if (p.added) bits.push('+' + fmt(p.added) + ' where the same items sit');
+      if (p.extra.size) bits.push('+' + fmt(p.extra.size) + ' other bin' + (p.extra.size === 1 ? '' : 's') + ' holding the same items (Also count)');
+      if (p.empty) bits.push(fmt(p.empty) + ' empty');
       if (p.taken) bits.push(fmt(p.taken) + ' taken by earlier steps');
       if (p.busy) bits.push(fmt(p.busy) + ' already being counted');
       pvh = '<div class="mcc-pvline">' + n('locs', p.locs.length === 1 ? 'bin' : 'bins') + ' · ' + n('records', 'records') + ' · ' + n('units', 'units') + '</div>' +
@@ -2510,7 +2529,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!R.universe) return null;
     if (_capMemo && _capMemo.u === R.universe && _capMemo.d === caps) return _capMemo.v;
     const byLoc = new Map();
-    R.universe.forEach(r => { if (!byLoc.has(r.loc)) byLoc.set(r.loc, []); byLoc.get(r.loc).push(r); });
+    R.universe.forEach(r => { if (r.empty) return; if (!byLoc.has(r.loc)) byLoc.set(r.loc, []); byLoc.get(r.loc).push(r); });
     const tests = caps.map(c => ({ c, all: isCatchAll(c), fn: capTester(c) })), rest = tests.find(x => x.all);
     const v = { bins: {}, aisles: {}, none: 0, total: byLoc.size };
     byLoc.forEach(rows => {
