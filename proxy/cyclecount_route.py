@@ -1,8 +1,12 @@
 """Backend for Malpa Cycle Count (malpa-cyclecount.user.js).
 
     GET  /cyclecount/universe?warehouse_id=10[&fresh=1]  -> { ok, as_of, stale, cols, rows }   columnar
-    GET  /cyclecount/state?warehouse_id=10               -> { ok, me, receiver, captain, clients, recipes }
-    POST /cyclecount/captain        {user_id, name}       Receiver only. One captain per warehouse.
+    GET  /cyclecount/state?warehouse_id=10               -> { ok, me, receiver, captain, captains, clients, recipes }
+    POST /cyclecount/captains       {captains:[{user_id, name, aisles:[..], clients:[{company_id, company_code}]}]}
+                                    Receiver only. The whole list: a captain with aisles or clients gets only
+                                    the recounts in them; one with neither gets the rest.
+    POST /cyclecount/captain        {user_id, name}       Receiver only. Version 1.6.0 and before: makes that
+                                    user the only captain (keeping any aisles and clients they had).
     POST /cyclecount/client         {company_id, company_code, counted}   Receiver only.
     POST /cyclecount/recipes/save   {id?, name, steps, version}  Receiver only. 409 when stale.
     POST /cyclecount/recipes/delete {id, version}         Receiver only.
@@ -85,7 +89,7 @@ AUDIT_LOG = os.environ.get("CYCLECOUNT_AUDIT_LOG", os.path.join(BASE_DIR, "cycle
 MAX_BODY_BYTES = 256 * 1024
 AUTH_TTL = 600
 RATE = {"write": (240, 3600), "escalate": (400, 3600)}   # (calls, window seconds) per user
-ESCALATION_OUTCOMES = ("matched", "reconcile", "reconciled", "cancelled")
+ESCALATION_OUTCOMES = ("matched", "reconcile", "reconciled", "cancelled", "requeued")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -339,9 +343,14 @@ CREATE TABLE IF NOT EXISTS escalation (
   outcome TEXT, note TEXT, created_at REAL, by_user_id INTEGER, by_name TEXT,
   resolved_at REAL, resolved_by_user_id INTEGER, resolved_by_name TEXT);
 CREATE INDEX IF NOT EXISTS escalation_open ON escalation (warehouse_id, status, captain_user_id);
+CREATE TABLE IF NOT EXISTS captains (
+  warehouse_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT, aisles TEXT NOT NULL DEFAULT '[]',
+  clients TEXT NOT NULL DEFAULT '[]', position INTEGER, since REAL, by_user_id INTEGER, by_name TEXT,
+  PRIMARY KEY (warehouse_id, user_id));
 """
 # Columns added after the table first shipped: added in place, so an existing database keeps its rows.
-ADDED_COLUMNS = {"escalation": (("started_at", "REAL"), ("started_by_user_id", "INTEGER"), ("started_by_name", "TEXT"))}
+ADDED_COLUMNS = {"escalation": (("started_at", "REAL"), ("started_by_user_id", "INTEGER"), ("started_by_name", "TEXT")),
+                 "captain_log": (("scope", "TEXT"),)}
 
 
 def db() -> sqlite3.Connection:
@@ -364,8 +373,72 @@ def _rows(cur) -> list:
     return [dict(r) for r in cur.fetchall()]
 
 
+def read_captains(con, warehouse_id: int) -> list:
+    rows = _rows(con.execute("SELECT user_id, name, aisles, clients, since, by_name FROM captains WHERE warehouse_id=? "
+                             "ORDER BY position, since", (warehouse_id,)))
+    if not rows:
+        # Set before there could be several: the one captain takes everything.
+        old = con.execute("SELECT user_id, name, since, by_name FROM captain WHERE warehouse_id=?", (warehouse_id,)).fetchone()
+        return [dict(old, aisles=[], clients=[])] if old else []
+    for r in rows:
+        r["aisles"] = json.loads(r["aisles"] or "[]")
+        r["clients"] = json.loads(r["clients"] or "[]")
+    return rows
+
+
+def _clean_scope(c: dict) -> tuple:
+    aisles = []
+    for a in c.get("aisles") or []:
+        a = str(a).strip()[:20]
+        if a and a not in aisles:
+            aisles.append(a)
+    clients, seen = [], set()
+    for x in c.get("clients") or []:
+        cid = _int((x or {}).get("company_id"), "company_id")
+        if cid not in seen:
+            seen.add(cid)
+            clients.append({"company_id": cid, "company_code": str(x.get("company_code") or "")[:40]})
+    return aisles[:300], clients[:300]
+
+
+def save_captains(con, wh: int, me: dict, wanted: list, now: float) -> None:
+    """Replace the warehouse's captains; logs who was added, changed and removed."""
+    before = {c["user_id"]: c for c in read_captains(con, wh)}
+    con.execute("DELETE FROM captains WHERE warehouse_id=?", (wh,))
+    kept = set()
+    for pos, c in enumerate(wanted):
+        uid = _int(c.get("user_id"), "user_id")
+        if uid in kept:
+            continue
+        kept.add(uid)
+        aisles, clients = _clean_scope(c)
+        old = before.get(uid)
+        same = old and old["aisles"] == aisles and old["clients"] == clients
+        con.execute("INSERT INTO captains (warehouse_id, user_id, name, aisles, clients, position, since, by_user_id, by_name) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (wh, uid, str(c.get("name") or (old or {}).get("name") or "")[:120], json.dumps(aisles), json.dumps(clients), pos,
+                     old["since"] if old else now, me["id"] if not same else None, me["name"] if not same else (old or {}).get("by_name")))
+        if not same:
+            con.execute("INSERT INTO captain_log (warehouse_id, user_id, name, at, by_user_id, by_name, scope) VALUES (?,?,?,?,?,?,?)",
+                        (wh, uid, str(c.get("name") or "")[:120], now, me["id"], me["name"], json.dumps({"aisles": aisles, "clients": clients})))
+    for uid, old in before.items():
+        if uid not in kept:
+            con.execute("INSERT INTO captain_log (warehouse_id, user_id, name, at, by_user_id, by_name, scope) VALUES (?,?,?,?,?,?,?)",
+                        (wh, uid, old.get("name"), now, me["id"], me["name"], "removed"))
+    # Version 1.6.0 and before read the single captain: the one that takes everything, else the first.
+    caps = _rows(con.execute("SELECT user_id, name, aisles, clients, since FROM captains WHERE warehouse_id=? ORDER BY position", (wh,)))
+    one = next((c for c in caps if c["aisles"] == "[]" and c["clients"] == "[]"), caps[0] if caps else None)
+    if one:
+        con.execute("INSERT INTO captain (warehouse_id, user_id, name, since, by_user_id, by_name) VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(warehouse_id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, since=excluded.since, "
+                    "by_user_id=excluded.by_user_id, by_name=excluded.by_name", (wh, one["user_id"], one["name"], one["since"], me["id"], me["name"]))
+    else:
+        con.execute("DELETE FROM captain WHERE warehouse_id=?", (wh,))
+
+
 def read_state(con, warehouse_id: int) -> dict:
-    cap = con.execute("SELECT user_id, name, since, by_name FROM captain WHERE warehouse_id=?", (warehouse_id,)).fetchone()
+    caps = read_captains(con, warehouse_id)
+    cap = next((c for c in caps if not c["aisles"] and not c["clients"]), caps[0] if caps else None)
     clients = _rows(con.execute(
         "SELECT company_id, company_code, counted, counted_at, by_name FROM client_count WHERE warehouse_id=? ORDER BY company_code",
         (warehouse_id,)))
@@ -374,7 +447,7 @@ def read_state(con, warehouse_id: int) -> dict:
         (warehouse_id,)))
     for r in recipes:
         r["steps"] = json.loads(r["steps"])
-    return {"captain": dict(cap) if cap else None, "clients": clients, "recipes": recipes}
+    return {"captain": dict(cap) if cap else None, "captains": caps, "clients": clients, "recipes": recipes}
 
 
 def _int(v, name):
@@ -428,17 +501,40 @@ def cc_captain():
         uid = _int(body.get("user_id"), "user_id")
     except ValueError as e:
         return jsonify(ok=False, error=str(e)), 400
-    name = str(body.get("name") or "")[:120]
-    wh, now = int(_warehouse()), time.time()
+    wh = int(_warehouse())
     con = db()
     try:
         con.execute("BEGIN IMMEDIATE")
-        con.execute("INSERT INTO captain (warehouse_id, user_id, name, since, by_user_id, by_name) VALUES (?,?,?,?,?,?) "
-                    "ON CONFLICT(warehouse_id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, "
-                    "since=excluded.since, by_user_id=excluded.by_user_id, by_name=excluded.by_name",
-                    (wh, uid, name, now, me["id"], me["name"]))
-        con.execute("INSERT INTO captain_log (warehouse_id, user_id, name, at, by_user_id, by_name) VALUES (?,?,?,?,?,?)",
-                    (wh, uid, name, now, me["id"], me["name"]))
+        old = next((c for c in read_captains(con, wh) if c["user_id"] == uid), {})
+        save_captains(con, wh, me, [{"user_id": uid, "name": str(body.get("name") or "")[:120],
+                                     "aisles": old.get("aisles") or [], "clients": old.get("clients") or []}], time.time())
+        con.execute("COMMIT")
+        st = read_state(con, wh)
+    finally:
+        con.close()
+    return jsonify(ok=True, **st)
+
+
+@cyclecount_bp.post("/cyclecount/captains")
+def cc_captains():
+    body, err = _json_body()
+    if err:
+        return err
+    me, err = _caller(receiver=True)
+    if err:
+        return err
+    wanted = body.get("captains")
+    if not isinstance(wanted, list) or len(wanted) > 50:
+        return jsonify(ok=False, error="captains must be a list of at most 50"), 400
+    wh = int(_warehouse())
+    con = db()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            save_captains(con, wh, me, [c for c in wanted if isinstance(c, dict)], time.time())
+        except ValueError as e:
+            con.execute("ROLLBACK")
+            return jsonify(ok=False, error=str(e)), 400
         con.execute("COMMIT")
         st = read_state(con, wh)
     finally:
