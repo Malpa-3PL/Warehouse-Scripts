@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.2.0
+// @version      1.3.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -134,7 +134,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -332,6 +332,20 @@
     blocks.forEach(b => { d += b.open; depth.push(d); d -= b.close; minD = Math.min(minD, d); });
     return { ok: d === 0 && minD >= 0, open: d, depth, neg: minD < 0 };
   }
+  /** The conditions that take part: unfinished ones drop out (an empty "OR Item code" would otherwise
+      match every bin), handing their brackets to the neighbours so the grouping stays the same. */
+  function liveBlocks(blocks) {
+    const out = []; let carryOpen = 0;
+    (blocks || []).forEach(b => {
+      if (complete(b)) { out.push(Object.assign({}, b, { open: b.open + carryOpen })); carryOpen = 0; return; }
+      carryOpen += b.open;
+      let close = b.close;
+      // A ")" on a dropped condition closes what it opened first, then goes on the last kept one.
+      const cancel = Math.min(close, carryOpen); carryOpen -= cancel; close -= cancel;
+      if (close && out.length) out[out.length - 1] = Object.assign({}, out[out.length - 1], { close: out[out.length - 1].close + close });
+    });
+    return out;
+  }
   function compile(blocks, evalFn) {
     const ev = evalFn || evalBlock;
     const toks = [];
@@ -399,11 +413,11 @@
       profOf.set(loc, v); return v;
     };
     (recipe.steps || []).forEach((s, idx) => {
-      const out = { s, idx, matched: 0, added: 0, taken: 0, busy: 0, locs: [], records: 0, units: 0, byProfile: {}, unreachable: 0 };
+      const out = { s, idx, matched: 0, added: 0, taken: 0, busy: 0, locs: [], extra: new Set(), records: 0, units: 0, byProfile: {}, unreachable: 0 };
       if (s.active === false) { out.skipped = true; steps.push(out); return; }
       const bs = bracketState(s.blocks || []);
       if (!bs.ok) { out.broken = true; steps.push(out); return; }
-      const fn = compile(s.blocks || []);
+      const fn = compile(liveBlocks(s.blocks));
       const hit = new Set(), items = new Set();
       rows.forEach(r => { if (fn(r, now)) { hit.add(r.loc); items.add(r.item); } });
       const all = new Set(hit);
@@ -415,6 +429,7 @@
         if (recs.some(r => r.open)) { out.busy++; return; }
         used.set(loc, idx);
         out.locs.push(loc);
+        if (!hit.has(loc)) out.extra.add(loc);
         out.records += recs.length;
         out.units += recs.reduce((a, r) => a + r.qty, 0);
         const pf = profileOfLoc(loc);
@@ -558,7 +573,7 @@
     busy: false,
     lastBin: null,                  // summary of the bin just finished
     // receivers
-    recipes: [], recipeId: null, draft: null, dirty: false, stepId: null,
+    recipes: [], recipeId: null, draft: null, dirty: false, stepId: null, pvOpen: new Set(),
     runResult: null, running: null,
     plans: null, planCounts: {}, shortpicks: null, escalations: null, ready: null, withCaptain: null,
     userQ: '', clientQ: ''
@@ -764,6 +779,16 @@
 .mcc-joinw{align-self:flex-start;margin:3px 0 3px calc(var(--depth)*20px + 28px);border:0;padding:3px 10px;border-radius:5px;font:inherit;font-size:var(--t-sm);font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--text);background:var(--bg-sunken);box-shadow:inset 0 0 0 1px var(--border-strong);cursor:pointer}
 .mcc-joinw.or{background:var(--brand-subtle);color:var(--brand-on-subtle);box-shadow:inset 0 0 0 1px var(--brand)}
 .mcc-joinw.fixed{cursor:default}
+.mcc-menu button.current{font-weight:var(--fw-semibold);background:var(--bg-hover)}
+.mcc-pnote{padding:6px 10px;font-size:var(--t-sm);color:var(--text-muted);border-bottom:1px solid var(--border)}
+.mcc-acc{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden;margin-top:4px}
+.mcc-acc-item+.mcc-acc-item{border-top:1px solid var(--border)}
+.mcc-acc-head{display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:6px 10px;border:0;background:var(--bg-surface);color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.mcc-acc-head:hover{background:var(--bg-hover)}
+.mcc-acc-head .chev{width:12px;color:var(--text-muted)}
+.mcc-acc-head[aria-expanded=true]{background:var(--bg-sunken)}
+.mcc-acc-body{max-height:420px;overflow:auto;border-top:1px solid var(--border)}
+.mcc-acc-body tr.first td{border-top:1px solid var(--border-strong)}
 .mcc-warnbar{border-radius:var(--r-sm);padding:6px 10px;font-size:var(--t-sm);background:var(--warn-bg);color:var(--warn-fg)}
 .mcc-pvline{font-size:var(--t-base)}
 .mcc-pvn{font-weight:var(--fw-semibold);font-variant-numeric:tabular-nums;transition:color .4s}.mcc-pvn.bump{color:var(--brand)}
@@ -1517,6 +1542,37 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     _pvMemo = { sig, pv };
     return pv;
   }
+  /** A step's bins grouped by aisle, natural order, each bin with its records. */
+  function aisleGroups(p, byLoc) {
+    const m = new Map();
+    p.locs.forEach(loc => {
+      const recs = byLoc.get(loc) || [], a = (recs[0] && recs[0].aisle) || '-';
+      if (!m.has(a)) m.set(a, { aisle: a, locs: [], records: 0, units: 0 });
+      const g = m.get(a);
+      g.locs.push(loc); g.records += recs.length; g.units += recs.reduce((x, r) => x + r.qty, 0);
+    });
+    return Array.from(m.values()).sort((x, y) => natCmp(x.aisle, y.aisle));
+  }
+  const AISLE_ROWS = 400;
+  function aisleAccordion(s, p, byLoc) {
+    const groups = aisleGroups(p, byLoc);
+    if (!groups.length) return '';
+    return '<div class="mcc-acc">' + groups.map(g => {
+      const key = s.id + '|' + g.aisle, open = S.pvOpen.has(key);
+      let body = '';
+      if (open) {
+        const rows = [];
+        g.locs.forEach(loc => (byLoc.get(loc) || []).slice().sort((a, b) => natCmp(a.itemCode, b.itemCode)).forEach((r, k) => rows.push({ r, first: k === 0, loc })));
+        body = '<div class="mcc-acc-body"><table class="mcc-table"><thead><tr><th>Location</th><th>Item code</th><th>Client</th><th class="mcc-num">Quantity</th></tr></thead><tbody>' +
+          rows.slice(0, AISLE_ROWS).map(x => '<tr' + (x.first ? ' class="first"' : '') + '><td class="mcc-mono">' + (x.first ? esc(x.r.code) + (p.extra.has(x.loc) ? ' <span class="mcc-pill brand" title="Added by Every other bin these items are in">also</span>' : '') : '') + '</td>' +
+            '<td class="mcc-mono">' + esc(x.r.itemCode) + '</td><td>' + esc(x.r.coCode) + '</td><td class="mcc-num">' + fmt(x.r.units) + (x.r.uom ? ' <span class="mcc-muted">' + esc(x.r.uom) + '</span>' : '') + '</td></tr>').join('') +
+          '</tbody></table>' + (rows.length > AISLE_ROWS ? '<div class="mcc-hint" style="padding:6px 10px">' + fmt(rows.length - AISLE_ROWS) + ' more records in ' + esc(g.aisle) + ' are not listed here. They are still counted.</div>' : '') + '</div>';
+      }
+      return '<div class="mcc-acc-item"><button class="mcc-acc-head" data-act="aisle" data-id="' + esc(key) + '" aria-expanded="' + open + '">' +
+        '<span class="chev" aria-hidden="true">' + (open ? '▾' : '▸') + '</span><b class="mcc-mono">' + esc(g.aisle) + '</b>' +
+        '<span class="mcc-muted">' + fmt(g.locs.length) + ' bin' + (g.locs.length === 1 ? '' : 's') + ' · ' + fmt(g.records) + ' records · ' + fmt(g.units) + ' units</span></button>' + body + '</div>';
+    }).join('') + '</div>';
+  }
   function runnableLocs(pv) {
     return pv.locs.filter(l => { const r = pv.byLoc.get(l)[0]; return profileFor(jobTypeFor(r, R.rules), r.wz, R.profiles); });
   }
@@ -1575,7 +1631,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   function builderHtml(s, pv, bs) {
     const i = S.draft.steps.indexOf(s), p = pv && pv.steps[i];
     const rules = s.blocks.map((b, k) => '<div data-item="' + b.id + '">' +
-      (k === 0 ? '' : '<button class="mcc-joinw' + (b.join === 'OR' ? ' or' : '') + '" style="--depth:' + Math.max(0, bs.depth[k] - b.open) + '" data-act="join" data-id="' + b.id + '" title="Switch between and / or">' + (b.join === 'AND' ? 'and' : 'or') + '</button>') +
+      (k === 0 ? '' : '<button class="mcc-joinw' + (b.join === 'OR' ? ' or' : '') + '" style="--depth:' + Math.max(0, bs.depth[k] - b.open) + '" data-act="join" data-id="' + b.id + '" aria-haspopup="menu" aria-label="' + (b.join === 'AND' ? 'And' : 'Or') + ': change how this condition joins the one above">' + (b.join === 'AND' ? 'AND' : 'OR') + '</button>') +
       blockHtml(b, bs.depth[k] || 0) + '</div>').join('');
     let pvh;
     if (!R.universe) pvh = R.universeErr ? '<div class="mcc-callout err">' + esc(R.universeErr) + '</div><div><button class="mcc-btn sm" data-act="universe">Try again</button></div>'
@@ -1594,7 +1650,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       pvh = '<div class="mcc-pvline">' + n('locs', p.locs.length === 1 ? 'bin' : 'bins') + ' · ' + n('records', 'records') + ' · ' + n('units', 'units') + '</div>' +
         '<div class="mcc-hint">' + bits.join(' · ') + '</div><div class="mcc-row">' + profilePills(p.byProfile) + '</div>' +
         (p.unreachable ? '<div class="mcc-warnbar">' + fmt(p.unreachable) + ' bin' + (p.unreachable > 1 ? 's have' : ' has') + ' no profile that would show the job. They are left out when counts are created.</div>' : '') +
-        (R.universeStale ? '<div class="mcc-hint">Stock list from ' + esc(new Date(R.universeAt).toLocaleTimeString()) + ' (the latest could not be read).</div>' : '');
+        (R.universeStale ? '<div class="mcc-hint">Stock list from ' + esc(new Date(R.universeAt).toLocaleTimeString()) + ' (the latest could not be read).</div>' : '') +
+        aisleAccordion(s, p, pv.byLoc);
     }
     return '<div class="mcc-bhead"><input class="mcc-stepname" id="mcc-stepname" value="' + esc(s.name) + '" data-act="s-name" aria-label="Step name">' +
       '<label class="mcc-switch"><input type="checkbox" data-act="s-active"' + (s.active !== false ? ' checked' : '') + '> Active</label>' +
@@ -1699,14 +1756,14 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const root = document.getElementById('mcc-root'); if (!root) return;
     const el = document.createElement('div');
     el.className = 'mcc-menu'; el.setAttribute('role', 'menu');
-    el.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : '<button role="menuitem" data-mi="' + i + '"' + (it.danger ? ' class="danger"' : '') + (it.disabled ? ' disabled' : '') + '>' + esc(it.label) + '</button>').join('');
+    el.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : '<button role="menuitem" data-mi="' + i + '"' + (it.danger ? ' class="danger"' : it.current ? ' class="current"' : '') + (it.current ? ' aria-current="true"' : '') + (it.disabled ? ' disabled' : '') + '>' + esc(it.label) + '</button>').join('');
     root.appendChild(el); placeMenu(el, anchor);
     anchor.setAttribute('aria-expanded', 'true');
     _menu = { el, anchor };
     el.addEventListener('click', (e) => { const b = e.target.closest('[data-mi]'); if (!b) return; e.stopPropagation(); const it = items[Number(b.dataset.mi)]; closeMenu(); onPick(it); });
     const f = el.querySelector('button'); if (f) f.focus();
   }
-  function openPicker(anchor, opts, selected, multi, onChange) {
+  function openPicker(anchor, opts, selected, multi, onChange, note) {
     closeMenu();
     const root = document.getElementById('mcc-root'); if (!root) return;
     const sel = new Set(selected.map(String));
@@ -1719,7 +1776,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       return hits.slice(0, LIMIT).map(o => '<button role="option" data-pv="' + esc(o.v) + '" aria-selected="' + sel.has(String(o.v)) + '"><span class="mcc-ck">' + (sel.has(String(o.v)) ? '✓' : '') + '</span>' + esc(o.l) + '</button>').join('') +
         (hits.length > LIMIT ? '<div class="mcc-hint" style="padding:6px 10px">' + fmt(hits.length - LIMIT) + ' more - keep typing</div>' : '') + (hits.length ? '' : '<div class="mcc-hint" style="padding:6px 10px">No match</div>');
     };
-    el.innerHTML = (many ? '<input class="mcc-inp" type="search" placeholder="Search" aria-label="Search options">' : '') + '<div class="mcc-plist">' + list('') + '</div>' +
+    el.innerHTML = (note ? '<div class="mcc-pnote">' + esc(note) + '</div>' : '') + (many ? '<input class="mcc-inp" type="search" placeholder="Search" aria-label="Search options">' : '') + '<div class="mcc-plist">' + list('') + '</div>' +
       (multi ? '<div class="mcc-pfoot"><span class="mcc-hint">' + (sel.size ? sel.size + ' chosen' : 'Pick as many as you need') + '</span><button class="mcc-btn sm primary" data-pdone>Done</button></div>' : '');
     root.appendChild(el); placeMenu(el, anchor);
     anchor.setAttribute('aria-expanded', 'true');
@@ -1755,16 +1812,30 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       if (F.kind !== 'num' && !(wasList && isList)) b.value = v === 'between' ? ['', ''] : v === 'starts with' ? [''] : [];
     }));
   }
+  /** Item codes held by the clients the step's own Client conditions allow. null when no client is chosen. */
+  function itemOptsFor(s) {
+    const cb = ((s && s.blocks) || []).filter(x => x.field === 'client' && complete(x));
+    if (!cb.length) return null;
+    const inc = cb.filter(x => x.op === 'is any of'), exc = cb.filter(x => x.op === 'is none of');
+    const allow = inc.length ? new Set([].concat(...inc.map(x => x.value.map(String)))) : null, deny = new Set([].concat(...exc.map(x => x.value.map(String))));
+    const keep = new Set();
+    _optRows.forEach(r => { const c = String(r.co); if ((!allow || allow.has(c)) && !deny.has(c)) keep.add(r.itemCode); });
+    const names = inc.length ? [].concat(...inc.map(x => x.value)).map(v => (optsOf('co', 'coCode').find(o => String(o.v) === String(v)) || { l: v }).l) : [];
+    return { opts: optsOf('itemCode').filter(o => keep.has(o.v)), note: inc.length ? 'Items held by ' + names.join(', ') : 'Items of the clients not excluded' };
+  }
   function pickVal(anchor, b) {
-    const opts = FIELDS[b.field].opts();
-    if (!opts.length) { toast('The stock list is still loading.'); return; }
+    const f = b.field === 'item' ? itemOptsFor(curStep()) : null;
+    const opts = f ? f.opts : FIELDS[b.field].opts();
+    if (!FIELDS[b.field].opts().length) { toast('The stock list is still loading.'); return; }
+    if (!opts.length) { toast('No item codes for that client in stock.'); return; }
     openPicker(anchor, opts, b.value, true, (v, on) => {
       const k = String(v);
       b.value = on ? b.value.filter(x => String(x) !== k).concat([v]) : b.value.filter(x => String(x) !== k);
       touch();
       anchor.textContent = valText(b); anchor.classList.toggle('empty', !b.value.length);
-    });
+    }, f && f.note);
   }
+  const JOIN_MENU = [{ v: 'AND', label: 'AND · must also match' }, { v: 'OR', label: 'OR · can match instead' }];
   function blockMenu(anchor, b) {
     const s = curStep();
     openMenu(anchor, [
@@ -2327,7 +2398,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'home': resetBin(); S.screen = 'home'; say(null); loadQueue().then(render); render(); return;
       case 'step': if (!e.target.closest('[data-grip]')) { S.stepId = id; R.lastLive = null; render(); } return;
       case 'add-step': edit(() => { const n = { id: uid(), name: 'Step ' + (S.draft.steps.length + 1), active: true, expand: true, blocks: [newBlock('client')] }; S.draft.steps.push(n); S.stepId = n.id; }); return;
-      case 'join': if (b) edit(() => { b.join = b.join === 'AND' ? 'OR' : 'AND'; }); return;
+      case 'join': if (b) openMenu(t, JOIN_MENU.map(x => Object.assign({ current: x.v === b.join }, x)), it => edit(() => { b.join = it.v; })); return;
+      case 'aisle': if (S.pvOpen.has(id)) S.pvOpen.delete(id); else S.pvOpen.add(id); render(); return;
       case 'pick-field': if (b) pickField(t, b); return;
       case 'pick-op': if (b) pickOp(t, b); return;
       case 'pick-val': if (b) pickVal(t, b); return;
@@ -2513,7 +2585,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     natCmp, rowsFrom, FIELDS, newBlock, complete, evalBlock, bracketState, compile, sqlCmp, c7Rule, jobTypeFor, profileFor, runPreview, chunk,
     countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
     handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, startEscalation, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder,
-    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount
+    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks
   };
 
   let _tries = 0;

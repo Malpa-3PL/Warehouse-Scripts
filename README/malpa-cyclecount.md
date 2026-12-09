@@ -1,7 +1,7 @@
 # malpa-cyclecount.user.js — Malpa Cycle Count
 
 A Tampermonkey userscript that adds a **Malpa Cycle Count** item to the Canary7 sidebar, on the
-Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.2.0.
+Zebra TC51 handhelds and on desktop. It replaces Canary7's cycle count menus. Version 1.3.0.
 
 - **Everyone** gets a blind count: go to the bin, scan its check digit, scan each item, key the count.
   The items and the system quantity are never shown. Any item found in the bin is counted, including
@@ -65,7 +65,7 @@ count of 9312345, and it is refused.
 
 | Tab | What it is for |
 |---|---|
-| **Recipes** | Build a count from steps, in the same editor style as the internalsoft recipe editor. Each step is a list of conditions: Client, Item code, Aisle, Bay, Shelf, Location type, Quantity, Days since counted (is / is not / between / starts with / >, <). Conditions are joined with AND/OR and can be bracketed; drag the grip to reorder steps and conditions. **Every other bin these items are in** adds the item's other bins, even outside the range. Steps run as a waterfall: a bin taken by step 1 is not counted again by step 2. The live preview shows bins, records and units, and the split by profile (Forklift 24, Ground Level 7). Bins already in an open plan are skipped and counted separately. **Create counts** makes the plans in Canary7, 100 bins at a time. |
+| **Recipes** | Build a count from steps, in the same editor style as the internalsoft recipe editor. Each step is a list of conditions: Client, Item code, Aisle, Bay, Shelf, Location type, Quantity, Days since counted (is / is not / between / starts with / >, <). Tap the joiner between two conditions to choose **AND · must also match** or **OR · can match instead**, as in the portal. Conditions can be bracketed; a condition that is not filled in yet is left out until it is, so an empty OR line never takes every bin. When the step has a Client condition, the **Item code** list only offers that client's items ("Items held by MA-TRL"). The preview lists the step's bins **by aisle**: tap an aisle to see each location with its item codes, clients and quantities (in the record's UOM); a bin that came in through "every other bin" is marked **also**; drag the grip to reorder steps and conditions. **Every other bin these items are in** adds the item's other bins, even outside the range. Steps run as a waterfall: a bin taken by step 1 is not counted again by step 2. The live preview shows bins, records and units, and the split by profile (Forklift 24, Ground Level 7). Bins already in an open plan are skipped and counted separately. **Create counts** makes the plans in Canary7, 100 bins at a time. |
 | **Plans** | **Ready to reconcile**: every count waiting in Canary7's Reconciliation pending on plans made here, one line per item, grouped by bin, with who counted it. The number on the tab and the panel counts items, the same as the Reconcile dialog. A bin the captain recounted says **Confirmed by Jo**. **With the captain**: recounts sent to the captain and not yet done (**Recount pending**). **Open plans**: bins counted and status. **Short-pick counts**: Canary7's own counts after a short pick. They are left alone and listed; a Receiver can close one that has no job. |
 | **Captain** | Choose the cycle count captain, one per warehouse. Anyone with an active Canary7 login can be chosen; only a Receiver can make the change. Every change is logged. |
 | **Clients** | **Declare fully counted** per client. From then on, any class-1 quantity adjustment or cycle-count reconcile for that client is held with a warning: "MA-TRL was fully counted on 27 Nov 2026 by Sam". **Adjust anyway** sends it; **Cancel** stops it. Transfers and status-only changes are not held. |
@@ -175,7 +175,7 @@ closed). The added record stays in the bin at 0 on hand afterwards, as any empti
 ## Tests
 
 ```
-node malpa-cyclecount.test.js                     # 142 checks: logic, the count flow, reconcile, the guard
+node malpa-cyclecount.test.js                     # 154 checks: logic, the editor, the count flow, reconcile, the guard
 cd proxy && python -m pytest -q test_cyclecount_route.py   # 12 tests
 ```
 
