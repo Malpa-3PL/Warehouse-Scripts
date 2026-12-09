@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.6.0
+// @version      1.7.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -133,6 +133,20 @@
  *              The bin they are on is the job's status-2 instruction, else its lowest sequence left.
  *  PROFILES    A plan has no profile: each bin's job type (and the bin's work zone) picks it, so one
  *              plan can sit under Ground Level and Forklift at once (CC4136, 9 Dec 2026).
+ *  CAPTAINS    Several, each with aisles and/or clients (Malpa server, /cyclecount/captains). A
+ *              differing bin goes to the first captain whose aisles hold its aisle or whose clients
+ *              own one of its differing items; a captain with neither takes the rest; nobody else
+ *              (and never the counter themself) - with no match it goes straight to reconcile.
+ *  CAPTAIN     When the captain finishes a recount: an item matching the system is fine as it is;
+ *  RULES       every differing item matching the first count is accepted at once (reconcile as
+ *              counted, reason Cycle Count); any item matching neither sends the bin back to the
+ *              team - its counts are recounted (Canary7 deletes them, the job stays open) and the
+ *              job is unassigned so the profile hands it out again. No first count to compare
+ *              (an old escalation) leaves it for a Receiver, as before.
+ *  ACCEPT      Ready to reconcile: tick bins (or all) and Accept as counted: each count is
+ *              reconciled with the change Canary7 offers (counted - system), Adjustment, Cycle
+ *              Count; 0 is No adjustment. Auto reconcile does the same for every bin whose items
+ *              are all within N% of the system quantity (a system of 0 never is).
  *  OUR PLANS   Plans made here are named user_initiated_<time>; Canary7's own short-pick plans are
  *              user_initiated_job_<time> (job type 70) and are ~95 of the newest 100. cc-plan
  *              ignores name and leading_status_id filters, so the plan ids come from the Malpa
@@ -154,7 +168,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -553,6 +567,7 @@
     return ((o.item.company && o.item.company.company_code) || '') + ' · ' + o.item.item_code + ' · ' + (f > 1 ? name + ' of ' + f : name);
   }
   function isReceiver(me) { return !!(me && (me.roles || []).some(r => Number(r.id) === RECEIVER_ROLE_ID)); }
+  function storedPct() { try { const v = Number(localStorage.getItem('mcc_autopct')); return Number.isFinite(v) && v >= 0 && v <= 100 && localStorage.getItem('mcc_autopct') !== null ? v : 5; } catch (_) { return 5; } }
   function userFilter(list, q) {
     const t = String(q || '').trim().toLowerCase();
     return (list || []).filter(u => !t || String(u.name || '').toLowerCase().includes(t) || String(u.username || '').toLowerCase().includes(t)).slice(0, 60);
@@ -602,7 +617,7 @@
     // receivers
     recipes: [], recipeId: null, draft: null, dirty: false, stepId: null, pvOpen: new Set(),
     runResult: null, running: null,
-    plans: null, planCounts: {}, planBins: null, planOpen: new Set(), escalations: null, ready: null, withCaptain: null,
+    plans: null, planCounts: {}, planBins: null, planOpen: new Set(), rcSel: new Set(), autoPct: storedPct(), escalations: null, ready: null, withCaptain: null,
     userQ: '', clientQ: ''
   };
   const R = {
@@ -854,7 +869,37 @@
 body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none}
 .mcc-crash{white-space:pre-wrap;font-family:var(--mono);font-size:12px;padding:12px;background:var(--crit-bg);color:var(--crit-fg);border-radius:var(--r)}
 .mcc-amber{position:fixed;z-index:1100;left:50%;transform:translateX(-50%);top:12px;width:min(520px,calc(100% - 24px));padding:10px 14px;border-radius:var(--r);background:var(--warn-bg);color:var(--warn-fg);box-shadow:var(--pop-shadow);font-size:var(--t-sm)}
-.mcc-nav-icon svg{width:20px;height:20px;fill:none;stroke:#f26247;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+/* Sidebar nav item: the same as Malpa Replen and Suspense */
+#mcc-nav-li{order:-1}
+#mcc-nav{display:flex!important;align-items:center;gap:10px;padding:10px 12px;color:#f5836a!important;font-weight:600;cursor:pointer;transition:background .1s;text-decoration:none!important;position:relative}
+#mcc-nav:hover{background:rgb(245 131 106/.12)}
+#mcc-nav .mcc-nav-icon{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+#mcc-nav .mcc-nav-icon svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#mcc-nav .mcc-nav-label{font-size:17px;font-weight:600}
+/* Ready to reconcile: ticks, the accept bar and auto reconcile */
+.mcc-table th.mcc-ckcol,.mcc-table td.mcc-ckcol{width:34px;padding-right:0}
+.mcc-table input[type=checkbox]{width:16px;height:16px;accent-color:var(--brand,#f26247);cursor:pointer;margin:0}
+.mcc-bulk{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 12px;background:var(--bg-sunken);border-bottom:1px solid var(--border)}
+.mcc-autorc{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--border);font-size:var(--t-sm)}
+.mcc-autorc input{width:72px;text-align:right}
+.mcc-acclist{max-height:260px;overflow:auto;margin:8px 0;border:1px solid var(--border);border-radius:var(--r-sm)}
+.mcc-acclist div{padding:6px 10px;border-bottom:1px solid var(--border);font-size:var(--t-sm)}
+.mcc-acclist div:last-child{border-bottom:0}
+/* Captains */
+.mcc-caps{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;padding:12px}
+.mcc-capcard{border:1px solid var(--border);border-radius:var(--r);padding:10px;background:var(--bg-surface);min-height:110px;display:flex;flex-direction:column;gap:8px;transition:border-color .1s,background .1s}
+.mcc-capcard.over{border-color:var(--brand,#f26247);background:var(--bg-subtle);border-style:dashed}
+.mcc-caphead{display:flex;align-items:flex-start;gap:8px}
+.mcc-chips{display:flex;flex-wrap:wrap;gap:6px}
+.mcc-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);background:var(--bg-subtle);font-size:12px;line-height:18px;user-select:none}
+.mcc-chip[draggable=true]{cursor:grab}
+.mcc-chip.mono{font-family:var(--mono)}
+.mcc-chip.client{border-color:var(--info-fg);color:var(--info-fg);background:var(--info-bg)}
+.mcc-chip.taken{opacity:.55}
+.mcc-chip button{border:0;background:none;color:inherit;cursor:pointer;padding:0 0 0 2px;font-size:13px;line-height:1}
+.mcc-palette{padding:0 12px 12px}
+.mcc-palette h3{font-size:var(--t-sm);margin:10px 0 6px;color:var(--text-muted);font-weight:600}
+.mcc-palette .mcc-chips{max-height:180px;overflow:auto}
 .mcc-short .mcc-keypad button{height:44px}.mcc-short .mcc-loccode{font-size:26px}.mcc-short .mcc-display{height:48px;font-size:28px}
 `;
   function injectCSS() {
@@ -996,6 +1041,10 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     root.addEventListener('input', onInput);
     root.addEventListener('change', onChange);
     root.addEventListener('pointerdown', onPointerDown);
+    root.addEventListener('dragstart', onDragStart);
+    root.addEventListener('dragover', onDragOver);
+    root.addEventListener('dragleave', onDragLeave);
+    root.addEventListener('drop', onDrop);
     const bar = document.querySelector('ul.nav.nav-tabs[role="tablist"]');
     const content = document.querySelector('div.tab-content');
     if (bar && content) {
@@ -1345,14 +1394,15 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
         if (job.escalation) await resolveEscalation(job.escalation.id, 'matched');
         const fin = await confirmIfDone(job.planId);
         note = (counted ? 'Every count matched.' : 'Bin is empty, as expected.') + (fin ? ' ' + fin + ' is finished.' : '');
-      } else if (job.escalation || !captainFor()) {
-        // The captain's own count (or no captain): it waits in Reconciliation Pending for a Receiver.
+      } else if (job.escalation) {
+        note = await captainDone(differs);
+      } else if (!captainForBin(aisleOf(job.loc), differs.map(r => r.company_id), R.me && R.me.id)) {
+        // No captain covers this bin: it waits in Reconciliation Pending for a Receiver.
         try { await apiPost('cycle-count/cc-plan-location/complete-location-count', { job_instruction_id: job.jiId }); } catch (_) {}
-        if (job.escalation) await resolveEscalation(job.escalation.id, 'reconcile');
-        else await raiseEscalation(differs, null);
+        await raiseEscalation(differs, null);
         note = differs.length + ' count' + (differs.length > 1 ? 's differ' : ' differs') + ' - waiting for a Receiver to reconcile.';
       } else {
-        const cap = captainFor();
+        const cap = captainForBin(aisleOf(job.loc), differs.map(r => r.company_id), R.me && R.me.id);
         await handToCaptain(differs, cap);
         note = differs.length + ' count' + (differs.length > 1 ? 's' : '') + ' sent to ' + cap.name + ' for a recount.';
       }
@@ -1368,9 +1418,25 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (advance) await nextBin();
   }
 
-  function captainFor() {
-    const c = R.state && R.state.captain;
-    return c && R.me && Number(c.user_id) !== Number(R.me.id) ? c : null;
+  /** The captains: several since 1.7.0; one set before that reads as one that takes everything. */
+  function captainsList() {
+    const s = R.state || {};
+    return Array.isArray(s.captains) ? s.captains : s.captain ? [Object.assign({ aisles: [], clients: [] }, s.captain)] : [];
+  }
+  function isCatchAll(c) { return !(c.aisles || []).length && !(c.clients || []).length; }
+  function aisleOf(loc) { return String((loc && (loc.template_field_1 || String(loc.location_code || '').split('-')[0])) || ''); }
+  /** Who recounts a bin: the first captain covering its aisle or one of its clients, else the one that takes the rest. Never the counter. */
+  function captainForBin(aisle, companyIds, notUserId) {
+    const caps = captainsList().filter(c => Number(c.user_id) !== Number(notUserId));
+    const ids = (companyIds || []).map(Number);
+    return caps.find(c => !isCatchAll(c) && ((c.aisles || []).includes(aisle) || (c.clients || []).some(x => ids.includes(Number(x.company_id))))) ||
+      caps.find(isCatchAll) || null;
+  }
+  function captainFor() { return S.job ? captainForBin(aisleOf(S.job.loc), S.recs.map(r => r.company_id), R.me && R.me.id) : null; }
+  /** The captain a bin waiting to be reconciled would go to (not whoever counted it). */
+  function captainForReady(b) {
+    const c0 = b.counts[0] || {};
+    return captainForBin(aisleOf({ location_code: b.location_code }), b.counts.map(c => c.company && c.company.id), c0.counted_user || (c0.countedUser && c0.countedUser.id));
   }
   function escalationItems(recs) {
     return recs.map(r => ({ inventory_id: r.inventory_id, item_id: r.item_id, item_code: r.item_code, item_unit_of_measure_id: r.item_unit_of_measure_id, uom: r.unit_of_measure_name, factor: r.factor, found: !!r.found,
@@ -1388,16 +1454,62 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   }
   async function resolveEscalation(id, outcome) { return proxyPost('/cyclecount/escalations/resolve', { id, outcome }); }
 
-  /** Recount each differing record (Canary7 deletes the count), then give the job to the captain. */
-  async function handToCaptain(recs, cap) {
+  /** Recount each differing record in the open bin: Canary7 deletes the count and the job stays open for it. */
+  async function recountDiffers(recs) {
     const job = S.job;
     const counts = await apiGet('cycle-count/cc-plan-count', { plan_id: job.planId, 'per-page': 200 });
     const ids = new Set(recs.map(r => r.inventory_id));
     const mine = (Array.isArray(counts) ? counts : []).filter(c => Number(c.location_id) === Number(job.loc.id) && ids.has(c.inventory_id) && Number(c.status_id) === 2);
     for (const c of mine) await apiGet('cycle-count/cc-plan-count/recount', { cc_plan_count_id: c.id, plan_id: job.planId, location_id: job.loc.id });
+  }
+  /** Recount each differing record, then give the job to the captain. */
+  async function handToCaptain(recs, cap) {
+    const job = S.job;
+    await recountDiffers(recs);
     await apiGet('job/job/assign-job', { job_id: job.jobId, user_id: cap.user_id });
     const ok = await raiseEscalation(recs, cap);
     if (!ok) throw new Error('The recount is in Canary7 for ' + cap.name + ', but the Malpa server did not record it, so it will not show on their list.');
+  }
+
+  function lastOf(a) { return Array.isArray(a) && a.length ? Number(a[a.length - 1]) : null; }
+  /**
+   * The captain's recount against the first count, item by item (only items that differ from the system):
+   * 'agree' every one matches the first count; 'requeue' one matches neither; 'unknown' no first count to compare.
+   */
+  function captainVerdict(differs, items) {
+    let unknown = false;
+    for (const r of differs) {
+      const it = (items || []).find(x => x.inventory_id && Number(x.inventory_id) === Number(r.inventory_id)) ||
+        (items || []).find(x => !x.inventory_id && Number(x.item_id) === Number(r.item_id) && Number(x.item_unit_of_measure_id) === Number(r.item_unit_of_measure_id));
+      const first = it ? lastOf(it.counts) : null, mine = lastOf(S.entries[r.inventory_id].counts);
+      if (first === null) { unknown = true; continue; }
+      if (first !== mine) return 'requeue';
+    }
+    return unknown ? 'unknown' : 'agree';
+  }
+  /** The captain finished a recount with counts that differ from the system. Returns the note for the bin. */
+  async function captainDone(differs) {
+    const job = S.job, esc = job.escalation, who = esc.by_name || 'the first count';
+    const verdict = captainVerdict(differs, esc.items);
+    if (verdict === 'requeue') {
+      await recountDiffers(differs);
+      try { await apiGet('job/job/unassign-job', { job_id: job.jobId }); } catch (_) {}
+      await resolveEscalation(esc.id, 'requeued');
+      audit('captain_requeue', { plan_id: job.planId, location: job.loc.location_code, job_id: job.jobId, escalation: esc.id });
+      return 'Your count differs from the system and from ' + who + ', so the bin goes back to the team to count again.';
+    }
+    try { await apiPost('cycle-count/cc-plan-location/complete-location-count', { job_instruction_id: job.jiId }); } catch (_) {}
+    if (verdict === 'agree') {
+      try {
+        const res = await acceptBins([{ key: job.planId + ':' + job.loc.id, plan_id: job.planId, location_id: job.loc.id, location_code: job.loc.location_code, plan_no: '', esc }], 'the captain agreed with ' + who);
+        return 'Your count agrees with ' + who + ', so it is accepted and stock is updated.' + (res.finished.length ? ' ' + res.finished.join(', ') + ' is finished.' : '');
+      } catch (e) {
+        await resolveEscalation(esc.id, 'reconcile');
+        return 'Your count agrees with ' + who + ', but stock was not updated (' + e.message + '). It waits for a Receiver to reconcile.';
+      }
+    }
+    await resolveEscalation(esc.id, 'reconcile');
+    return differs.length + ' count' + (differs.length > 1 ? 's differ' : ' differs') + ' - waiting for a Receiver to reconcile.';
   }
 
   /** Straight on to the next bin: the same profile's next job, or the captain's next recount. */
@@ -1981,6 +2093,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     S.escalations = escs;
     S.withCaptain = escs.filter(e => e.status === 'open' && e.captain_user_id);
     S.ready = readyBins(Array.isArray(pend) ? pend : [], escs);
+    const still = new Set(S.ready.map(b => b.key)); [...S.rcSel].forEach(k => { if (!still.has(k)) S.rcSel.delete(k); });
     S.plans = await ourPlans(Array.isArray(plans) ? plans : [], runR.ok ? runR.body.rows || [] : []);
     render();
     await loadProfiles().catch(() => null);
@@ -2112,12 +2225,21 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       '<span class="mcc-spacer"></span><button class="mcc-iconbtn" data-act="plans-refresh" aria-label="Refresh">' + ICON.refresh + '</button></div>';
     if (S.ready === null) h += SKEL2;
     else if (!ready.length) h += '<div class="mcc-empty">Nothing waiting. Counts that still differ after a recount land here.</div>';
-    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Bin</th><th>Item</th><th class="mcc-num">System</th><th class="mcc-num">Counted</th></tr></thead><tbody>' +
-      ready.map(b => b.counts.map((c, k) => '<tr>' + (k === 0 ? '<td rowspan="' + b.counts.length + '"><b class="mcc-mono">' + esc(b.location_code) + '</b><span class="mcc-sub">' + esc(b.plan_no) + '</span>' + captainPill(b) + '<div class="mcc-binacts"><button class="mcc-btn sm primary" data-act="reconcile" data-id="' + esc(b.key) + '">Reconcile</button>' +
-        (captainNow() ? '<button class="mcc-btn sm" data-act="send-captain" data-id="' + esc(b.key) + '">Send to ' + esc(captainNow().name) + '</button>' : '') + '</div></td>' : '') +
+    else {
+      const auto = autoBins(S.autoPct), sel = ready.filter(b => S.rcSel.has(b.key)), selItems = sel.reduce((a, b) => a + b.counts.length, 0), all = sel.length === ready.length;
+      h += '<div class="mcc-autorc"><label for="mcc-autopct">Auto reconcile bins where every count is within</label><input class="mcc-inp" id="mcc-autopct" type="number" min="0" max="100" step="0.5" inputmode="decimal" data-act="auto-pct" value="' + esc(S.autoPct) + '"><span>% of the system quantity</span>' +
+        '<span class="mcc-muted" id="mcc-autoprev">' + esc(autoPreviewText(auto)) + '</span><span class="mcc-spacer"></span>' +
+        '<button class="mcc-btn sm" data-act="auto-run" id="mcc-autorun"' + (auto.length && !S.busy ? '' : ' disabled') + '>Auto reconcile' + (auto.length ? ' ' + auto.length : '') + '</button></div>';
+      if (sel.length) h += '<div class="mcc-bulk"><b>' + sel.length + ' bin' + (sel.length > 1 ? 's' : '') + ' selected</b><span class="mcc-muted">' + selItems + ' item' + (selItems > 1 ? 's' : '') + '</span><span class="mcc-spacer"></span>' +
+        '<button class="mcc-btn sm ghost" data-act="rc-clear">Clear</button><button class="mcc-btn sm primary" data-act="accept-sel"' + (S.busy ? ' disabled' : '') + '>Accept as counted</button></div>';
+      h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th class="mcc-ckcol"><input type="checkbox" data-act="rc-all" aria-label="Select every bin"' + (all ? ' checked' : '') + '></th><th>Bin</th><th>Item</th><th class="mcc-num">System</th><th class="mcc-num">Counted</th></tr></thead><tbody>' +
+      ready.map(b => b.counts.map((c, k) => '<tr>' + (k === 0 ? '<td class="mcc-ckcol" rowspan="' + b.counts.length + '"><input type="checkbox" data-act="rc-sel" data-id="' + esc(b.key) + '" aria-label="Select ' + esc(b.location_code) + '"' + (S.rcSel.has(b.key) ? ' checked' : '') + '></td>' +
+        '<td rowspan="' + b.counts.length + '"><b class="mcc-mono">' + esc(b.location_code) + '</b><span class="mcc-sub">' + esc(b.plan_no) + '</span>' + captainPill(b) + '<div class="mcc-binacts"><button class="mcc-btn sm primary" data-act="reconcile" data-id="' + esc(b.key) + '">Reconcile</button>' +
+        (captainForReady(b) ? '<button class="mcc-btn sm" data-act="send-captain" data-id="' + esc(b.key) + '">Send to ' + esc(captainForReady(b).name) + '</button>' : '') + '</div></td>' : '') +
         '<td class="mcc-mono">' + esc(itemCode(c)) + '<span class="mcc-sub">' + esc([(c.company && c.company.company_code) || '', uomName(c)].filter(Boolean).join(' · ')) + '</span></td>' +
         '<td class="mcc-num">' + fmt(c.on_hand_quantity_at_count) + '</td><td class="mcc-num">' + fmt(c.counted_quantity) + (c.countedUser && c.countedUser.name ? '<span class="mcc-sub">' + esc(c.countedUser.name) + '</span>' : '') + '</td></tr>').join('')).join('') +
       '</tbody></table></div>';
+    }
     h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>With the captain</h2>' + (wc.length ? '<span class="mcc-pill">' + wc.length + '</span>' : '') + '</div>';
     if (S.ready === null) h += SKEL2;
     else if (!wc.length) h += '<div class="mcc-empty">No recounts waiting for the captain.</div>';
@@ -2179,6 +2301,85 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (adj && needsReason(sh.counts) && !sh.reasonId) return 'Choose a reason.';
     return '';
   }
+  /** Send one count's decision to Canary7: adjust by n, no adjustment, or delete the count. */
+  async function postCount(c, mode, n, typeId, reasonId, comment) {
+    const inv = c.inventory || {};
+    if (mode === 'adjust') {
+      return apiPost('cycle-count/cc-plan-count/reconcile', {
+        inventory_id: c.inventory_id, item_id: c.item_id, location_id: c.location_id, item_unit_of_measure_id: c.item_unit_of_measure_id,
+        adjustment_type_id: Number(typeId), inventory_status: inv.inventory_status || 'available',
+        batch_no: inv.batch_id !== undefined ? inv.batch_id : null, license_plate_no: inv.license_plate_no || null,
+        id: c.id, new_on_hand_quantity: n, quantity_entry_mode: 'units', reason_id: reasonId ? Number(reasonId) : null, comment: comment || ADJ_COMMENT
+      });
+    }
+    if (mode === 'none') return apiPost('cycle-count/cc-plan-count/no-adjustment', { inventory_id: c.inventory_id, new_on_hand_quantity: 0, id: c.id, quantity_entry_mode: 'units' });
+    if (mode === 'delete') return api('DELETE', 'cycle-count/cc-plan-count/delete-count', { cc_plan_count_id: c.id });
+  }
+  /**
+   * Accept bins as counted: every count waiting in each bin is reconciled with the change Canary7
+   * offers (a change of 0 is No adjustment), type Adjustment, reason Cycle Count. Bin by bin, read
+   * back; the first failure stops it (err.done says how many bins went through). Plans with nothing
+   * left are confirmed. Returns { done, finished }.
+   */
+  async function acceptBins(bins, why, onProgress) {
+    await loadAdjLists();
+    const ty = R.adjTypes.find(x => x.name === ADJ_TYPE_NAME) || R.adjTypes[0], rs = R.reasons.find(x => x.reason_code === ADJ_REASON_NAME);
+    const done = [], plans = new Set(), finished = [];
+    const confirmAll = async () => { for (const p of plans) { const f = await confirmIfDone(p); if (f) finished.push(f); } };
+    try {
+      if (!ty) throw new Error('Canary7 offers no adjustment type.');
+      for (const b of bins) {
+        const counts = await readBinCounts(b);
+        if (!counts.length) continue;
+        const sent = [];
+        for (const c of counts) {
+          const n = suggestedAmount(c);
+          if (n && needsReason([c]) && !rs) throw new Error(itemCode(c) + ' needs a reason and Canary7 has no "' + ADJ_REASON_NAME + '" reason.');
+          await postCount(c, n ? 'adjust' : 'none', n, ty.id, rs ? rs.id : null, ADJ_COMMENT + ' - ' + why);
+          sent.push([c.id, n ? 'adjust' : 'none', n]);
+        }
+        const ids = new Set(counts.map(c => c.id));
+        if ((await readBinCounts(b)).some(c => ids.has(c.id))) throw new Error('Canary7 answered, but counts in ' + b.location_code + ' are still waiting. Check ' + (b.plan_no || 'the plan') + ' in Canary7.');
+        if (b.esc && b.esc.status !== 'closed') await resolveEscalation(b.esc.id, 'reconciled');
+        audit('reconcile', { plan_id: b.plan_id, location: b.location_code, counts: sent, type: ty.id, reason: rs ? rs.id : null, accepted: why });
+        done.push(b); plans.add(b.plan_id);
+        if (onProgress) onProgress(done.length);
+      }
+    } catch (e) { await confirmAll().catch(() => null); e.done = done; throw e; }
+    await confirmAll();
+    return { done, finished };
+  }
+  /** Within pct% of the system quantity, both ways. A system quantity of 0 never is. */
+  function withinPct(c, pct) {
+    const sys = Number(c.on_hand_quantity_at_count) || 0, cnt = Number(c.counted_quantity) || 0;
+    return sys > 0 && Math.abs(cnt - sys) / sys * 100 <= Number(pct) + 1e-9;
+  }
+  function autoBins(pct) { return Number(pct) > 0 ? (S.ready || []).filter(b => b.counts.length && b.counts.every(c => withinPct(c, pct))) : []; }
+  function autoPreviewText(list) {
+    const items = list.reduce((a, b) => a + b.counts.length, 0);
+    return list.length ? list.length + ' bin' + (list.length > 1 ? 's' : '') + ' · ' + items + ' item' + (items > 1 ? 's' : '') : 'No bins within that';
+  }
+  function openAccept(keys, why) {
+    const bins = (S.ready || []).filter(b => keys.includes(b.key));
+    if (!bins.length || S.busy) return;
+    S.sheet = { kind: 'accept', keys: bins.map(b => b.key), why };
+    render();
+  }
+  async function doAccept() {
+    const sh = S.sheet; if (!sh || sh.busy) return;
+    const bins = (S.ready || []).filter(b => sh.keys.includes(b.key));
+    sh.busy = true; sh.progress = 0; sh.error = null; render();
+    try {
+      const res = await acceptBins(bins, sh.why, (n) => { sh.progress = n; if (S.sheet === sh) render(); });
+      S.sheet = null; S.rcSel.clear();
+      toast(res.done.length + ' bin' + (res.done.length === 1 ? '' : 's') + ' accepted as counted; stock is updated.' + (res.finished.length ? ' ' + res.finished.join(', ') + ' finished.' : ''));
+    } catch (e) {
+      sh.busy = false;
+      sh.error = ((e.done || []).length ? e.done.length + ' of ' + bins.length + ' bins done. ' : '') + e.message;
+      (e.done || []).forEach(b => { S.rcSel.delete(b.key); sh.keys = sh.keys.filter(k => k !== b.key); });
+    }
+    loadPlans();
+  }
   async function doReconcile() {
     const sh = S.sheet; if (!sh || !sh.counts || !sh.counts.length || sh.busy) return;
     const bad = reconcileProblem(sh);
@@ -2187,20 +2388,9 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const done = [];
     try {
       for (const c of sh.counts) {
-        const r = sh.rows[c.id], inv = c.inventory || {}, n = Number(r.amount);
+        const r = sh.rows[c.id], n = Number(r.amount);
         const mode = r.mode === 'adjust' && n === 0 ? 'none' : r.mode;
-        if (mode === 'adjust') {
-          await apiPost('cycle-count/cc-plan-count/reconcile', {
-            inventory_id: c.inventory_id, item_id: c.item_id, location_id: c.location_id, item_unit_of_measure_id: c.item_unit_of_measure_id,
-            adjustment_type_id: Number(sh.typeId), inventory_status: inv.inventory_status || 'available',
-            batch_no: inv.batch_id !== undefined ? inv.batch_id : null, license_plate_no: inv.license_plate_no || null,
-            id: c.id, new_on_hand_quantity: n, quantity_entry_mode: 'units', reason_id: sh.reasonId ? Number(sh.reasonId) : null, comment: sh.comment || ADJ_COMMENT
-          });
-        } else if (mode === 'none') {
-          await apiPost('cycle-count/cc-plan-count/no-adjustment', { inventory_id: c.inventory_id, new_on_hand_quantity: 0, id: c.id, quantity_entry_mode: 'units' });
-        } else if (mode === 'delete') {
-          await api('DELETE', 'cycle-count/cc-plan-count/delete-count', { cc_plan_count_id: c.id });
-        }
+        await postCount(c, mode, n, sh.typeId, sh.reasonId, sh.comment);
         done.push([c.id, mode, mode === 'adjust' ? n : 0]);
       }
       const left = await readBinCounts(sh.b);
@@ -2233,14 +2423,13 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       return p.plan_no || 'The plan';
     } catch (e) { console.warn(TAG, 'plan not confirmed by itself', planId, e.message); return ''; }
   }
-  function captainNow() { return (R.state && R.state.captain) || null; }
   /**
    * Send a bin that is waiting to be reconciled back for a recount by the captain: Canary7's recount
    * deletes each count and makes a new count job for the bin, which goes to the captain and onto
    * their recount list.
    */
   async function sendToCaptain(key) {
-    const b = (S.ready || []).find(x => x.key === key), cap = captainNow();
+    const b = (S.ready || []).find(x => x.key === key), cap = b && captainForReady(b);
     S.sheet = null;
     if (!b || !cap) { render(); return; }
     S.busy = true; say('ok', 'Sending ' + b.location_code + ' to ' + cap.name + '…'); render();
@@ -2261,7 +2450,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
         plan_id: b.plan_id, job_id: job.id, job_instruction_id: ji.id, profile_id: prof ? prof.id : null, location_id: b.location_id, location_code: b.location_code,
         items: counts.map(c => { const f = Number(c.itemUnitOfMeasure && c.itemUnitOfMeasure.factor) || 1;
           return { inventory_id: c.inventory_id, item_id: c.item_id, item_code: itemCode(c), item_unit_of_measure_id: c.item_unit_of_measure_id, uom: uomName(c), factor: f, found: false,
-            stock: (Number(c.on_hand_quantity_at_count) || 0) / f, counts: [Number(c.counted_quantity)] }; }),
+            stock: (Number(c.on_hand_quantity_at_count) || 0) / f, counts: [(Number(c.counted_quantity) || 0) / f] }; }),
         captain_user_id: cap.user_id, captain_name: cap.name
       });
       audit('send_to_captain', { plan_id: b.plan_id, location: b.location_code, job_id: job.id, captain: cap.user_id, counts: counts.map(c => c.id) });
@@ -2288,21 +2477,111 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     return R.users;
   }
   function captainView() {
-    const m = msgHtml(), st = R.state, cap = st && st.captain;
-    let h = '<div class="mcc-wrap">' + m;
+    const m = msgHtml(), st = R.state, caps = captainsList(), edit = !!R.receiver;
+    let h = '<div class="mcc-wrap wide">' + m;
     if (R.stateErr) return h + '<div class="mcc-callout err">' + esc(R.stateErr) + '</div></div>';
     if (!st) return h + '<div class="mcc-skel"></div></div>';
-    h += '<div class="mcc-panel"><div class="mcc-panel-head"><h2>Cycle count captain</h2><span class="mcc-spacer"></span><button class="mcc-btn sm" data-act="captain-pick">' + (cap ? 'Change' : 'Choose') + '</button></div>' +
-      '<div style="padding:12px">' + (cap ? '<b>' + esc(cap.name) + '</b><span class="mcc-sub">Since ' + esc(dateText(cap.since)) + ' · set by ' + esc(cap.by_name || '') + '</span>'
-        : '<span class="mcc-muted">No captain. Counts that differ go straight to Ready to reconcile.</span>') + '</div></div>';
-    return h + '</div>';
+    const owner = {};
+    caps.forEach(c => { (c.aisles || []).forEach(a => { owner['aisle:' + a] = c.name; }); (c.clients || []).forEach(x => { owner['client:' + x.company_id] = c.name; }); });
+    h += '<div class="mcc-panel"><div class="mcc-panel-head"><h2>Cycle count captains</h2>' + (caps.length ? '<span class="mcc-pill">' + caps.length + '</span>' : '') + '<span class="mcc-spacer"></span>' +
+      (edit ? '<button class="mcc-btn sm" data-act="captain-pick">' + ICON.plus + ' Add captain</button>' : '') + '</div>';
+    h += '<p class="mcc-hint" style="padding:10px 12px 0;margin:0">Drag aisles or clients onto a captain: they get only the recounts in those. A captain with none takes every recount nobody else covers. With no captain for a bin, its counts go straight to Ready to reconcile.</p>';
+    if (!caps.length) h += '<div class="mcc-empty">No captains yet.</div>';
+    else if (!caps.some(isCatchAll)) h += '<div class="mcc-callout warn" style="margin:10px 12px 0">Nobody takes the rest: a bin outside these aisles and clients goes straight to Ready to reconcile.</div>';
+    else h += '<div class="mcc-caps">' + caps.map(c => {
+      const chips = (c.aisles || []).map(a => '<span class="mcc-chip mono"' + (edit ? ' draggable="true" data-drag="aisle:' + esc(a) + '"' : '') + '>' + esc(a) + (edit ? '<button data-act="cap-unscope" data-id="' + c.user_id + '|aisle:' + esc(a) + '" aria-label="Take ' + esc(a) + ' from ' + esc(c.name) + '">×</button>' : '') + '</span>')
+        .concat((c.clients || []).map(x => '<span class="mcc-chip client"' + (edit ? ' draggable="true" data-drag="client:' + x.company_id + '"' : '') + '>' + esc(x.company_code || x.company_id) + (edit ? '<button data-act="cap-unscope" data-id="' + c.user_id + '|client:' + x.company_id + '" aria-label="Take ' + esc(x.company_code) + ' from ' + esc(c.name) + '">×</button>' : '') + '</span>'));
+      return '<div class="mcc-capcard" data-drop="' + c.user_id + '"><div class="mcc-caphead"><div style="flex:1"><b>' + esc(c.name) + '</b><span class="mcc-sub">' +
+        (isCatchAll(c) ? 'Takes every other recount' : (c.aisles || []).length + ' aisle' + ((c.aisles || []).length === 1 ? '' : 's') + ' · ' + (c.clients || []).length + ' client' + ((c.clients || []).length === 1 ? '' : 's')) + '</span></div>' +
+        (edit ? '<button class="mcc-iconbtn" data-act="cap-remove" data-id="' + c.user_id + '" aria-label="Remove ' + esc(c.name) + ' as captain">' + ICON.close + '</button>' : '') + '</div>' +
+        '<div class="mcc-chips">' + (chips.join('') || '<span class="mcc-muted">Drop aisles or clients here</span>') + '</div>' +
+        (edit ? '<div class="mcc-binacts"><button class="mcc-btn sm ghost" data-act="cap-aisles" data-id="' + c.user_id + '">' + ICON.plus + ' Aisles</button><button class="mcc-btn sm ghost" data-act="cap-clients" data-id="' + c.user_id + '">' + ICON.plus + ' Clients</button></div>' : '') + '</div>';
+    }).join('') + '</div>';
+    if (edit && caps.length) {
+      const aisles = R.universe ? optsOf('aisle') : null, cos = R.companies;
+      const chip = (key, label, cls) => '<span class="mcc-chip ' + cls + (owner[key] ? ' taken' : '') + '" draggable="true" data-drag="' + esc(key) + '" title="' + esc(owner[key] ? 'With ' + owner[key] + ' - drop on another captain to move it' : 'Drag onto a captain') + '">' + esc(label) + (owner[key] ? ' <span class="mcc-muted">· ' + esc(owner[key]) + '</span>' : '') + '</span>';
+      h += '<div class="mcc-palette"><h3>Aisles</h3><div class="mcc-chips">' + (aisles ? aisles.map(o => chip('aisle:' + o.v, o.l, 'mono')).join('') : (R.universeErr ? '<span class="mcc-muted">' + esc(R.universeErr) + '</span>' : '<div class="mcc-skel" style="width:100%"></div>')) + '</div>' +
+        '<h3>Clients</h3><div class="mcc-chips">' + (cos ? cos.map(c => chip('client:' + c.id, c.company_code, 'client')).join('') : '<div class="mcc-skel" style="width:100%"></div>') + '</div></div>';
+    }
+    return h + '</div></div>';
   }
-  async function setCaptain(u) {
-    S.sheet = null; render();
-    const r = await proxyPost('/cyclecount/captain', { user_id: u.id, name: u.name });
-    if (!r.ok) { say('err', proxyError(r)); render(); return; }
+  /** Save the whole list; the screen shows it straight away and goes back if the Malpa server refuses. */
+  let _capSeq = 0;
+  async function saveCaptains(list, said, quiet) {
+    const before = R.state, seq = ++_capSeq;
+    R.state = Object.assign({}, R.state, { captains: list }); if (!quiet) render();
+    const r = await proxyPost('/cyclecount/captains', { captains: list.map(c => ({ user_id: c.user_id, name: c.name, aisles: c.aisles || [], clients: c.clients || [] })) });
+    if (seq !== _capSeq) return r.ok;   // a newer change is on its way: its answer is the one to show
+    if (!r.ok) { R.state = before; say('err', 'Not saved: ' + proxyError(r)); loadState(true).then(render, () => {}); render(); return false; }
     R.state = Object.assign({}, R.state, r.body); R.stateAt = Date.now();
-    toast(u.name + ' is the captain.'); render();
+    if (said) toast(said);
+    render(); return true;
+  }
+  function copyCaptains() { return captainsList().map(c => ({ user_id: c.user_id, name: c.name, aisles: (c.aisles || []).slice(), clients: (c.clients || []).map(x => Object.assign({}, x)) })); }
+  function splitKey(key) { const i = key.indexOf(':'); return [key.slice(0, i), key.slice(i + 1)]; }
+  /** In a copied list: give an aisle or client to one captain; it leaves any other captain that had it. Returns its label. */
+  function giveScope(list, userId, key) {
+    const [kind, v] = splitKey(key), to = list.find(c => Number(c.user_id) === Number(userId)); if (!to) return '';
+    list.forEach(c => { c.aisles = c.aisles.filter(a => !(kind === 'aisle' && a === v)); c.clients = c.clients.filter(x => !(kind === 'client' && String(x.company_id) === v)); });
+    if (kind === 'aisle') { to.aisles.push(v); return v; }
+    const co = (R.companies || []).find(c => String(c.id) === v);
+    to.clients.push({ company_id: Number(v), company_code: co ? co.company_code : v });
+    return co ? co.company_code : v;
+  }
+  function takeScope(list, userId, key) {
+    const [kind, v] = splitKey(key), c = list.find(x => Number(x.user_id) === Number(userId)); if (!c) return;
+    if (kind === 'aisle') c.aisles = c.aisles.filter(a => a !== v); else c.clients = c.clients.filter(x => String(x.company_id) !== v);
+  }
+  function scopeTo(userId, key) {
+    const list = copyCaptains(), label = giveScope(list, userId, key), to = list.find(c => Number(c.user_id) === Number(userId));
+    if (label) return saveCaptains(list, label + ' goes to ' + to.name + '.');
+  }
+  function unscope(userId, key) { const list = copyCaptains(); takeScope(list, userId, key); return saveCaptains(list); }
+  async function setCaptain(u) {
+    S.sheet = null;
+    const list = copyCaptains();
+    if (list.some(c => Number(c.user_id) === Number(u.id))) { render(); return; }
+    list.push({ user_id: u.id, name: u.name, aisles: [], clients: [] });
+    saveCaptains(list, u.name + ' is a captain.');
+  }
+  function removeCaptain(userId) {
+    const list = copyCaptains(), c = list.find(x => Number(x.user_id) === Number(userId));
+    saveCaptains(list.filter(x => x !== c), c ? c.name + ' is no longer a captain.' : '');
+  }
+  /** Touch screens: the same as dragging, from a list. */
+  function pickScope(anchor, userId, kind) {
+    const c = captainsList().find(x => Number(x.user_id) === Number(userId)); if (!c) return;
+    const opts = kind === 'aisle' ? (R.universe ? optsOf('aisle') : []) : (R.companies || []).map(x => ({ v: x.id, l: x.company_code }));
+    const now = kind === 'aisle' ? (c.aisles || []) : (c.clients || []).map(x => x.company_id);
+    // Like the recipe pickers: no redraw while it is open; the list is saved once the ticking stops.
+    let timer = null;
+    openPicker(anchor, opts, now, true, (v, on) => {
+      const list = copyCaptains();
+      if (on) giveScope(list, userId, kind + ':' + v); else takeScope(list, userId, kind + ':' + v);
+      R.state = Object.assign({}, R.state, { captains: list });
+      clearTimeout(timer); timer = setTimeout(() => saveCaptains(copyCaptains(), '', true), 600);
+    });
+  }
+  /* Drag and drop (desktop): chips carry "aisle:A14" or "client:46"; captain cards take them. */
+  function onDragStart(e) {
+    const chip = e.target.closest && e.target.closest('[data-drag]'); if (!chip || !e.dataTransfer) return;
+    e.dataTransfer.setData('text/plain', chip.dataset.drag); e.dataTransfer.effectAllowed = 'move';
+  }
+  function onDragOver(e) {
+    const card = e.target.closest && e.target.closest('[data-drop]'); if (!card) return;
+    e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    document.querySelectorAll('#mcc-root .mcc-capcard.over').forEach(x => { if (x !== card) x.classList.remove('over'); });
+    card.classList.add('over');
+  }
+  function onDragLeave(e) {
+    const card = e.target.closest && e.target.closest('[data-drop]');
+    if (card && !card.contains(e.relatedTarget)) card.classList.remove('over');
+  }
+  function onDrop(e) {
+    const card = e.target.closest && e.target.closest('[data-drop]'); if (!card) return;
+    e.preventDefault(); card.classList.remove('over');
+    const key = e.dataTransfer && e.dataTransfer.getData('text/plain');
+    if (/^(aisle|client):./.test(key || '')) scopeTo(card.dataset.drop, key);
   }
 
   async function loadCompanies() {
@@ -2360,12 +2639,23 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     else if (sh.kind === 'delrecipe') h = modal('Delete ' + esc(S.draft.name) + '?', '<p>The recipe goes for everyone. Counts it already created stay in Canary7.</p>', CANCEL + '<button class="mcc-btn danger solid" data-act="delrecipe-yes">Delete recipe</button>');
     else if (sh.kind === 'captain') {
       const list = userFilter(R.users, S.userQ);
-      h = modal('Choose the captain', '<input class="mcc-inp" id="mcc-userq" placeholder="Search people" aria-label="Search people" value="' + esc(S.userQ) + '">' +
+      h = modal('Add a captain', '<input class="mcc-inp" id="mcc-userq" placeholder="Search people" aria-label="Search people" value="' + esc(S.userQ) + '">' +
         (R.users ? '<div class="mcc-plist" id="mcc-userlist">' + userListHtml(list) + '</div>' : '<div class="mcc-skel"></div>'), CANCEL);
     } else if (sh.kind === 'client') h = modal('Declare ' + esc(sh.c.company_code) + ' fully counted?', '<p>From now on, anyone adjusting ' + esc(sh.c.company_code) + ' stock is warned that it was fully counted on ' + esc(dateText(Date.now())) + ' before they go ahead.</p>', CANCEL + '<button class="mcc-btn primary" data-act="client-yes">Declare fully counted</button>');
     else if (sh.kind === 'client-clear') h = modal('Clear fully counted for ' + esc(sh.c.company_code) + '?', '<p>Adjustments to ' + esc(sh.c.company_code) + ' stock stop showing the warning.</p>', CANCEL + '<button class="mcc-btn danger solid" data-act="client-clear-yes">Clear</button>');
+    else if (sh.kind === 'accept') {
+      const bins = (S.ready || []).filter(b => sh.keys.includes(b.key)), items = bins.reduce((a, b) => a + b.counts.length, 0);
+      const line = (c) => { const n = suggestedAmount(c); return esc(itemCode(c)) + ' <b>' + (n > 0 ? '+' : '') + fmt(n) + '</b>'; };
+      h = modal('Accept ' + bins.length + ' bin' + (bins.length === 1 ? '' : 's') + ' as counted?',
+        '<p>Stock in Canary7 becomes what was counted for ' + items + ' item' + (items === 1 ? '' : 's') + ': type ' + esc(ADJ_TYPE_NAME) + ', reason ' + esc(ADJ_REASON_NAME) + '. This cannot be undone.</p>' +
+        (sh.why !== 'accepted as counted' ? '<p class="mcc-hint">' + esc(sh.why.charAt(0).toUpperCase() + sh.why.slice(1)) + '.</p>' : '') +
+        '<div class="mcc-acclist">' + bins.map(b => '<div><b class="mcc-mono">' + esc(b.location_code) + '</b> <span class="mcc-muted">' + esc(b.plan_no) + '</span> · ' + b.counts.map(line).join(' · ') + '</div>').join('') + '</div>' +
+        (sh.busy ? '<p class="mcc-hint">Updating ' + (sh.progress + 1 > bins.length ? bins.length : sh.progress + 1) + ' of ' + bins.length + '…</p>' : '') +
+        (sh.error ? '<div class="mcc-callout err">' + esc(sh.error) + '</div>' : ''),
+        (sh.busy ? '' : CANCEL) + '<button class="mcc-btn primary" data-act="accept-yes"' + (sh.busy || !bins.length ? ' disabled' : '') + '>Accept and update stock</button>');
+    }
     else if (sh.kind === 'send-captain') {
-      const b = (S.ready || []).find(x => x.key === sh.id), cap = captainNow(), n = b ? b.counts.length : 0;
+      const b = (S.ready || []).find(x => x.key === sh.id), cap = b && captainForReady(b), n = b ? b.counts.length : 0;
       h = modal('Send ' + esc(b ? b.location_code : '') + ' to ' + esc(cap ? cap.name : 'the captain') + '?',
         '<p>The ' + (n === 1 ? 'count is' : n + ' counts are') + ' deleted in Canary7 and a new count job for the bin goes to ' + esc(cap ? cap.name : 'the captain') + '. Stock does not change.</p>' +
         '<p class="mcc-hint">It shows under With the captain until the recount is done.</p>',
@@ -2527,7 +2817,10 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     }
     if (tab === 'plans') { loadPlans(); loadState().then(render); }
     if (tab === 'clients') { loadState(true).then(render); loadCompanies().then(render, e => { say('err', e.message); render(); }); }
-    if (tab === 'captain') loadState(true).then(render);
+    if (tab === 'captain') {
+      loadState(true).then(render);
+      if (R.receiver) { if (!R.universe) loadUniverse(false); loadCompanies().then(render, e => { say('err', e.message); render(); }); }
+    }
     render();
   }
   function onClick(e) {
@@ -2580,6 +2873,16 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'confirm-plan': { const p = (S.plans || []).find(x => String(x.id) === id); S.sheet = { kind: 'confirm-plan', id, code: p ? p.plan_no : id }; render(); return; }
       case 'confirm-plan-yes': confirmPlan(S.sheet.id); return;
       case 'send-captain': if (!S.busy) { S.sheet = { kind: 'send-captain', id }; render(); } return;
+      case 'rc-sel': if (S.rcSel.has(id)) S.rcSel.delete(id); else S.rcSel.add(id); render(); return;
+      case 'rc-all': { const all = (S.ready || []).every(b => S.rcSel.has(b.key)); S.rcSel.clear(); if (!all) (S.ready || []).forEach(b => S.rcSel.add(b.key)); render(); return; }
+      case 'rc-clear': S.rcSel.clear(); render(); return;
+      case 'accept-sel': openAccept([...S.rcSel], 'accepted as counted'); return;
+      case 'auto-run': openAccept(autoBins(S.autoPct).map(b => b.key), 'auto reconcile, every count within ' + S.autoPct + '% of the system'); return;
+      case 'accept-yes': doAccept(); return;
+      case 'cap-remove': removeCaptain(id); return;
+      case 'cap-unscope': { const i = id.indexOf('|'); unscope(id.slice(0, i), id.slice(i + 1)); return; }
+      case 'cap-aisles': pickScope(t, id, 'aisle'); return;
+      case 'cap-clients': pickScope(t, id, 'client'); return;
       case 'send-captain-yes': sendToCaptain(S.sheet.id); return;
       case 'captain-pick': S.sheet = { kind: 'captain' }; S.userQ = ''; render(); loadUsers().then(render, err => { say('err', err.message); S.sheet = null; render(); }); return;
       case 'captain-set': { const u = (R.users || []).find(x => String(x.id) === id); if (u) setCaptain(u); return; }
@@ -2625,6 +2928,14 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const t = e.target, act = t.dataset && t.dataset.act, s = curStep(), b = t.dataset && t.dataset.id && s ? s.blocks.find(x => x.id === t.dataset.id) : null;
     if (t.id === 'mcc-batch' && S.found) { S.found.batch = t.value; return; }
     if (t.id === 'mcc-lp' && S.found) { S.found.lp = t.value; return; }
+    if (act === 'auto-pct') {
+      const v = Math.min(100, Math.max(0, Number(t.value) || 0));
+      S.autoPct = v; try { localStorage.setItem('mcc_autopct', String(v)); } catch (_) {}
+      const list = autoBins(v), prev = document.getElementById('mcc-autoprev'), btn = document.getElementById('mcc-autorun');
+      if (prev) prev.textContent = autoPreviewText(list);
+      if (btn) { btn.disabled = !list.length || S.busy; btn.textContent = 'Auto reconcile' + (list.length ? ' ' + list.length : ''); }
+      return;
+    }
     if (S.sheet && S.sheet.kind === 'reconcile') {
       const sh = S.sheet;
       if (act === 'rc-amt' && sh.rows[t.dataset.id]) {
@@ -2739,7 +3050,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     natCmp, rowsFrom, FIELDS, newBlock, complete, evalBlock, bracketState, compile, sqlCmp, c7Rule, jobTypeFor, profileFor, runPreview, chunk,
     countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
     handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, startEscalation, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder,
-    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain, counterOf, binOf, loadPlanBins, countersFor, profileGroups, ourPlans
+    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain, counterOf, binOf, loadPlanBins, countersFor, profileGroups, ourPlans,
+    captainsList, captainForBin, captainForReady, captainVerdict, captainDone, acceptBins, withinPct, autoBins, openAccept, doAccept, scopeTo, unscope, setCaptain, removeCaptain
   };
 
   let _tries = 0;

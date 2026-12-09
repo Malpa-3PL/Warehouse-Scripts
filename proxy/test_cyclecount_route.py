@@ -64,9 +64,45 @@ def test_captain_is_receiver_only_and_logged(app):
     assert r["captain"]["user_id"] == 8 and r["captain"]["by_name"] == "Sam"
     c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_R))
     con = cr.db()
-    assert [row[0] for row in con.execute("SELECT user_id FROM captain_log ORDER BY id")] == [8, 9]
+    assert [tuple(row) for row in con.execute("SELECT user_id, scope FROM captain_log ORDER BY id")] == [
+        (8, '{"aisles": [], "clients": []}'), (9, '{"aisles": [], "clients": []}'), (8, "removed")]
     assert con.execute("SELECT COUNT(*) FROM captain").fetchone()[0] == 1   # one per warehouse
     con.close()
+
+
+def test_several_captains_with_aisles_and_clients(app):
+    c = app.test_client()
+    jo = {"user_id": 9, "name": "Jo", "aisles": ["A14", "A15", "A14", ""], "clients": [{"company_id": 46, "company_code": "MA-TRL"}]}
+    alex = {"user_id": 8, "name": "Alex"}
+    assert c.post("/cyclecount/captains", json={"captains": [jo, alex]}, headers=H(TOKEN_P)).status_code == 403
+    st = c.post("/cyclecount/captains", json={"captains": [jo, alex]}, headers=H(TOKEN_R)).get_json()
+    assert [x["user_id"] for x in st["captains"]] == [9, 8]
+    assert st["captains"][0]["aisles"] == ["A14", "A15"] and st["captains"][0]["clients"][0]["company_id"] == 46
+    assert st["captain"]["user_id"] == 8                       # 1.6.0 devices: the one that takes everything
+    st = c.get("/cyclecount/state", headers=H(TOKEN_P)).get_json()
+    assert len(st["captains"]) == 2
+    # unchanged captains are not logged again; removing one is
+    c.post("/cyclecount/captains", json={"captains": [jo]}, headers=H(TOKEN_R))
+    con = cr.db()
+    log = [(r[0], r[1]) for r in con.execute("SELECT user_id, scope FROM captain_log ORDER BY id")]
+    con.close()
+    assert [u for u, _ in log] == [9, 8, 8] and log[-1][1] == "removed"
+    st = c.get("/cyclecount/state", headers=H(TOKEN_P)).get_json()
+    assert st["captain"]["user_id"] == 9                       # no catch-all left: the first
+    # the old route makes that user the only captain, keeping their aisles
+    st = c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_R)).get_json()
+    assert [x["user_id"] for x in st["captains"]] == [9] and st["captains"][0]["aisles"] == ["A14", "A15"]
+    assert c.post("/cyclecount/captains", json={"captains": [{"user_id": "x"}]}, headers=H(TOKEN_R)).status_code == 400
+    assert c.post("/cyclecount/captains", json={"captains": []}, headers=H(TOKEN_R)).get_json()["captains"] == []
+    assert c.get("/cyclecount/state", headers=H(TOKEN_P)).get_json()["captain"] is None
+
+
+def test_captain_set_before_several_reads_as_one(app):
+    con = cr.db()
+    con.execute("INSERT INTO captain (warehouse_id, user_id, name, since, by_user_id, by_name) VALUES (10, 182, 'Zaynne', 1, 182, 'Zaynne')")
+    con.close()
+    st = app.test_client().get("/cyclecount/state", headers=H(TOKEN_P)).get_json()
+    assert st["captains"] == [{"user_id": 182, "name": "Zaynne", "since": 1, "by_name": "Zaynne", "aisles": [], "clients": []}]
 
 
 def test_client_fully_counted_round_trip(app):
@@ -114,6 +150,9 @@ def test_escalation_lifecycle(app):
     assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "reconciled"}, headers=H(TOKEN_R)).get_json()["status"] == "closed"
     assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "reconciled"}, headers=H(TOKEN_R)).status_code == 404
     assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "nope"}, headers=H(TOKEN_R)).status_code == 400
+    # the captain's count agreed with nobody: back to the team
+    eid = c.post("/cyclecount/escalations", json=dict(body, job_id=2213644), headers=H(TOKEN_P)).get_json()["id"]
+    assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "requeued"}, headers=H(TOKEN_P)).get_json()["status"] == "closed"
 
 
 def test_recount_records_who_is_counting(app, tmp_path):

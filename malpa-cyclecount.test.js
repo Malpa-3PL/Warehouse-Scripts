@@ -417,7 +417,8 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
     const body = o.data ? JSON.parse(o.data) : null;
     gmCalls.push({ url: o.url, body, method: o.method });
     const send = (status, data) => setImmediate(() => o.onload({ status, responseText: JSON.stringify(data) }));
-    if (o.url.includes('/cyclecount/state')) return send(200, { ok: true, me: { id: 7 }, receiver: false, captain: NET.captain, clients: NET.clients, recipes: [] });
+    if (o.url.includes('/cyclecount/state')) return send(200, Object.assign({ ok: true, me: { id: 7 }, receiver: false, captain: NET.captain, clients: NET.clients, recipes: [] }, NET.captains ? { captains: NET.captains } : {}));
+    if (o.url.includes('/cyclecount/captains')) return NET.capFail ? send(500, { ok: false, error: 'nope' }) : send(200, { ok: true, captains: body.captains.map(c => Object.assign({ since: 1, by_name: 'Sam' }, c)), captain: null, clients: [], recipes: [] });
     if (o.url.includes('/cyclecount/queue')) return send(200, { ok: true, rows: NET.queue || [] });
     if (o.url.includes('/cyclecount/escalations/resolve')) return send(200, { ok: true, status: 'closed' });
     if (o.url.includes('/cyclecount/escalations/start')) return send(200, { ok: true });
@@ -486,6 +487,49 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('1'); await T.confirmCount(); await flush();
   await T.nothingElse(); await flush(12);
   eq('no recounts left: back to the profiles', [T.S.screen, T.S.msg && T.S.msg.text], ['home', 'No more recounts for you.']);
+
+  console.log('\nthe captain\'s recount: agree, or back to the team');
+  const DIFF = (id) => ({ id, location_id: 77884, inventory_id: 2249789, item_id: 25338, item_unit_of_measure_id: 25443, status_id: 2, on_hand_quantity_at_count: 1, counted_quantity: 2, difference_at_count: -1,
+    item: { item_code: 'MC210' }, company: { id: 46, company_code: 'MA-TRL', adjustment_reason_class: 0 }, inventory: { inventory_status: 'available', batch_id: null, license_plate_no: null }, itemUnitOfMeasure: { factor: 1, allow_partial_units: 0 } });
+  const ESCI = (id, first) => ({ id, job_id: 2213643, profile_id: 12, location_code: 'A0-B07-S32', by_name: 'Alex',
+    items: first === null ? [] : [{ inventory_id: 2249789, item_id: 25338, item_unit_of_measure_id: 25443, item_code: 'MC210', stock: 1, counts: [first, first] }] });
+  const captainCounts = async (esc, n) => {
+    reset({ queue: [], countsList: [DIFF(901)] });
+    T.R.queue = [esc]; T.S.screen = 'home'; T.S.job = null; gmCalls = [];
+    await T.startEscalation(esc.id); await flush(12);
+    T.handleScan('435'); T.handleScan('MC210');
+    T.keypadPress(String(n)); await T.confirmCount(); T.keypadPress(String(n)); await T.confirmCount(); await flush();
+    await T.nothingElse(); await flush(16);
+  };
+  await captainCounts(ESCI(57, 2), 2);
+  const capRc = fetchCalls.filter(c => c.u.includes('cc-plan-count/reconcile')).map(c => c.body);
+  eq('captain = first count: accepted at once, as counted (Adjustment, Cycle Count)', capRc.map(b => [b.id, b.new_on_hand_quantity, b.adjustment_type_id, b.reason_id, /captain agreed with Alex/.test(b.comment)]), [[901, 1, 8, 26, true]]);
+  ok('and the recount is closed as reconciled', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.id === 57 && c.body.outcome === 'reconciled'));
+  ok('the bin says so', /agrees with Alex, so it is accepted and stock is updated/.test(T.S.lastBin.note));
+  await captainCounts(ESCI(58, 3), 2);
+  ok('captain = neither: the captain\'s count is recounted (deleted), nothing reconciled', called('cc_plan_count_id=901') && fetchCalls.some(c => c.u.includes('cc-plan-count/recount')) && !called('cc-plan-count/reconcile'));
+  ok('the job goes back to the team: unassigned, bin left open', fetchCalls.some(c => c.u.includes('unassign-job') && c.u.includes('job_id=2213643')) && !called('complete-location-count'));
+  ok('closed as requeued', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.id === 58 && c.body.outcome === 'requeued'));
+  ok('the bin says so', /differs from the system and from Alex, so the bin goes back to the team/.test(T.S.lastBin.note));
+  await captainCounts(ESCI(59, null), 2);
+  ok('no first count to compare: left for a Receiver, as before', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.id === 59 && c.body.outcome === 'reconcile') && !called('cc-plan-count/reconcile') && !called('unassign-job'));
+  T.S.screen = 'home'; T.S.job = null; T.R.queue = [];
+
+  console.log('\ncaptains by aisle and client');
+  T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }, { user_id: 10, name: 'Kim', aisles: [], clients: [{ company_id: 84, company_code: 'Ecoy' }] },
+    { user_id: 11, name: 'Lee', aisles: [], clients: [] }] };
+  eq('aisle, then client, then the one that takes the rest; never the counter themself',
+    [T.captainForBin('A14', [46], 7).name, T.captainForBin('A2', [84], 7).name, T.captainForBin('A2', [46], 7).name, T.captainForBin('A14', [46], 9).name], ['Jo', 'Kim', 'Lee', 'Lee']);
+  T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }] };
+  eq('nobody covers it: no captain', T.captainForBin('A2', [46], 7), null);
+  T.R.state = { captain: { user_id: 9, name: 'Jo' } };
+  eq('a captain set before 1.7.0 takes everything', T.captainForBin('A2', [46], 7).name, 'Jo');
+  reset({ captains: [{ user_id: 9, name: 'Jo', aisles: ['A9'], clients: [] }, { user_id: 11, name: 'Lee', aisles: [], clients: [] }], countsList: [{ id: 777, location_id: 77884, inventory_id: 2249789, status_id: 2 }] });
+  T.R.state = null; gmCalls = []; await T.startProfile(12); await flush(12);
+  T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('2'); await T.confirmCount(); T.keypadPress('2'); await T.confirmCount(); await flush();
+  await T.nothingElse(); await flush(12);
+  ok('a differing bin in A0 goes to Lee (Jo has only A9)', fetchCalls.some(c => c.u.includes('assign-job') && c.u.includes('user_id=11')) && /sent to Lee/.test(T.S.lastBin.note));
+  gmCalls = []; T.R.state = null;
 
   console.log('\nflow: counts that differ go to the captain');
   reset({ countsList: [{ id: 777, location_id: 77884, inventory_id: 2249789, status_id: 2 }, { id: 778, location_id: 99, inventory_id: 2249789, status_id: 2 }] });
@@ -686,6 +730,52 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   ok('the captain\'s recount says who is counting it, and since when', /Counting: Jo<\/span><span class="mcc-sub">since \d+:\d\d [ap]m/.test(prow('A3-B01-S01')));
   ok('a recount not started yet still says Recount pending', /Recount pending/.test(prow('A5-B01-S01')));
   T.R.receiver = false; T.S.tab = 'count';
+
+  console.log('\nready: tick bins and accept as counted; auto reconcile within a percentage');
+  const RC = (id, loc, code, onhand, counted) => Object.assign(CNT(id, 'WBT', onhand, counted), { location_id: loc, location: { location_code: code }, inventory_id: 5000 + id, item_id: 6000 + id, item: { item_code: 'IT-' + id } });
+  reset({ countsList: [RC(1, 501, 'A1-B01-S01', 100, 97), RC(2, 501, 'A1-B01-S01', 50, 49), RC(3, 502, 'A1-B01-S02', 10, 8), RC(4, 503, 'A1-B01-S03', 0, 5)],
+    planView: { id: 3664, plan_no: 'CC3664', leading_status_id: 3 }, escs: [] });
+  const keepState = T.R.state;
+  T.R.receiver = true; T.S.tab = 'plans'; T.S.rcSel = new Set(); T.S.autoPct = 5; T.R.state = { captains: [] };
+  await T.loadPlans(); await flush(12);
+  eq('within 5%: only the bin whose counts are all within; within 25%: two; a system of 0 never',
+    [T.autoBins(5).map(b => b.location_code), T.autoBins(25).map(b => b.location_code), T.autoBins(100).some(b => b.location_code === 'A1-B01-S03'), T.autoBins(0).length],
+    [['A1-B01-S01'], ['A1-B01-S01', 'A1-B01-S02'], false, 0]);
+  ok('the preview says how many, and the button is ready', /id="mcc-autoprev">1 bin · 2 items</.test(body()) && /data-act="auto-run" id="mcc-autorun">Auto reconcile 1</.test(body()));
+  ok('a tick per bin and one for all', (body().match(/data-act="rc-sel"/g) || []).length === 3 && /data-act="rc-all"/.test(body()));
+  T.S.rcSel.add('3664:501'); T.S.rcSel.add('3664:503'); T.render();
+  ok('ticked: the accept bar counts bins and items', /2 bins selected<\/b><span class="mcc-muted">3 items/.test(body()) && /data-act="accept-sel"/.test(body()));
+  T.openAccept([...T.S.rcSel], 'accepted as counted'); await flush();
+  ok('asks first, listing each change', T.S.sheet.kind === 'accept' && /Accept 2 bins as counted\?/.test(layer()) && /IT-4 <b>\+5<\/b>/.test(layer()));
+  await T.doAccept(); await flush(16);
+  eq('each count reconciled with the change offered', fetchCalls.filter(c => c.u.includes('cc-plan-count/reconcile')).map(c => [c.body.id, c.body.new_on_hand_quantity, c.body.reason_id]), [[1, -3, 26], [2, -1, 26], [4, 5, 26]]);
+  ok('the plan with nothing left is confirmed; the sheet closes and the ticks clear', called('cc-plan/confirm-plan') && T.S.sheet === null && T.S.rcSel.size === 0);
+  reset({ countsList: [RC(1, 501, 'A1-B01-S01', 100, 97), RC(2, 501, 'A1-B01-S01', 50, 49), RC(3, 502, 'A1-B01-S02', 10, 8)], escs: [] });
+  await T.loadPlans(); await flush(12);
+  T.openAccept(T.autoBins(5).map(b => b.key), 'auto reconcile, every count within 5% of the system'); await T.doAccept(); await flush(16);
+  eq('auto reconcile does only the bins within', fetchCalls.filter(c => c.u.includes('cc-plan-count/reconcile')).map(c => c.body.id), [1, 2]);
+  T.S.sheet = null;
+
+  console.log('\ncaptain tab: several captains, aisles and clients');
+  T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }, { user_id: 11, name: 'Lee', aisles: [], clients: [] }], clients: [], recipes: [] };
+  T.R.companies = [{ id: 46, company_code: 'MA-TRL' }, { id: 84, company_code: 'Ecoy' }]; T.S.tab = 'captain'; gmCalls = []; T.render();
+  ok('a card per captain that takes drops; their chips can be dragged; the one with none takes the rest',
+    /data-drop="9"/.test(body()) && /data-drop="11"/.test(body()) && /draggable="true" data-drag="aisle:A14"/.test(body()) && /Takes every other recount/.test(body()));
+  await T.scopeTo(11, 'aisle:A14'); await flush();
+  let capPost = gmCalls.filter(c => c.url.includes('/cyclecount/captains')).pop();
+  eq('dropping A14 on Lee moves it from Jo', capPost.body.captains.map(c => [c.name, c.aisles, c.clients.map(x => x.company_code)]), [['Jo', [], []], ['Lee', ['A14'], []]]);
+  await T.scopeTo(9, 'client:84'); await flush();
+  capPost = gmCalls.filter(c => c.url.includes('/cyclecount/captains')).pop();
+  eq('a client keeps its code', capPost.body.captains[0].clients, [{ company_id: 84, company_code: 'Ecoy' }]);
+  await T.setCaptain({ id: 12, name: 'Mo' }); await flush();
+  await T.removeCaptain(9); await flush();
+  eq('add and remove captains', T.R.state.captains.map(c => c.name), ['Lee', 'Mo']);
+  NET.captains = T.R.state.captains; NET.capFail = true; await T.removeCaptain(11); await flush(8);
+  ok('refused by the Malpa server: the list goes back and says so', T.captainsList().length === 2 && /Not saved/.test(T.S.msg.text));
+  NET.captains = undefined;
+  NET.capFail = false; T.S.msg = null;
+  ok('the sidebar entry has the Malpa nav style', /#mcc-nav\{display:flex!important;align-items:center;gap:10px;padding:10px 12px;color:#f5836a!important/.test(sandbox.document.getElementById('mcc-css').textContent));
+  T.R.receiver = false; T.S.tab = 'count'; T.R.state = keepState;
 
   console.log('\nsend a bin back to the captain (confirmed on CC3664)');
   const withZone = (c) => Object.assign(c, { location: { location_code: 'A14-B11-S101', work_zone_id: 116 } });
