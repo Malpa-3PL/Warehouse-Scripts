@@ -305,6 +305,28 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   eq('totals', [pv.locs.length, pv.unreachable, pv.byProfile], [4, 1, { 10: 1, 12: 2 }]);
   const noExpand = T.runPreview({ steps: [step('a', [blk('aisle', 'is any of', ['A1'])], { expand: false })] }, U, { rules, profiles: PROFILES });
   eq('with "every other bin" off, 201 is not added', noExpand.steps[0].locs, [101, 102]);
+  console.log('\npreview by aisle, item codes by client, AND / OR');
+  eq('step 1 bins grouped by aisle, in order', T.aisleGroups(s1, pv.byLoc).map(g => [g.aisle, g.locs.length, g.units]), [['A1', 2, 14], ['A5', 1, 24]]);
+  ok('a bin added by "every other bin" is marked', s1.extra.has(201) && !s1.extra.has(101));
+  T.S.pvOpen.add('aisle A1|A1');
+  const acc = T.aisleAccordion(recipe.steps[0], s1, pv.byLoc);
+  ok('an open aisle lists bins, item codes, clients and quantities', /A1-B01-S11/.test(acc) && /SKU-B/.test(acc) && /MA-TRL/.test(acc) && /aria-expanded="true"/.test(acc));
+  ok('a closed aisle shows only its line', !/A5-B01-S31/.test(acc) && /A5<\/b>/.test(acc) && /1 bin · 1 records · 24 units/.test(acc));
+  T.S.pvOpen.add('aisle A1|A5');
+  ok('quantities in the record UOM, and the added bin says "also"', /A5-B01-S31 <span class="mcc-pill brand"[^>]*>also/.test(T.aisleAccordion(recipe.steps[0], s1, pv.byLoc)) && /2 <span class="mcc-muted">Carton/.test(T.aisleAccordion(recipe.steps[0], s1, pv.byLoc)));
+  T.S.pvOpen.clear();
+  T.setOptionRows(U);
+  const io = T.itemOptsFor({ blocks: [blk('client', 'is any of', [57])] });
+  eq('item codes follow the chosen client', [io.opts.map(o => o.v), io.note], [['OTHER'], 'Items held by CL-B']);
+  eq('no client chosen: every item code', T.itemOptsFor({ blocks: [blk('aisle', 'is any of', ['A1'])] }), null);
+  eq('a client left out: its items leave the list', T.itemOptsFor({ blocks: [blk('client', 'is none of', [46])] }).opts.map(o => o.v), ['OTHER']);
+  eq('an unfinished client condition filters nothing', T.itemOptsFor({ blocks: [blk('client', 'is any of', [])] }), null);
+  T.setOptionRows([]);
+  const orEmpty = T.runPreview({ steps: [step('a', [blk('aisle', 'is any of', ['A1']), Object.assign(blk('item', 'is any of', []), { join: 'OR' })], { expand: false })] }, U, { rules, profiles: PROFILES });
+  eq('an unfinished OR condition no longer matches every bin', orEmpty.steps[0].locs, [101, 102]);
+  eq('brackets on a dropped condition stay balanced', T.liveBlocks([Object.assign(blk('aisle', 'is any of', ['A1']), { open: 1 }), Object.assign(blk('item', 'is any of', []), { join: 'OR', close: 1 }), blk('client', 'is any of', [46])]).map(b => [b.field, b.open, b.close]),
+    [['aisle', 1, 1], ['client', 0, 0]]);
+  eq('AND / OR say what they mean', T.JOIN_MENU.map(x => x.label), ['AND · must also match', 'OR · can match instead']);
   eq('chunk 250 bins into plans of 100', T.chunk(Array.from({ length: 250 }, (_, i) => i), 100).map(c => c.length), [100, 100, 50]);
 
   console.log('\ncount rule (approved default 1)');
