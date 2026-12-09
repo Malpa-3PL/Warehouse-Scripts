@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Inventory Tools
 // @namespace    https://malpa.canary7.com
-// @version      1.0.0
+// @version      1.1.0
 // @description  Inventory supervisor tools inside Canary7 - book returns onto a container, un-receive a container, run or remove soft allocation, close Canary7's short-pick cycle counts, today's replen waves. Replaces the Retool "Inventory Tool Dashboard".
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -23,7 +23,9 @@
  *                   (part + fully allocated); optionally only the shipments holding one item code.
  *                   Run after every receival.
  *  Cycle counts     Close every open plan Canary7 made for a short pick (user_initiated_job_*).
- *  Replen           Today's replenishment plans, split into the 6:00 and 12:00 waves.
+ *  Replen           Today's replenishment plans, split into the 6:00 and 12:00 waves. Each plan
+ *                   opens into its jobs (assigned to, done by, when), and a table shows every
+ *                   replenisher's moves today, their last move and their rate per hour.
  *
  * Every call goes out with the operator's own Canary7 session; nothing here holds a key.
  *
@@ -74,7 +76,16 @@
  *              body = the shipment rows as read, up to 200 a call.
  *  CC PLANS    GET cycle-count/cc-plan&close=1&per-page=200  (name filter is ignored, so all
  *              pages are read and filtered here)   CLOSE  GET cycle-count/cc-plan/close&id=
- *  REPLEN      GET inventory/replenishment-plan-header&close=1&sort=-created_at&per-page=50
+ *  REPLEN      GET inventory/replenishment-plan-header&sort=-created_at&per-page=100
+ *              Retool sent close=1, which means OPEN plans only (checked 9 Dec 2026): finished
+ *              plans vanished from the list. Not sent here; today's plans are filtered locally.
+ *  REPLEN JOBS GET inventory/replenishment-detail&replenishment_plan_id=&expand=job,job.user,
+ *              job.jobInstructions,job.jobInstructions.item,job.jobInstructions.toLocation,fromLocation
+ *              The filter is replenishment_plan_id; replenishment_plan_header_id is silently
+ *              ignored (all 54,000 rows). Detail status 1 open, 3 done, 4 no job made.
+ *              Done by = the done instruction's updated_by (job.user_id is cleared on
+ *              completion). An open instruction's updated_by is whoever ran the plan: not used.
+ *  USERS       GET configuration/user&fields=id,name   (names for updated_by)
  *
  * CHANGED FROM RETOOL (each one a way the Retool app could do damage):
  *  - Paging stops on x-pagination-page-count, or on a short page, or on a page with no new ids.
@@ -101,7 +112,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const TAG = '[Malpa Inventory Tools]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const OUTBOUND = 'https://malpa.canary7.com/outbound/api/wms/v1/';
@@ -119,6 +130,12 @@
   const SHIP_FIELDS = 'id,customer_order_reference,reject_reason,company.soft_allocation_status,event_status_id,leading_status_id,trailing_status_id,company.shipment_delete_reason_class,company.shipment_hold_reason_class,on_hold,hold_comment,company.shipment_cancel_reason_class,itemImages,soft_allocation_status,shipment_type.name,shipment_number,items,warehouse.warehouse_code,company.company_code,address.ship_to_name,address.ship_to_city,address.country.name,address.ship_to_instructions,carrier.name,carrier_service.name,shipmentDetailCount,detailQuantities,created_at,planned_dispatch_date,inPoolDetailsCount,total_quantity,routing_code,customer_code';
   const SHIP_EXPAND = 'carrier,items,itemImages,company,warehouse,address.country,detailQuantities,inPoolDetailsCount,shipmentDetailCount,carrier_service,eventStatus,shipment_type';
   const REPLEN_ORDER = ['Default Replenishment Template', 'Lou Lou Replenishment Template', 'Ecoy Replen'];
+  const REPLEN_CONCURRENCY = 3;
+  const RATE_MIN_HOURS = 0.25;            // a rate over less than 15 minutes is not shown as more than n / 0.25
+  const BNE_OFF = 10 * 3600;              // Brisbane, UTC+10, no daylight saving
+  const DETAIL_EXPAND = 'job,job.user,job.jobInstructions,job.jobInstructions.item,job.jobInstructions.toLocation,fromLocation';
+  const DETAIL_FIELDS = 'id,replenishment_plan_id,quantity,status_id,job_id,job.user_id,job.user.name,job.jobInstructions.status_id,job.jobInstructions.updated_at,' +
+    'job.jobInstructions.updated_by,job.jobInstructions.quantity,job.jobInstructions.item.item_code,job.jobInstructions.toLocation.location_code,fromLocation.location_code';
 
   // ---------------------------------------------------------------------------
   // 1. AUTH + API
@@ -294,8 +311,7 @@
   /** Today's replen plans (Brisbane, UTC+10, no daylight saving) split at 10:00 into the two waves. */
   function replenWaves(plans, nowSec) {
     if (!Array.isArray(plans)) return { wave1: [], wave2: [] };
-    const OFF = 10 * 3600;
-    const day = (t) => new Date((t + OFF) * 1000).toISOString().slice(0, 10);
+    const OFF = BNE_OFF, day = bneDay;
     const hour = (t) => new Date((t + OFF) * 1000).getUTCHours();
     const today = day(nowSec);
     const mine = plans.filter(p => p && p.created_at && day(p.created_at) === today);
@@ -311,6 +327,54 @@
     return { wave1: flat(mine.filter(p => hour(p.created_at) < 10)), wave2: flat(mine.filter(p => hour(p.created_at) >= 10)) };
   }
 
+  const bneDay = (t) => new Date((t + BNE_OFF) * 1000).toISOString().slice(0, 10);
+  const bneTime = (t) => t ? new Date((t + BNE_OFF) * 1000).toISOString().slice(11, 16) : '';
+  const DETAIL_STATUS = { 1: 'Open', 2: 'In progress', 3: 'Done', 4: 'No job' };
+
+  /** One replen-detail row -> what the accordion shows. users: {id: name}. */
+  function replenJob(d, users) {
+    const job = (d && d.job) || null;
+    const ins = (job && job.jobInstructions) || [];
+    const first = ins[0] || {};
+    const done = ins.filter(i => Number(i.status_id) === 3).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))[0];
+    const name = (id) => id == null ? '' : ((users && users[id]) || 'User ' + id);
+    const st = Number(d && d.status_id);
+    return {
+      id: d && d.id,
+      item: ((first.item || {}).item_code) || '',
+      from: ((d && d.fromLocation) || {}).location_code || '',
+      to: ((first.toLocation || {}).location_code) || '',
+      qty: Number((d && d.quantity) != null ? d.quantity : first.quantity) || 0,
+      status: DETAIL_STATUS[st] || (st ? 'Status ' + st : ''),
+      done: st === 3 || !!done,
+      assigned: job ? (((job.user || {}).name) || name(job.user_id)) : '',
+      doneById: done ? done.updated_by : null,
+      doneBy: done ? name(done.updated_by) : '',
+      doneAt: done ? done.updated_at : null
+    };
+  }
+
+  /**
+   * Each replenisher's day, from the jobs of today's plans: moves done today, their last move and a
+   * rate. Rate = moves / hours from their first move today to their last (at least 15 minutes), so
+   * a break before the first move or after the last does not drag it down. One move: no rate.
+   */
+  function replenUsers(jobs, nowSec) {
+    const today = bneDay(nowSec), by = {};
+    for (const j of jobs || []) {
+      if (!j || !j.done || !j.doneAt || j.doneById == null || bneDay(j.doneAt) !== today) continue;
+      const u = by[j.doneById] || (by[j.doneById] = { id: j.doneById, name: j.doneBy, done: 0, first: j.doneAt, last: j.doneAt, lastJob: j });
+      u.done++;
+      if (j.doneAt < u.first) u.first = j.doneAt;
+      if (j.doneAt >= u.last) { u.last = j.doneAt; u.lastJob = j; }
+    }
+    return Object.keys(by).map(k => {
+      const u = by[k];
+      u.rate = u.done >= 2 ? Math.round(u.done / Math.max((u.last - u.first) / 3600, RATE_MIN_HOURS) * 10) / 10 : null;
+      return u;
+    }).sort((a, b) => b.done - a.done || b.last - a.last);
+  }
+
   // ---------------------------------------------------------------------------
   // 3. STATE
   // ---------------------------------------------------------------------------
@@ -318,9 +382,12 @@
     plate: '', company: '', item: '', sort: '',
     prog: {},        // section -> {pct, text}
     result: {},      // section -> {kind, text, list[]}
-    waves: null, wavesErr: null, wavesAt: 0
+    waves: null, wavesErr: null, wavesAt: 0,
+    planJobs: {},    // plan id -> [replenJob]
+    jobsErr: null, jobsLoading: false,
+    openPlans: {}    // plan id -> true while its accordion is open
   };
-  const R = { open: false, busy: null, expired: false, companies: null, profile: null, modal: null };
+  const R = { open: false, busy: null, expired: false, companies: null, profile: null, modal: null, users: null };
 
   // ---------------------------------------------------------------------------
   // 4. CSS  (the internalsoft tokens, as in malpa-cyclecount; prefix mit-)
@@ -339,7 +406,8 @@
     '--sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;';
   const CSS = `
 #mit-root{${TOKENS_FIXED}${TOKENS_LIGHT}font-family:var(--sans);font-size:var(--t-base);color:var(--text);line-height:1.4;-webkit-font-smoothing:antialiased;background:var(--bg-page);display:flex;flex-direction:column;height:100%;min-height:420px;position:relative}
-#mit-root[data-theme=dark]{${TOKENS_DARK}}
+#mit-root[data-theme=dark]{${TOKENS_DARK}color-scheme:dark}
+#mit-root[data-theme=light]{color-scheme:light}
 #mit-root *{box-sizing:border-box}
 #mit-tab-view.tab-pane.active{display:block!important;padding:0!important}
 .mit-overlay{position:fixed;inset:0;z-index:1040}
@@ -359,6 +427,12 @@
 .mit-label{display:block;font-size:var(--t-sm);color:var(--text-muted);margin:0 0 4px}
 .mit-inp,.mit-sel{height:var(--h-control);padding:0 8px;background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--text);font:inherit;min-width:0;width:100%}
 .mit-inp:hover,.mit-sel:hover{border-color:var(--border-strong)}
+#mit-root select.mit-sel{background:var(--bg-surface)!important;color:var(--text)!important;border:1px solid var(--border)!important;border-radius:var(--r-sm)!important;-webkit-appearance:menulist!important;appearance:auto!important;font:inherit!important;padding:0 8px!important;box-shadow:none!important;opacity:1!important}
+#mit-root select.mit-sel:hover{border-color:var(--border-strong)!important}
+#mit-root select.mit-sel:disabled{background:var(--bg-subtle)!important;color:var(--text-faint)!important}
+#mit-root select.mit-sel option{background:var(--bg-surface);color:var(--text)}
+#mit-root input.mit-inp{background:var(--bg-surface)!important;color:var(--text)!important;box-shadow:none!important}
+#mit-root input.mit-inp:disabled{background:var(--bg-subtle)!important;color:var(--text-faint)!important}
 .mit-inp.mono{font-family:var(--mono);text-transform:uppercase}
 .mit-inp.mono::placeholder{text-transform:none}
 .mit-btn{height:var(--h-control);padding:0 12px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--bg-surface);color:var(--text);cursor:pointer;display:inline-flex;align-items:center;gap:6px;font:inherit;font-weight:var(--fw-medium);white-space:nowrap}
@@ -395,6 +469,28 @@
 .mit-table .mono{font-family:var(--mono)}
 .mit-scroll{max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:var(--r-sm)}
 .mit-empty{padding:18px;text-align:center;color:var(--text-muted);font-size:var(--t-sm)}
+.mit-acc{border:1px solid var(--border);border-radius:var(--r);overflow:hidden;margin-bottom:12px}
+.mit-plan+.mit-plan{border-top:1px solid var(--border)}
+.mit-plan-head{all:unset;box-sizing:border-box;display:flex;align-items:center;gap:10px;width:100%;min-height:40px;padding:6px 12px;cursor:pointer;font-size:var(--t-sm);color:var(--text)}
+.mit-plan-head:hover{background:var(--bg-hover)}
+.mit-plan-head:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.mit-plan-head .t{color:var(--text-muted);width:42px}
+.mit-plan-head .tpl{flex:1;font-weight:var(--fw-medium);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mit-plan-head .cnt{color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.mit-plan-head .cnt b{color:var(--text)}
+.mit-chev{width:8px;height:8px;border-right:2px solid var(--text-muted);border-bottom:2px solid var(--text-muted);transform:rotate(-45deg);transition:transform .15s;flex-shrink:0;margin-right:2px}
+.mit-plan.open .mit-chev{transform:rotate(45deg)}
+.mit-mini{width:60px;height:4px;border-radius:2px;background:var(--bg-hover);overflow:hidden;flex-shrink:0}
+.mit-mini i{display:block;height:100%;background:var(--ok-fg)}
+.mit-plan-body{padding:4px 12px 12px;background:var(--bg-subtle);border-top:1px solid var(--border);overflow-x:auto}
+.mit-sub{font-size:var(--t-xs);color:var(--text-muted);margin:4px 0 6px}
+.mit-tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:var(--t-xs);font-weight:var(--fw-semibold);background:var(--bg-hover);color:var(--text-muted);white-space:nowrap}
+.mit-tag.ok{background:var(--ok-bg);color:var(--ok-fg)}
+.mit-tag.warn{background:var(--warn-bg);color:var(--warn-fg)}
+.mit-table td.mono,.mit-table td.nw{white-space:nowrap}
+.mit-faint{color:var(--text-faint)}
+.mit-table tr.dim td{color:var(--text-faint)}
+.mit-head .mit-btn+.mit-btn{margin-left:6px}
 .mit-eyebrow{font-size:var(--t-xs);text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);font-weight:var(--fw-semibold);margin:4px 0}
 .mit-pill{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:var(--t-xs);font-weight:var(--fw-semibold);background:var(--warn-bg);color:var(--warn-fg)}
 .mit-iconbtn{width:32px;height:32px;display:inline-grid;place-items:center;border:0;background:none;border-radius:var(--r-sm);color:var(--text-muted);cursor:pointer;font-size:16px}
@@ -407,7 +503,11 @@
 .mit-modal .mf{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--border)}
 .mit-crash{white-space:pre-wrap;font-family:var(--mono);font-size:12px;padding:12px;background:var(--crit-bg);color:var(--crit-fg);border-radius:var(--r)}
 #mit-nav-li{order:-1}
-.mit-nav-icon{display:inline-block;width:20px;text-align:center;margin-right:6px}
+#mit-nav{display:flex!important;align-items:center;gap:10px;padding:10px 12px;color:#f5836a!important;font-weight:600;cursor:pointer;transition:background .1s;text-decoration:none!important;position:relative}
+#mit-nav:hover{background:rgb(245 131 106/.12)}
+#mit-nav .mit-nav-icon{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+#mit-nav .mit-nav-icon svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#mit-nav .mit-nav-label{font-size:17px;font-weight:600}
 `;
   function injectCSS() {
     if (document.getElementById('mit-css')) return;
@@ -440,7 +540,7 @@
     li.id = 'mit-nav-li'; li.className = 'nav-item ng-star-inserted';
     const a = document.createElement('a');
     a.id = 'mit-nav'; a.className = 'nav-link ng-star-inserted'; a.setAttribute('href', 'javascript:void(0)');
-    a.innerHTML = '<span class="mit-nav-icon">&#9881;</span><span class="mit-nav-label">Malpa Inventory Tools</span>';
+    a.innerHTML = '<span class="mit-nav-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8 12 3 3 8v8l9 5 9-5Z"/><path d="m3 8 9 5 9-5M12 13v8"/></svg></span><span class="mit-nav-label">Malpa Inventory Tools</span>';
     li.appendChild(a);
     ul.insertBefore(li, ul.firstChild);
   }
@@ -672,12 +772,48 @@
   async function loadWaves() {
     try {
       const r = await legacy('GET', 'inventory/replenishment-plan-header', {
-        expand: 'replenishmentDetailsCount,replenishment_template,replenishment_status,users,warehouse', 'per-page': 50, page: 1, sort: '-created_at',
-        fields: 'id,replenishment_template.name,replenishmentDetailsCount,replenishment_status.description,created_at,users.name,warehouse.warehouse_code', close: 1
+        expand: 'replenishmentDetailsCount,replenishment_template,replenishment_status,users,warehouse', 'per-page': 100, page: 1, sort: '-created_at',
+        fields: 'id,replenishment_template.name,replenishmentDetailsCount,replenishment_status.description,created_at,users.name,warehouse.warehouse_code'
       });
       S.waves = replenWaves(rowsOf(r.data), Date.now() / 1000); S.wavesErr = null; S.wavesAt = Date.now();
     } catch (e) { S.wavesErr = e.message; }
     render();
+    if (S.waves) await loadReplenJobs();
+  }
+  /** Read again on every refresh (one call): a cached list would show a new starter as "User 412". */
+  async function loadUsers() {
+    const rows = await collectPages((p) => legacy('GET', 'configuration/user', { 'per-page': 400, page: p, fields: 'id,name' }), 400);
+    const map = {};
+    rows.forEach(u => { if (u && u.id != null) map[u.id] = u.name || ('User ' + u.id); });
+    R.users = map;
+    return map;
+  }
+  /** Every job of today's plans, three plans at a time. A plan that fails keeps its last good list. */
+  async function loadReplenJobs() {
+    if (S.jobsLoading || !S.waves) return;
+    S.jobsLoading = true; S.jobsErr = null; render();
+    try {
+      const users = await loadUsers().catch(() => R.users || {});
+      const plans = S.waves.wave1.concat(S.waves.wave2);
+      const failed = [];
+      for (const group of chunk(plans, REPLEN_CONCURRENCY)) {
+        const res = await Promise.allSettled(group.map(pl => collectPages((p) => legacy('GET', 'inventory/replenishment-detail', {
+          replenishment_plan_id: pl.id, expand: DETAIL_EXPAND, fields: DETAIL_FIELDS, 'per-page': 200, page: p
+        }), 200)));
+        res.forEach((x, i) => {
+          if (x.status === 'fulfilled') S.planJobs[group[i].id] = x.value.filter(d => Number(d.replenishment_plan_id || group[i].id) === Number(group[i].id)).map(d => replenJob(d, users));
+          else { failed.push(group[i].id); if (isFatal(x.reason)) throw x.reason; }
+        });
+      }
+      if (failed.length) S.jobsErr = 'Could not read the jobs of ' + plural(failed.length, 'plan') + ' (' + failed.join(', ') + ').';
+    } catch (e) { S.jobsErr = e.message; }
+    S.jobsLoading = false;
+    render();
+  }
+  /** Malpa Replen's own sidebar entry, when it is installed on this browser. */
+  function openMalpaReplen() {
+    const a = document.getElementById('mrp-nav');
+    if (a) a.click();
   }
   function shipmentPage(status, companyId, itemCode) {
     return (p) => legacy('GET', 'shipment/shipment-header', {
@@ -973,8 +1109,48 @@
   }
   function wavesTable(rows) {
     if (!rows.length) return '<div class="mit-empty">No plans yet.</div>';
-    return '<table class="mit-table"><thead><tr><th>Time</th><th>Template</th><th class="num">Jobs</th><th>Status</th><th>By</th></tr></thead><tbody>' +
-      rows.map(r => '<tr><td class="mono">' + esc(r.time) + '</td><td>' + esc(r.template) + '</td><td class="num">' + fmt(r.jobs) + '</td><td>' + esc(r.status) + '</td><td>' + esc(r.by) + '</td></tr>').join('') + '</tbody></table>';
+    return '<div class="mit-acc">' + rows.map(planRow).join('') + '</div>';
+  }
+  function planRow(r) {
+    const jobs = S.planJobs[r.id], isOpen = !!S.openPlans[r.id];
+    const doneN = jobs ? jobs.filter(j => j.done).length : null;
+    const live = jobs ? jobs.filter(j => j.status !== 'No job').length : null;
+    const count = jobs ? '<b>' + fmt(doneN) + '</b> / ' + fmt(live) + ' done' : fmt(r.jobs) + ' jobs';
+    const pctDone = jobs && live ? Math.round(doneN / live * 100) : 0;
+    return '<div class="mit-plan' + (isOpen ? ' open' : '') + '">' +
+      '<button class="mit-plan-head" data-act="plan" data-id="' + esc(r.id) + '" aria-expanded="' + isOpen + '">' +
+        '<span class="mit-chev" aria-hidden="true"></span><span class="mono t">' + esc(r.time) + '</span>' +
+        '<span class="tpl">' + esc(r.template) + '</span>' +
+        '<span class="mit-tag ' + (/closed/i.test(r.status) ? 'ok' : '') + '">' + esc(r.status || '-') + '</span>' +
+        '<span class="cnt">' + count + '</span>' +
+        '<span class="mit-mini" aria-hidden="true"><i style="width:' + pctDone + '%"></i></span>' +
+      '</button>' +
+      (isOpen ? '<div class="mit-plan-body">' + planJobsHtml(r, jobs) + '</div>' : '') +
+    '</div>';
+  }
+  function planJobsHtml(r, jobs) {
+    if (!jobs) return '<div class="mit-empty">' + (S.jobsLoading ? 'Loading jobs...' : 'Jobs not loaded.') + '</div>';
+    if (!jobs.length) return '<div class="mit-empty">No jobs in this plan.</div>';
+    const order = { Open: 0, 'In progress': 0, Done: 1, 'No job': 2 };
+    const sorted = jobs.slice().sort((a, b) => (order[a.status] ?? 1) - (order[b.status] ?? 1) || (b.doneAt || 0) - (a.doneAt || 0));
+    return '<div class="mit-sub">Plan ' + esc(r.id) + (r.by ? ' &middot; run by ' + esc(r.by) : '') + '</div>' +
+      '<table class="mit-table"><thead><tr><th>Item</th><th>From</th><th>To</th><th class="num">Qty</th><th>Status</th><th>Assigned to</th><th>Done by</th><th>At</th></tr></thead><tbody>' +
+      sorted.map(j => '<tr' + (j.status === 'No job' ? ' class="dim"' : '') + '><td class="mono">' + esc(j.item || '-') + '</td><td class="mono">' + esc(j.from) + '</td><td class="mono">' + esc(j.to) + '</td>' +
+        '<td class="num">' + fmt(j.qty) + '</td><td><span class="mit-tag ' + (j.done ? 'ok' : j.status === 'Open' ? 'warn' : '') + '">' + esc(j.status) + '</span></td>' +
+        '<td>' + (j.assigned ? esc(j.assigned) : (j.done || j.status === 'No job' ? '' : '<span class="mit-faint">Nobody</span>')) + '</td>' +
+        '<td class="nw">' + esc(j.doneBy) + '</td><td class="mono">' + esc(bneTime(j.doneAt)) + '</td></tr>').join('') +
+      '</tbody></table>';
+  }
+  function replenUsersHtml() {
+    const all = [];
+    Object.keys(S.planJobs).forEach(k => all.push.apply(all, S.planJobs[k]));
+    const users = replenUsers(all, Date.now() / 1000);
+    if (!users.length) return '<div class="mit-empty">' + (S.jobsLoading ? 'Loading jobs...' : 'No replen moves done today yet.') + '</div>';
+    return '<table class="mit-table"><thead><tr><th>Replenisher</th><th class="num">Done today</th><th>Last replen</th><th class="num">Per hour</th></tr></thead><tbody>' +
+      users.map(u => '<tr><td>' + esc(u.name) + '</td><td class="num">' + fmt(u.done) + '</td>' +
+        '<td><span class="mono">' + esc(bneTime(u.last)) + '</span> <span class="mit-faint">' + esc(u.lastJob.item) + (u.lastJob.to ? ' &rarr; ' + esc(u.lastJob.to) : '') + '</span></td>' +
+        '<td class="num">' + (u.rate == null ? '<span class="mit-faint">-</span>' : '<b>' + u.rate.toFixed(1) + '</b>') + '</td></tr>').join('') +
+      '</tbody></table>';
   }
 
   function render() {
@@ -1022,9 +1198,14 @@
         progHtml('cc') + resultHtml('cc') +
       '</div></section>' +
 
-      '<section class="mit-panel"><div class="mit-head"><h2>Today\'s replen</h2><span class="mit-spacer"></span><button class="mit-btn sm ghost" data-act="waves">Refresh</button></div><div class="mit-pad">' +
+      '<section class="mit-panel full"><div class="mit-head"><h2>Today\'s replen</h2><span class="mit-spacer"></span>' +
+        (document.getElementById('mrp-nav') ? '<button class="mit-btn sm brand-outline" data-act="open-replen">Open Malpa Replen</button>' : '') +
+        '<button class="mit-btn sm ghost" data-act="waves"' + (S.jobsLoading ? ' disabled' : '') + '>' + (S.jobsLoading ? 'Loading...' : 'Refresh') + '</button></div><div class="mit-pad">' +
         (S.wavesErr ? '<div class="mit-callout err">' + esc(S.wavesErr) + '</div>' : '') +
-        (S.waves ? '<div class="mit-eyebrow">6:00 replen</div>' + wavesTable(S.waves.wave1) + '<div class="mit-eyebrow">12:00 replen</div>' + wavesTable(S.waves.wave2)
+        (S.jobsErr ? '<div class="mit-callout err">' + esc(S.jobsErr) + '</div>' : '') +
+        (S.waves ? '<div class="mit-eyebrow">Replenishers today</div>' + replenUsersHtml() +
+            '<p class="mit-hint">Per hour = moves done today &divide; time from their first move to their last (at least 15 minutes). Counts the jobs of today\'s plans, done in Malpa Replen or Canary7\'s own screen.</p>' +
+            '<div class="mit-eyebrow">6:00 replen</div>' + wavesTable(S.waves.wave1) + '<div class="mit-eyebrow">12:00 replen</div>' + wavesTable(S.waves.wave2)
           : (S.wavesErr ? '' : '<div class="mit-empty">Loading...</div>')) +
       '</div></section>' +
     '</div>';
@@ -1050,6 +1231,8 @@
     if (act === 'soft-remove') return removeSoft();
     if (act === 'cc-close') return closeShortPickCounts();
     if (act === 'waves') return loadWaves();
+    if (act === 'open-replen') return openMalpaReplen();
+    if (act === 'plan') { const id = t.dataset.id; if (S.openPlans[id]) delete S.openPlans[id]; else S.openPlans[id] = true; return render(); }
   }
   function onInput(e) {
     const m = e.target && e.target.dataset && e.target.dataset.model;
@@ -1090,7 +1273,8 @@
   window.__malpaInvTools = {
     VERSION, S, R, T7, open, closeUI, render,
     collectPages, lineQty, uomFor, needsBatch, expiryValue, checkinBody, isCommitThenFail, isOpenJob, isFatal,
-    normPlate, onPlate, isShortPickPlan, sortShipments, hasItem, foreignRows, replenWaves, chunk, friendly,
+    normPlate, onPlate, isShortPickPlan, sortShipments, hasItem, foreignRows, replenWaves, replenJob, replenUsers, chunk, friendly,
+    loadWaves, loadReplenJobs,
     runCheckin, runCheckout, runSoft, removeSoft, closeShortPickCounts, modalYes
   };
 

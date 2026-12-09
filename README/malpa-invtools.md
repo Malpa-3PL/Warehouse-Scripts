@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds **Malpa Inventory Tools** to the Canary7 sidebar. It replaces the
 Retool app "Inventory Tool Dashboard" and runs inside Canary7 with your own Canary7 login. Nothing
-in it holds a key. Version 1.0.0.
+in it holds a key. Version 1.1.0.
 
 It opens as its own tab at the end of Canary7's tab bar. Everything that changes Canary7 shows what
 it will do and asks first. Writes only happen in warehouse 10 (Darra).
@@ -50,10 +50,25 @@ finds WBT-001). A different company stops the run before anything changes.
 
 ## Today's replen
 
-Today's replenishment plans, split into the **6:00** wave (before 10:00 Brisbane time) and the
-**12:00** wave. **Refresh** reads them again.
+Today's replenishment plans, open and finished, split into the **6:00** wave (before 10:00
+Brisbane time) and the **12:00** wave. **Refresh** reads them again.
+
+- **Replenishers today**: everyone who finished a replen move in today's plans, with how many,
+  their last move (time, item, to-location) and their **rate per hour**. The rate is moves divided
+  by the time from their first move today to their last (at least 15 minutes), so time before
+  they started or after they stopped doesn't drag it down. One move shows no rate. Moves made in
+  Malpa Replen and in Canary7's own replen screen both count.
+- **Each plan opens** to its jobs: item, from, to, quantity, status, who it is assigned to, and
+  who finished it and when. Open jobs come first. The bar shows how much of the plan is done.
+- **Open Malpa Replen** opens the handheld replen screen, when Malpa Replen is installed on the
+  same browser.
+
+Read-only: nothing in this section writes to Canary7.
 
 ## Fixed from the Retool app
+
+- The replen list showed open plans only (Retool sent `close=1`), so a plan vanished as soon as
+  it was finished.
 
 - Paging no longer loops forever when a client has exactly 100, 200, ... shipments. Past the last
   page, Canary7 serves the last page again.
