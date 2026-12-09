@@ -1,4 +1,4 @@
-"""Offline tests for receivallog_route.py - no Postgres, Canary7 or Retool calls.
+"""Offline tests for receivallog_route.py - no Postgres, Canary7 or Zendesk calls.
 
     cd canary7-proxy && python -m pytest -q test_receivallog_route.py
 """
@@ -207,38 +207,101 @@ class _Resp:
         return self._body
 
 
-def test_ticket_needs_config(client):
+def test_ticket_needs_zendesk(monkeypatch, client):
+    monkeypatch.delenv("ZENDESK_EMAIL", raising=False)
+    monkeypatch.delenv("ZENDESK_API_TOKEN", raising=False)
     r = client.post("/receivallog", json={"mode": "ticket", "receipt_num": "REC-1"}, headers=H)
-    assert r.status_code == 503 and r.get_json()["not_configured"] == "RECEIVALLOG_RETOOL_URL"
+    assert r.status_code == 503 and r.get_json()["not_configured"] == "ZENDESK_EMAIL"
 
 
-def test_ticket_forwards_and_writes_the_number(monkeypatch, client, fake):
-    monkeypatch.setenv("RECEIVALLOG_RETOOL_URL", "https://retool.example/startTrigger")
-    monkeypatch.setenv("RECEIVALLOG_RETOOL_KEY", "retool_wk_test")
+class FakeZendesk:
+    """Records every call; tickets/<id>.json PUTs 404 for ids in `missing`."""
+
+    def __init__(self, missing=(), fail=None):
+        self.calls, self.missing, self.fail = [], set(missing), fail
+
+    def __call__(self, method, path, **kw):
+        self.calls.append((method, path, kw.get("json")))
+        if self.fail:
+            raise self.fail
+        if path == "users/me.json":
+            return {"user": {"id": 900}}
+        if method == "PUT":
+            tid = int(path.split("/")[1].split(".")[0])
+            if tid in self.missing:
+                err = rl.requests.HTTPError("404")
+                err.response = _Resp(404, "")
+                raise err
+            return {"ticket": {"id": tid}}
+        if method == "POST" and path == "tickets.json":
+            return {"ticket": {"id": 4242}}
+        raise AssertionError(path)
+
+
+@pytest.fixture()
+def zd(monkeypatch):
+    monkeypatch.setenv("ZENDESK_EMAIL", "im@x")
+    monkeypatch.setenv("ZENDESK_API_TOKEN", "zd_test")
+    rl._zd_me.clear()
+    z = FakeZendesk()
+    monkeypatch.setattr(rl, "_zd", z)
+    monkeypatch.setattr(rl, "requester_for", lambda cid: {"requester_id": 11, "organization_id": 22}
+                        if str(cid) == "5" else None)
+    return z
+
+
+TICKET = {"mode": "ticket", "receipt_num": "REC-1", "company_code": "Ecoy", "company_id": 5,
+          "subject": "Receipt REC-1 Fully Processed", "html_body": "<p>x</p>"}
+
+
+def test_ticket_opens_one_as_retool_did_and_writes_the_number(client, fake, zd):
     client.post("/receivallog", json={"mode": "save", "record": rec()}, headers=H)
-    sent = {}
-
-    def post(url, json=None, timeout=None, headers=None):
-        sent.update(url=url, json=json, headers=headers)
-        return _Resp(200, {"data": {"ok": True, "ticket_id": 4242, "commented": False}})
-
-    monkeypatch.setattr(rl.requests, "post", post)
-    r = client.post("/receivallog", json={"mode": "ticket", "receipt_num": "REC-1", "company_code": "Ecoy",
-                                          "subject": "Receipt REC-1 Fully Processed", "html_body": "<p>x</p>",
-                                          "extra": "not forwarded"}, headers=H)
+    r = client.post("/receivallog", json=TICKET, headers=H)
     assert r.get_json() == {"ok": True, "ticket_id": 4242, "commented": False}
-    assert sent["headers"]["X-Workflow-Api-Key"] == "retool_wk_test"
-    assert sent["json"]["mode"] == "ticket" and "extra" not in sent["json"]
-    assert sent["json"]["sent_by"] == "Sam Receiver"
+    method, path, body = zd.calls[-1]
+    t = body["ticket"]
+    assert (method, path) == ("POST", "tickets.json")
+    assert t["requester_id"] == 11 and t["organization_id"] == 22 and t["status"] == "pending"
+    assert t["assignee_id"] == 900 and t["comment"] == {"html_body": "<p>x</p>", "public": True, "author_id": 900}
+    assert {"id": 19513272295705, "value": "drt_asn_query"} in t["custom_fields"]
+    assert {"id": 20404017733913, "value": "REC-1"} in t["custom_fields"]
     assert fake.rows[("rec-1", "ECOY")]["zd_ticket_id"] == "4242"
 
 
-def test_ticket_failure_is_reported(monkeypatch, client):
-    monkeypatch.setenv("RECEIVALLOG_RETOOL_URL", "https://retool.example/startTrigger")
-    monkeypatch.setenv("RECEIVALLOG_RETOOL_KEY", "retool_wk_test")
-    monkeypatch.setattr(rl.requests, "post", lambda *a, **k: _Resp(500, "oops"))
-    r = client.post("/receivallog", json={"mode": "ticket", "receipt_num": "REC-1"}, headers=H)
+def test_ticket_comments_on_the_named_one(client, fake, zd):
+    r = client.post("/receivallog", json={**TICKET, "existing_ticket_id": "#50765"}, headers=H)
+    assert r.get_json() == {"ok": True, "ticket_id": 50765, "commented": True}
+    assert [c[:2] for c in zd.calls if c[0] != "GET"] == [("PUT", "tickets/50765.json")]
+
+
+def test_ticket_reuses_the_one_on_the_log(client, fake, zd):
+    client.post("/receivallog", json={"mode": "save", "record": rec(zd_ticket_id="777")}, headers=H)
+    r = client.post("/receivallog", json=TICKET, headers=H)
+    assert r.get_json()["ticket_id"] == 777 and r.get_json()["commented"] is True
+    assert not any(c[0] == "POST" for c in zd.calls)
+
+
+def test_ticket_gone_opens_a_new_one(client, fake, zd):
+    zd.missing.add(50765)
+    r = client.post("/receivallog", json={**TICKET, "existing_ticket_id": "50765"}, headers=H)
+    assert r.get_json() == {"ok": True, "ticket_id": 4242, "commented": False}
+
+
+def test_ticket_without_a_contact_says_so(client, zd):
+    r = client.post("/receivallog", json={**TICKET, "company_id": 99}, headers=H)
+    assert r.status_code == 422 and "zd_company_requester" in r.get_json()["error"]
+    assert not any(c[0] == "POST" for c in zd.calls)
+
+
+def test_ticket_failure_is_reported(client, zd):
+    zd.fail = rl.requests.ConnectionError("down")
+    r = client.post("/receivallog", json=TICKET, headers=H)
     assert r.status_code == 502 and "no ticket sent" in r.get_json()["error"]
+
+
+def test_ticket_needs_a_body(client, zd):
+    r = client.post("/receivallog", json={**TICKET, "html_body": " "}, headers=H)
+    assert r.status_code == 400
 
 
 def test_rate_limit(monkeypatch, client):
@@ -250,4 +313,13 @@ def test_rate_limit(monkeypatch, client):
 
 def test_health_calls_nothing(client):
     body = client.get("/receivallog/health").get_json()
-    assert body["ok"] is True and body["retool_ticket"] is False
+    assert body["ok"] is True and "retool_ticket" not in body
+
+
+def test_login_of_never_returns_the_password():
+    assert rl.login_of("postgresql://replen_writer.abcd:s3cret@host:6543/postgres") == "replen_writer"
+    assert rl.login_of("postgres://receivals_floor:pw@h/db") == "receivals_floor"
+    assert rl.login_of("host=h user=postgres password=pw dbname=x") == "postgres"
+    assert "s3cret" not in rl.login_of("postgresql://replen_writer.abcd:s3cret@host:6543/postgres")
+    assert rl.login_of("postgresql://postgres.abcd:pw@h/db") in rl.PRIVILEGED_LOGINS
+    assert rl.login_of("postgresql://replen_writer.abcd:pw@h/db") not in rl.PRIVILEGED_LOGINS

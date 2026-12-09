@@ -1187,7 +1187,7 @@
   }
 
   function serverCall(payload) {
-    // A Zendesk ticket goes through Retool from the server: give it longer.
+    // A Zendesk ticket is two or three calls from the server to Zendesk: give it longer.
     return serverRequest('POST', '/receivallog', payload, payload && payload.mode === 'ticket' ? 60000 : 20000);
   }
 

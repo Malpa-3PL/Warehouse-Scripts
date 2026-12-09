@@ -3,7 +3,7 @@
     POST /receivallog             {mode: "list"}                         -> {billed:[{r,c}], logged:[{r,c}]}
                                   {mode: "get", receipt_num, company_code} -> {record: {...} | null}
                                   {mode: "save", record: {...}}          -> {ok, id, status}
-                                  {mode: "ticket", ...}                  -> the Retool workflow's own reply
+                                  {mode: "ticket", ...}                  -> {ok, ticket_id, commented}
     GET  /receivallog/ratecard    receivals.receival_ratecard as Metabase card 824 answered it:
                                   {data: {cols: [{name}], rows: [[...]]}}
     GET  /receivallog/health      config state; never calls anything upstream
@@ -20,29 +20,31 @@ Install on the VM:
     # canary7_proxy.py, next to the other blueprints:
     from receivallog_route import receivallog_bp
     app.register_blueprint(receivallog_bp)
-    # the DSN (receivals_floor, transaction pooler :6543), chmod 600, owned by the service user:
-    /opt/canary7-proxy/receivals-dsn
+    # proxy.env: RECEIVALLOG_DSN_FILE=/opt/canary7-proxy/replen-history-dsn (see below)
     systemctl restart canary7-proxy
     curl -s localhost:8790/receivallog/health
 
 Config (/etc/canary7-proxy/proxy.env). Anything unset makes ONLY what needs it answer 503
 {"not_configured": "<NAME>"}; the script paints that text.
 
-    RECEIVALLOG_DSN_FILE        default /opt/canary7-proxy/receivals-dsn
-    RECEIVALLOG_RETOOL_URL      the workflow's startTrigger URL   (ticket mode only)
-    RECEIVALLOG_RETOOL_KEY      its X-Workflow-Api-Key            (ticket mode only)
+    RECEIVALLOG_DSN_FILE        default /opt/canary7-proxy/receivals-dsn; on the VM it is
+                                /opt/canary7-proxy/replen-history-dsn (replen_writer)
+    ZENDESK_SUBDOMAIN / ZENDESK_EMAIL / ZENDESK_API_TOKEN   already set for Suspense (ticket mode)
+    METABASE_URL / METABASE_API_KEY, SUSPENSE_ZENDESK_REQUESTERS*   the client -> Zendesk contact map
+    RECEIVALLOG_ZENDESK_TYPE_FIELD_ID / _TYPE_VALUE / _ASN_FIELD_ID  defaults as Retool set them
 
 WHY IT IS SHAPED LIKE THIS
 --------------------------
 - Warehouse-Scripts is a PUBLIC repo. 1.9.3 carried a Retool workflow key and a Metabase API key
-  in its source; both now live here, and the script carries nothing secret.
+  in its source; 1.10.0 carries nothing secret, and Retool is not used at all.
 - Who is asking: the script sends the operator's own Canary7 bearer, read back through
   configuration/user/me (as cyclecount_route.py does). The name Canary7 gives is what lands in
   updated_by / submitted_by and the history: the browser's own claim is not trusted.
-- The DSN connects as receivals_floor, which can read the log and the rate card and write only the
-  form's columns (db/receivals-billing.sql in wms.internalsoft.com). It cannot touch the bill
-  state, the amount or the history: the history is written by a trigger. This connection must
-  never be a privileged one.
+- The DSN is the replen-history one (replen_writer), decided 9 Dec 2026 instead of a third login
+  on the VM. replen_writer is a member of receivals_floor (db/receivals-replen-writer.sql in
+  wms.internalsoft.com), whose rights are db/receivals-billing.sql's: read the log and the rate
+  card, write only the form's columns. It cannot touch the bill state, the amount or the history:
+  the history is written by a trigger. This connection must never be a privileged one.
 - Every write names itself: set_config('receivals.source', 'floor'). The trigger then applies the
   floor rule: a real change to an Approved log sends it back to Review, and to a Billed or Closed
   one moves it to Disputed, so billing sees it. A save that changes nothing, or only records the
@@ -50,9 +52,12 @@ WHY IT IS SHAPED LIKE THIS
 - save upserts on (lower(receipt_num), upper(company_code)): the same receipt number can belong to
   two clients. A save never clears a ticket number the row already has (billed never goes
   backwards, as in the script).
-- Zendesk is still reached through the Retool workflow's ticket mode (its key is here now). When
-  the ticket comes back, its number is written to the log here too, so it does not depend on the
-  script's follow-up save.
+- Submit ZDT goes straight to Zendesk as the Inventory Management agent the Suspense route already
+  uses - no Retool anywhere. Tickets are made as Retool made them (requester = the client's
+  contact, public comment, pending, Detailed Request Type = ASN query, Order / ASN Number = the
+  receipt). It comments on the ticket the script names, else on the one already on the log, so a
+  second click never opens a second ticket. The number is written to the log here too, so it does
+  not depend on the script's follow-up save.
 - gunicorn runs -w 2: the pool is per worker, two connections each, built on first use so a
   missing DSN file never stops the rest of the proxy booting.
 """
@@ -80,7 +85,7 @@ AUTH_TTL = 600
 MAX_BODY_BYTES = 256 * 1024
 CONNECT_TIMEOUT = 5
 STATEMENT_TIMEOUT_MS = 8000
-RETOOL_TIMEOUT = 45
+ZD_TIMEOUT = 30
 RATE = {"read": (1200, 3600), "write": (300, 3600), "ticket": (60, 3600)}   # per user per window
 
 LOG = "receivals.receival_log"
@@ -109,8 +114,13 @@ def _cfg() -> dict:
     """Read on every call so a proxy.env change only needs a restart, never a code change."""
     return {
         "dsn_file": _env("RECEIVALLOG_DSN_FILE", os.path.join(BASE_DIR, "receivals-dsn")),
-        "retool_url": _env("RECEIVALLOG_RETOOL_URL"),
-        "retool_key": _env("RECEIVALLOG_RETOOL_KEY"),
+        # Zendesk: the same agent and settings the Suspense route already uses.
+        "zd_subdomain": _env("ZENDESK_SUBDOMAIN", "malpa3plsupport"),
+        "zd_email": _env("ZENDESK_EMAIL"),
+        "zd_token": _env("ZENDESK_API_TOKEN"),
+        "zd_type_field": int(_env("RECEIVALLOG_ZENDESK_TYPE_FIELD_ID", "19513272295705") or 0),
+        "zd_type_value": _env("RECEIVALLOG_ZENDESK_TYPE_VALUE", "drt_asn_query"),
+        "zd_asn_field": int(_env("RECEIVALLOG_ZENDESK_ASN_FIELD_ID", "20404017733913") or 0),
     }
 
 
@@ -313,15 +323,28 @@ def plain_row(row: dict | None) -> dict | None:
 # -----------------------------------------------------------------------------
 # The database (receivals_floor)
 # -----------------------------------------------------------------------------
+# Logins that can do far more than this route needs. Loud in the log if the DSN is one of them.
+PRIVILEGED_LOGINS = ("postgres", "supabase_admin", "service_role", "authenticator", "etl_writer")
+
+
+def login_of(dsn: str) -> str:
+    """The login a DSN connects as, without its Supabase project suffix ('replen_writer.abc' ->
+    'replen_writer'). Never returns the password."""
+    m = re.match(r"^postgres(?:ql)?://([^:@/]+)", dsn.strip())
+    if not m:
+        m = re.search(r"(?:^|\s)user=(\S+)", dsn)
+    return (m.group(1) if m else "").split(".")[0]
+
+
 class PgStore:
     """The only code here that talks to Postgres. Tests swap in a fake through store()."""
 
     def __init__(self, dsn: str):
         from psycopg.rows import dict_row        # imported here: the tests run without psycopg
         from psycopg_pool import ConnectionPool
-        if "://receivals_floor" not in dsn and "user=receivals_floor" not in dsn:
-            log.warning("[receivallog] DSN does not connect as receivals_floor - this route should "
-                        "never hold a privileged connection.")
+        if login_of(dsn) in PRIVILEGED_LOGINS:
+            log.warning("[receivallog] DSN connects as %s - this route should never hold a "
+                        "privileged connection; use replen_writer or receivals_floor.", login_of(dsn))
         self.pool = ConnectionPool(
             dsn, min_size=0, max_size=2, timeout=CONNECT_TIMEOUT, open=True,
             kwargs={
@@ -513,42 +536,129 @@ def rl_call():
     return jsonify(ok=True, id=saved.get("id"), status=saved.get("bill_status"))
 
 
+# -----------------------------------------------------------------------------
+# Submit ZDT: straight to Zendesk (no Retool)
+# -----------------------------------------------------------------------------
+def _zd(method: str, path: str, **kw):
+    c = _cfg()
+    r = requests.request(method, f"https://{c['zd_subdomain']}.zendesk.com/api/v2/{path}",
+                         auth=(f"{c['zd_email']}/token", c["zd_token"]), timeout=ZD_TIMEOUT, **kw)
+    r.raise_for_status()
+    return r.json() if r.content else {}
+
+
+_zd_me: dict = {}
+
+
+def zd_me_id():
+    """The API agent's Zendesk user id (Inventory Management, as Retool posted), cached."""
+    if not _zd_me.get("id"):
+        _zd_me["id"] = ((_zd("GET", "users/me.json") or {}).get("user") or {}).get("id")
+    return _zd_me["id"]
+
+
+def requester_for(company_id):
+    """{requester_id, organization_id?} for a Canary7 company id, from the same map Suspense uses
+    (Metabase card 1163 = zd_company_requester, plus /etc/canary7-proxy/suspense-requesters.json).
+    Imported here, not at the top: suspense_route needs fcntl, which the tests' Windows lacks."""
+    import suspense_route
+    return suspense_route.requester_map().get(str(company_id or "").strip())
+
+
+def _ticket_id(v):
+    s = str(v if v is not None else "").strip().lstrip("#")
+    return int(s) if s.isdigit() else None
+
+
+def ticket_payload(subject: str, html: str, receipt: str, requester: dict, me_id) -> dict:
+    """A new ticket as Retool's ticket mode made them (read from tickets 50763-50765, 9 Dec 2026):
+    the client's contact is the requester, Inventory Management writes the public comment and is
+    the assignee, status pending, Detailed Request Type = ASN query, Order / ASN Number = receipt."""
+    c = _cfg()
+    t = {
+        "subject": subject,
+        "comment": {"html_body": html, "public": True},
+        "requester_id": requester["requester_id"],
+        "status": "pending",
+        "custom_fields": [{"id": c["zd_type_field"], "value": c["zd_type_value"]},
+                          {"id": c["zd_asn_field"], "value": receipt}],
+    }
+    if requester.get("organization_id"):
+        t["organization_id"] = requester["organization_id"]
+    if me_id:
+        t["comment"]["author_id"] = me_id
+        t["assignee_id"] = me_id
+    return {"ticket": t}
+
+
 def _ticket(body: dict, me: dict):
-    cfg = _cfg()
-    if not cfg["retool_url"]:
-        return _not_configured("RECEIVALLOG_RETOOL_URL")
-    if not cfg["retool_key"]:
-        return _not_configured("RECEIVALLOG_RETOOL_KEY")
+    c = _cfg()
+    for name, val in (("ZENDESK_EMAIL", c["zd_email"]), ("ZENDESK_API_TOKEN", c["zd_token"])):
+        if not val:
+            return _not_configured(name)
     receipt = _text(body.get("receipt_num"), 64)
-    if not receipt:
-        return jsonify(ok=False, error="receipt_num is required"), 400
-    payload = {k: body.get(k) for k in ("mode", "receipt_num", "company_code", "company_id",
-                                         "existing_ticket_id", "subject", "html_body", "has_discrepancies")}
-    payload["sent_by"] = display_name(me)
+    company = _text(body.get("company_code"), 64)
+    subject = _text(body.get("subject"), 250)
+    html = body.get("html_body") if isinstance(body.get("html_body"), str) else ""
+    if not receipt or not subject or not html.strip():
+        return jsonify(ok=False, error="receipt_num, subject and html_body are required"), 400
+
+    # Which ticket this goes on: the one the script names (Source City, or the one it opened
+    # before), else the one already on the log - so a second click never opens a second ticket.
+    existing = _ticket_id(body.get("existing_ticket_id"))
+    s = store()
+    if existing is None and s is not None:
+        try:
+            row = s.get(receipt, company)
+            existing = _ticket_id((row or {}).get("zd_ticket_id"))
+        except Exception as e:  # noqa: BLE001 - the ticket matters more than the lookup
+            log.warning("[receivallog] could not read the log before the ticket: %s", e)
+
     try:
-        r = requests.post(cfg["retool_url"], json=payload, timeout=RETOOL_TIMEOUT,
-                          headers={"Content-Type": "application/json", "X-Workflow-Api-Key": cfg["retool_key"]})
-    except requests.RequestException as e:
-        log.warning("[receivallog] Retool ticket call failed: %s", e)
-        return jsonify(ok=False, error="Zendesk (through Retool) did not answer - no ticket sent"), 502
-    if r.status_code < 200 or r.status_code >= 300:
-        log.warning("[receivallog] Retool answered %s: %s", r.status_code, r.text[:300])
-        return jsonify(ok=False, error=f"Retool answered {r.status_code} - no ticket sent"), 502
+        me_id = zd_me_id()
+    except Exception as e:  # noqa: BLE001
+        log.warning("[receivallog] Zendesk users/me failed: %s", e)
+        me_id = None
+
+    commented = False
+    ticket = None
     try:
-        parsed = r.json()
-    except ValueError:
-        return jsonify(ok=False, error="Retool returned an unreadable reply"), 502
-    out = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
-    ticket = (out or {}).get("ticket_id") if isinstance(out, dict) else None
-    if ticket:
-        # Written here as well as by the script's follow-up save, so a lost save cannot lose it.
-        s = store()
-        if s is not None:
+        if existing is not None:
+            comment = {"html_body": html, "public": True}
+            if me_id:
+                comment["author_id"] = me_id
             try:
-                s.set_ticket(receipt, _text(body.get("company_code"), 64), str(ticket), display_name(me))
-            except Exception as e:  # noqa: BLE001
-                log.warning("[receivallog] ticket %s not written to the log: %s", ticket, e)
-    return jsonify(out if isinstance(out, (dict, list)) else {"ok": False, "error": "Retool sent nothing back"})
+                _zd("PUT", f"tickets/{existing}.json", json={"ticket": {"comment": comment, "status": "pending"}})
+                ticket, commented = existing, True
+            except requests.HTTPError as e:
+                if e.response is None or e.response.status_code != 404:
+                    raise
+                log.info("[receivallog] ticket %s not found; opening a new one", existing)
+        if ticket is None:
+            requester = requester_for(body.get("company_id"))
+            if not requester:
+                return jsonify(ok=False, error=f"no Zendesk contact for {company or 'this client'} "
+                                               f"(company {body.get('company_id')}) - add them to "
+                                               f"zd_company_requester, then send again"), 422
+            made = _zd("POST", "tickets.json", json=ticket_payload(subject, html, receipt, requester, me_id))
+            ticket = ((made or {}).get("ticket") or {}).get("id")
+            if not ticket:
+                return jsonify(ok=False, error="Zendesk did not send back a ticket number"), 502
+    except requests.RequestException as e:
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        log.warning("[receivallog] Zendesk failed for %s/%s: %s", receipt, company, e)
+        return jsonify(ok=False, error=f"Zendesk {'answered ' + str(code) if code else 'did not answer'}"
+                                       f" - no ticket sent"), 502
+
+    log.info("[receivallog] %s ticket %s for %s/%s by %s", "commented on" if commented else "opened",
+             ticket, receipt, company, me["id"])
+    # Written here as well as by the script's follow-up save, so a lost save cannot lose it.
+    if s is not None:
+        try:
+            s.set_ticket(receipt, company, str(ticket), display_name(me))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[receivallog] ticket %s not written to the log: %s", ticket, e)
+    return jsonify(ok=True, ticket_id=ticket, commented=commented)
 
 
 @receivallog_bp.get("/receivallog/ratecard")
@@ -573,4 +683,4 @@ def rl_health():
                    dsn_file=os.path.exists(cfg["dsn_file"]),
                    store_open=_store is not None,
                    store_error=_store_error,
-                   retool_ticket=bool(cfg["retool_url"] and cfg["retool_key"]))
+                   zendesk=bool(cfg["zd_email"] and cfg["zd_token"]))

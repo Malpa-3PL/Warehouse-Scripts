@@ -21,7 +21,7 @@ Everything goes to **canary7-proxy on the VM** (`http://192.168.1.27:8790`), in 
 | `POST /receivallog {mode: "list"}` | which receipts are logged / billed |
 | `POST /receivallog {mode: "get", receipt_num, company_code}` | one saved log |
 | `POST /receivallog {mode: "save", record}` | save the form |
-| `POST /receivallog {mode: "ticket", ...}` | Submit ZDT (the server forwards it to the Retool workflow that talks to Zendesk) |
+| `POST /receivallog {mode: "ticket", ...}` | Submit ZDT: the server opens the Zendesk ticket (or comments on the one already open) as Inventory Management |
 | `GET /receivallog/ratecard` | the rate card, to show only the rows a client is billed for |
 
 The logs live in Supabase `receivals.receival_log`. The office reviews, approves and bills them on
@@ -45,8 +45,8 @@ curl -s localhost:8790/receivallog/health
 
 | Setting | |
 |---|---|
-| `/opt/canary7-proxy/receivals-dsn` (or `RECEIVALLOG_DSN_FILE`) | the `receivals_floor` Postgres DSN (Supabase transaction pooler, port 6543), chmod 600 |
-| `RECEIVALLOG_RETOOL_URL` / `RECEIVALLOG_RETOOL_KEY` | the Zendesk workflow's startTrigger URL and key, Submit ZDT only |
+| `RECEIVALLOG_DSN_FILE=/opt/canary7-proxy/replen-history-dsn` | reuses the VM's replen-history login (`replen_writer`), which is a member of `receivals_floor`: it can write only the form's columns |
+| `ZENDESK_EMAIL` / `ZENDESK_API_TOKEN` | already on the VM for the Suspense route; Submit ZDT uses the same agent. No Retool setting |
 
 Anything missing makes only what needs it answer `503 {"not_configured": "<NAME>"}`, which the
 form shows.
