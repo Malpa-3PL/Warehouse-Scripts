@@ -49,8 +49,7 @@
   // contents, last pick, progress) into a different job than the one saved.
   // 4.18.2 - promoted from the Test-Malpa-Pick trial build (4.14.0-4.18.2):
   // scan guards + busy lock, reconcile-before-retry, faster summary, queue
-  // progress, Cart Positions, Last scanned, portal styling. Offline harness:
-  // node malpa-pick.test.js
+  // progress, Cart Positions, Last scanned, portal styling.
 
   // -----------------------------------------------------------------------------
   // 0. CONSTANTS
@@ -6730,7 +6729,7 @@
     openPick, closeUI, injectNav,
     showOurs, hideOurs, syncTabs, restoreOtherPanels,
     getToken, hasToken: () => !!getToken(),
-    // v4.14.0 - offline harness (malpa-pick.test.js)
+    // v4.14.0 - for the console
     Busy, Rate, progressAt, runPerform, loadQueueStats, paintQueueStats, renderProfileSelect, orderProfiles, fetchJobInstructionsFast, showCartPositions, closeCart, recordToteContents, cartSlots, toteColour, lastPickBannerHtml, verifyPerformLanded, classifyPerformError, reconcilePerform, instructionDoneInC7, isToteRejected, wrongClusterPosition, isSibpMibp, toteUsedInThisJob, toteHasOtherStock,
     reconcileInflightOnEntry, loadInflight, saveInflight, clearInflight,
     fetchJobInstructions, countPickActions, prefetchGroupRecord, loadGroupRecordIfNeeded,

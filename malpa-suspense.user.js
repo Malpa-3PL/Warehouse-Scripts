@@ -231,7 +231,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 2. PURE LOGIC  (no DOM, no network - exercised by malpa-suspense.test.js)
+  // 2. PURE LOGIC  (no DOM, no network)
   // ---------------------------------------------------------------------------
   function num(v) { const n = Number(v); return isFinite(n) ? n : null; }
 

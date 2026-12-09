@@ -6,7 +6,7 @@ Claude Code agent can build it without a briefing. Read `README/malpa-suspense.m
 a read-back.
 
 Scope: `malpa-suspense.user.js` → 0.4.0, `proxy/suspense_route.py`, `proxy/sql/suspense-cards.sql`,
-the two test files, and the README. New Metabase cards **1172 / 1173 / 1174** (collection 69). The
+the two test files (since removed from the repo), and the README. New Metabase cards **1172 / 1173 / 1174** (collection 69). The
 live cards 1161/1162 stay untouched, so the proxy now on the VM keeps working until it is redeployed.
 
 ---
@@ -146,7 +146,6 @@ ticked. Never `soft`, `unallocated` or partial.
 
 ## Done when
 
-- `node malpa-suspense.test.js` and `pytest proxy/test_suspense_route.py` are green, with new
-  checks for each item above.
+- Each item above was checked (the test files used then were removed from the repo on 9 Dec 2026).
 - `@version` and `VERSION` = 0.4.0. The README decisions are updated.
 - Not shipped by this card: the proxy deploy to the VM and the userscript release (each a separate step).

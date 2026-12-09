@@ -267,7 +267,7 @@
   function audit(kind, data) { proxyPost('/cyclecount/audit', Object.assign({ kind, v: VERSION, user: R.me && R.me.id, at: Date.now() }, data || {})); }
 
   // ---------------------------------------------------------------------------
-  // 2. PURE LOGIC  (no DOM, no network - exercised by malpa-cyclecount.test.js)
+  // 2. PURE LOGIC  (no DOM, no network)
   // ---------------------------------------------------------------------------
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
   function fmt(n) { return Number(n || 0).toLocaleString('en-AU'); }

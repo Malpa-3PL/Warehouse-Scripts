@@ -179,11 +179,8 @@ Confirmed on live data on 9 Dec 2026 (MA-TRL bin A0-B07-S32, plan CC4135, stock 
 item not on record (`create-inventory` -> a 0 record, read back, counted, completed, plan confirmed and
 closed). The added record stays in the bin at 0 on hand afterwards, as any emptied record does.
 
-## Tests
+## Checking a change
 
-```
-node malpa-cyclecount.test.js                     # 209 checks: logic, the editor, the count flow, captains, reconcile, accept, the guard
-cd proxy && python -m pytest -q test_cyclecount_route.py   # 17 tests
-```
-
-The node test runs the real script in a stubbed DOM with payloads captured on 8–9 Dec 2026.
+There are no test files in the repo. Before shipping, run `node --check malpa-cyclecount.user.js`
+for syntax, then try the change on MA-TRL (company 46) with the console open.
+`window.__malpaCycleCount` exposes the state and the pure functions.
