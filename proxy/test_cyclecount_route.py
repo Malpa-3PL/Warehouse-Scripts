@@ -139,6 +139,17 @@ def test_recount_records_who_is_counting(app, tmp_path):
     assert c.post("/cyclecount/escalations/start", json={"id": eid}, headers=H(TOKEN_P)).status_code == 404
 
 
+def test_runs_list_the_plans_they_made(app):
+    c = app.test_client()
+    assert c.get("/cyclecount/runs").status_code == 401
+    body = {"recipe_id": 3, "recipe_version": 2, "plans": [{"plan_id": 4136, "plan_no": "CC4136", "included": 15}], "locations": 15, "by_profile": {"10": 7}}
+    assert c.post("/cyclecount/runs", json=body, headers=H(TOKEN_P)).status_code == 403   # a run is a Receiver's
+    assert c.post("/cyclecount/runs", json=body, headers=H(TOKEN_R)).get_json()["ok"]
+    rows = c.get("/cyclecount/runs?days=30", headers=H(TOKEN_P)).get_json()["rows"]   # anyone signed in can read them
+    assert len(rows) == 1 and rows[0]["plans"][0]["plan_id"] == 4136 and rows[0]["by_name"] == "Sam"
+    assert c.get("/cyclecount/runs?days=nope", headers=H(TOKEN_P)).get_json()["ok"]
+
+
 def test_universe_unconfigured_then_receiver_only(app, monkeypatch):
     c = app.test_client()
     assert "METABASE" in c.get("/cyclecount/universe", headers=H(TOKEN_R)).get_json()["not_configured"]
