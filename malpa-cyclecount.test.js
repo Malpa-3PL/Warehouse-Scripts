@@ -399,6 +399,9 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
     if (u.includes('cc-plan-count/delete-count')) { const id = Number(/cc_plan_count_id=(\d+)/.exec(u)[1]); NET.countsList = NET.countsList.filter(c => c.id !== id); return reply(200, { status: 200 }); }
     if (u.includes('r=cycle-count/cc-plan-count&')) return reply(200, NET.countsList);
     if (u.includes('r=cycle-count/cc-plan&')) return reply(200, NET.plansList || []);
+    if (u.includes('r=cycle-count/cc-plan-location&')) return reply(200, NET.planLocs || []);
+    if (u.includes('job/job-instruction/view')) return reply(200, { id: 3655375, job_id: 2217091, status_id: 1 });
+    if (u.includes('job/job/view')) return reply(200, { id: 2217091, job_type_id: 93 });
     if (u.includes('cc-plan/view')) return NET.planView ? reply(200, NET.planView) : reply(404, { message: 'no plan' });
     if (u.includes('cc-plan/confirm-plan')) return reply(200, { id: 1, leading_status_id: 4 });
     if (u.includes('configuration/adjustment-type')) return reply(200, [{ id: 8, name: 'Adjustment', adjustment_class: 1, status: 1 }]);
@@ -599,6 +602,7 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   T.S.tab = 'plans'; T.render();
   ok('the panel and the tab both say 2', /2 items/.test(body()) && /<span class="n">2<\/span>/.test(sandbox.document.getElementById('mcc-tabs').innerHTML));
   ok('the captain\'s recount is marked', /Confirmed by Jo/.test(body()));
+  ok('short-pick counts are not shown', !/Short-pick/.test(body()) && !/data-act="shortpicks"/.test(body()));
   ok('a recount still with the captain is listed', /With the captain/.test(body()) && /A0-B01-S11/.test(body()) && /Recount pending/.test(body()));
 
   console.log('\nreconcile: change the amount, no adjustment, type, reason, comment');
@@ -637,6 +641,27 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   T.S.sheet.rows[19698].amount = '2.5'; await T.doReconcile();
   ok('part units refused for a whole-unit UOM', /whole Each/.test(T.S.sheet.error));
   T.S.sheet = null; T.R.receiver = false; T.S.tab = 'count';
+
+  console.log('\nsend a bin back to the captain (confirmed on CC3664)');
+  const withZone = (c) => Object.assign(c, { location: { location_code: 'A14-B11-S101', work_zone_id: 116 } });
+  reset({ countsList: [withZone(CNT(19687, 'QCO', 43, 1)), withZone(CNT(19698, 'WBT', 0, 70))], planLocs: [{ id: 14078, location_id: 78526, job_instruction_id: 3655375, recount: 1 }],
+    escs: [{ id: 60, status: 'reconcile', plan_id: 3664, location_id: 78526, location_code: 'A14-B11-S101', captain_user_id: null, items: [], created_at: 2 }] });
+  T.R.state = Object.assign({}, T.R.state, { captain: { user_id: 9, name: 'Jo' } }); T.R.receiver = true; T.S.tab = 'plans';
+  await T.loadPlans(); await flush(12);
+  ok('each bin waiting offers Send to Jo', /data-act="send-captain"[^>]*>Send to Jo</.test(body()));
+  await T.sendToCaptain('3664:78526'); await flush(12);
+  eq('every count recounted, by id', fetchCalls.filter(c => c.u.includes('cc-plan-count/recount')).map(c => /cc_plan_count_id=(\d+)/.exec(c.u)[1]), ['19687', '19698']);
+  ok('the new recount job goes to the captain', fetchCalls.some(c => c.u.includes('assign-job') && /job_id=2217091/.test(c.u) && /user_id=9/.test(c.u)));
+  const sent = gmCalls.filter(c => /\/cyclecount\/escalations\?/.test(c.url) && c.method === 'POST').pop();
+  eq('on the captain\'s list with the job, its profile and both items', [sent.body.job_id, sent.body.job_instruction_id, sent.body.profile_id, sent.body.captain_user_id, sent.body.items.map(i => [i.item_code, i.stock, i.counts])],
+    [2217091, 3655375, 10, 9, [['QCO-Q-CARAMELPOLKA', 43, [1]], ['WBT-001', 0, [70]]]]);
+  ok('the old reconcile record is closed', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.id === 60 && c.body.outcome === 'cancelled'));
+  ok('no message left saying it failed', !(T.S.msg && T.S.msg.kind === 'err'));
+  reset({ countsList: [withZone(CNT(19687, 'QCO', 43, 1))], planLocs: [{ id: 14078, location_id: 78526, job_instruction_id: null }], escs: [] });
+  await T.loadPlans(); await flush(12);
+  await T.sendToCaptain('3664:78526'); await flush(12);
+  ok('no recount job from Canary7: said, and nothing assigned', /made no recount job/.test(T.S.msg.text) && !called('assign-job'));
+  T.R.receiver = false; T.S.tab = 'count'; T.S.msg = null;
 
   console.log('\na bin that matches finishes its plan');
   reset({ planView: { id: 4135, plan_no: 'CC4135', leading_status_id: 3 } });
