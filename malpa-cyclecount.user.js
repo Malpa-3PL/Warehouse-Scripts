@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.4.0
+// @version      1.5.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -125,6 +125,12 @@
  *              rules, unassigned). A second recount in the same bin reuses that instruction.
  *              job/job-instruction/view&id= -> {job_id}; job/job/view&id= -> {job_type_id};
  *              assign-job&job_id=&user_id= -> {code:200}, job.user_id then reads the captain.
+ *  COUNTING    cc-plan-location&plan_id=&expand=jobInstruction,jobInstruction.job,jobInstruction.job.user
+ *              gives each bin's job and the user it is assigned to (read 9 Dec 2026). A plan bin is
+ *              assigned when someone opens it (get-next-job-instruction) and unassigned when they
+ *              leave it, so an assigned, unfinished instruction (status 1 or 2) is a bin being counted.
+ *              A captain recount is assigned the moment it is sent, so for those the Malpa server
+ *              records when the captain opens and leaves it (/cyclecount/escalations/start).
  *
  * ADJUSTMENT GUARD - XMLHttpRequest.prototype (still reachable from the sandbox; window.fetch is
  * not). Watched: POST inventory/inventory/adjust and multi-adjust (except adjustment_type 7,
@@ -140,7 +146,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -247,6 +253,13 @@
     if (!t) return '';
     const d = new Date(t < 1e12 ? t * 1000 : t);
     return d.getDate() + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()] + ' ' + d.getFullYear();
+  }
+
+  /** 9:05 am: the time of day a recount started. */
+  function timeText(t) {
+    if (!t) return '';
+    const d = new Date(t < 1e12 ? t * 1000 : t), h = d.getHours();
+    return ((h + 11) % 12 + 1) + ':' + String(d.getMinutes()).padStart(2, '0') + (h < 12 ? ' am' : ' pm');
   }
 
   /** Natural order: A2 < A10, S101 < S1001. */
@@ -581,7 +594,7 @@
     // receivers
     recipes: [], recipeId: null, draft: null, dirty: false, stepId: null, pvOpen: new Set(),
     runResult: null, running: null,
-    plans: null, planCounts: {}, escalations: null, ready: null, withCaptain: null,
+    plans: null, planCounts: {}, counting: {}, escalations: null, ready: null, withCaptain: null,
     userQ: '', clientQ: ''
   };
   const R = {
@@ -714,6 +727,9 @@
 .mcc-rcform{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
 .mcc-rcform .wide{grid-column:1 / -1}
 .mcc-ro{display:flex;align-items:center;background:var(--bg-hover)}
+.mcc-counting{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.mcc-counting .mcc-sub{display:inline;margin:0}
+.mcc-dot{width:7px;height:7px;border-radius:50%;background:var(--ok-fg,#3fb950);flex:none}
 .mcc-binacts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .mcc-rclist{display:flex;flex-direction:column;gap:10px}
 .mcc-rcitem{border:1px solid var(--border);border-radius:var(--r);padding:10px 12px;background:var(--bg-surface)}
@@ -1131,6 +1147,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     S.job = { jiId: ji.id, jobId: ji.job_id, planId: pl.plan_id || (pl.plan && pl.plan.id), profileId, loc: ji.fromLocation || {}, escalation };
     S.screen = 'locate';
     try { localStorage.setItem('mcc_job', JSON.stringify({ jobId: ji.job_id, profileId, escalation: escalation && escalation.id })); } catch (_) {}
+    if (escalation && escalation.id) proxyPost('/cyclecount/escalations/start', { id: escalation.id, started: true });
     sound.ok();
     loadBin().then(render, (e) => { say('err', 'Could not read the bin: ' + e.message); render(); });
   }
@@ -1401,7 +1418,10 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     resetBin(); S.screen = 'home';
     try { localStorage.removeItem('mcc_job'); } catch (_) {}
     render();
-    try { if (!job.escalation) await apiGet('job/job/unassign-job', { job_id: job.jobId }); } catch (_) {}
+    try {
+      if (!job.escalation) await apiGet('job/job/unassign-job', { job_id: job.jobId });
+      else proxyPost('/cyclecount/escalations/start', { id: job.escalation.id, started: false });
+    } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------
@@ -1940,7 +1960,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   const COUNT_EXPAND = 'location,item,company,itemUnitOfMeasure.unitOfMeasure,inventory,countedUser,plan';
   /** Plans made here, every count waiting to be reconciled on them (by bin), and the recounts with the captain. */
   async function loadPlans() {
-    S.plans = null; S.ready = null; render();
+    S.plans = null; S.ready = null; S.counting = {}; render();
     const [plans, pend, escR] = await Promise.all([
       apiGet('cycle-count/cc-plan', { 'per-page': 100, sort: '-id', expand: 'totalCcLocation,countedLocation' }).catch(e => { say('err', 'Could not read the plans: ' + e.message); return []; }),
       apiGet('cycle-count/cc-plan-count', { status_id: 2, 'per-page': 200, sort: '-id', expand: COUNT_EXPAND }).catch(e => { say('err', 'Could not read the counts waiting: ' + e.message); return []; }),
@@ -1952,6 +1972,37 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     S.withCaptain = escs.filter(e => e.status === 'open' && e.captain_user_id);
     S.ready = readyBins(Array.isArray(pend) ? pend : [], escs);
     render();
+    S.counting = await loadCounting(S.plans.filter(p => Number(p.leading_status_id) < 3).map(p => p.id), escs);
+    render();
+  }
+  const PL_EXPAND = 'jobInstruction,jobInstruction.job,jobInstruction.job.user,location';
+  /** The user a plan bin's job is with while it is being counted, or null. */
+  function counterOf(pl) {
+    const ji = pl && pl.jobInstruction, job = ji && ji.job;
+    if (!job || !job.user_id || ![1, 2].includes(Number(ji.status_id))) return null;
+    return { id: Number(job.user_id), name: (job.user && job.user.name) || 'user ' + job.user_id };
+  }
+  /** Bins being counted now, by plan. Recounts with the captain are left out: the Malpa server says when those start. */
+  async function loadCounting(planIds, escs) {
+    const recount = new Set((escs || []).filter(e => e.status === 'open').map(e => e.plan_id + ':' + e.location_id));
+    const out = {};
+    await Promise.all(planIds.slice(0, 30).map(id => apiGet('cycle-count/cc-plan-location', { plan_id: id, 'per-page': 200, expand: PL_EXPAND })
+      .then(rows => {
+        out[id] = (Array.isArray(rows) ? rows : []).filter(pl => !recount.has(pl.plan_id + ':' + pl.location_id))
+          .map(pl => { const u = counterOf(pl); return u && { user: u, location_code: (pl.location && pl.location.location_code) || String(pl.location_id) }; })
+          .filter(Boolean);
+      }, () => { out[id] = null; })));
+    return out;
+  }
+  /** "Sam · A14-B11-S101" per person counting in a plan. */
+  function countingHtml(list) {
+    if (list === undefined) return '<span class="mcc-sub">…</span>';
+    if (list === null) return '<span class="mcc-sub">Not read</span>';
+    if (!list.length) return '<span class="mcc-sub">Nobody</span>';
+    const by = new Map();
+    list.forEach(x => { if (!by.has(x.user.id)) by.set(x.user.id, { name: x.user.name, bins: [] }); by.get(x.user.id).bins.push(x.location_code); });
+    return [...by.values()].map(u => '<div class="mcc-counting"><span class="mcc-dot"></span><b>' + esc(u.name) + '</b> <span class="mcc-mono mcc-sub">' +
+      esc(u.bins.slice(0, 3).join(', ') + (u.bins.length > 3 ? ' +' + (u.bins.length - 3) : '')) + '</span></div>').join('');
   }
   /** Counts in Reconciliation Pending, one entry per bin, with the newest escalation for that bin. */
   function readyBins(counts, escs) {
@@ -1998,12 +2049,15 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     else if (!wc.length) h += '<div class="mcc-empty">No recounts waiting for the captain.</div>';
     else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Bin</th><th>Items</th><th>Captain</th><th>Sent by</th><th>Status</th></tr></thead><tbody>' +
       wc.map(e => '<tr><td><b class="mcc-mono">' + esc(e.location_code) + '</b><span class="mcc-sub">' + esc(dateText(e.created_at)) + '</span></td><td class="mcc-mono">' + esc((e.items || []).map(i => i.item_code).join(', ')) + '</td>' +
-        '<td>' + esc(e.captain_name || '') + '</td><td>' + esc(e.by_name || '') + '</td><td><span class="mcc-pill pick">Recount pending</span></td></tr>').join('') + '</tbody></table></div>';
+        '<td>' + esc(e.captain_name || '') + '</td><td>' + esc(e.by_name || '') + '</td><td>' + (e.started_by_name
+          ? '<span class="mcc-pill ok">Counting: ' + esc(e.started_by_name) + '</span><span class="mcc-sub">since ' + esc(timeText(e.started_at)) + '</span>'
+          : '<span class="mcc-pill pick">Recount pending</span>') + '</td></tr>').join('') + '</tbody></table></div>';
     h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>Open plans</h2></div>';
     if (S.plans === null) h += SKEL2;
     else if (!S.plans.length) h += '<div class="mcc-empty">No open plans made here.</div>';
-    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th></th></tr></thead><tbody>' +
+    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th>Counting now</th><th></th></tr></thead><tbody>' +
       S.plans.map(p => '<tr><td class="mcc-mono">' + esc(p.plan_no) + '</td><td>' + esc(dateText(p.created_at)) + '</td><td class="mcc-num">' + fmt(p.countedLocation) + ' / ' + fmt(p.totalCcLocation) + '</td><td>' + statusPill(p.leading_status_id) + '</td>' +
+        '<td>' + (Number(p.leading_status_id) < 3 ? countingHtml(S.counting[p.id]) : '') + '</td>' +
         '<td class="mcc-num">' + (Number(p.leading_status_id) === 3 ? '<button class="mcc-btn sm" data-act="confirm-plan" data-id="' + p.id + '">Confirm</button>' : '') + '</td></tr>').join('') + '</tbody></table></div>';
     return h + '</div></div>';
   }
@@ -2615,7 +2669,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     natCmp, rowsFrom, FIELDS, newBlock, complete, evalBlock, bracketState, compile, sqlCmp, c7Rule, jobTypeFor, profileFor, runPreview, chunk,
     countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
     handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, startEscalation, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder,
-    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain
+    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain, counterOf, loadCounting
   };
 
   let _tries = 0;
