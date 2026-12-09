@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds **Malpa Inventory Tools** to the Canary7 sidebar. It replaces the
 Retool app "Inventory Tool Dashboard" and runs inside Canary7 with your own Canary7 login. Nothing
-in it holds a key. Version 1.1.1.
+in it holds a key. Version 1.1.3.
 
 It opens as its own tab at the end of Canary7's tab bar. Everything that changes Canary7 shows what
 it will do and asks first. Writes only happen in warehouse 10 (Darra).
@@ -55,10 +55,13 @@ Brisbane time) and the **12:00** wave. **Refresh** reads them again. Little Ripp
 are left out, and so are their moves in the replenishers table.
 
 - **Replenishers today**: everyone who finished a replen move in today's plans, with how many,
-  their last move (time, item, to-location) and their **rate per hour**. The rate is moves divided
-  by the time from their first move today to their last (at least 15 minutes), so time before
-  they started or after they stopped doesn't drag it down. One move shows no rate. Moves made in
-  Malpa Replen and in Canary7's own replen screen both count.
+  their last move (time, item, to-location) and their **rate per hour**. Only the time between
+  moves made within **10 minutes** of each other counts: a longer gap (a break, other work, the
+  wait between the 6:00 and 12:00 waves) is left out, and so is the move straight after it, since
+  how long that one took is unknown. At least 15 minutes is always counted, so a short burst
+  doesn't spike. No rate until two moves land within 10 minutes of each other. Hover the rate to
+  see how many minutes were counted. Moves made in Malpa Replen and in Canary7's own replen
+  screen both count.
 - **Each plan opens** to its jobs: item, from, to, quantity, status, who it is assigned to, and
   who finished it and when. Open jobs come first. The bar shows how much of the plan is done.
 - **Open Malpa Replen** opens the handheld replen screen, when Malpa Replen is installed on the
