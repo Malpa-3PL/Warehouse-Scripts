@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds **Malpa Inventory Tools** to the Canary7 sidebar. It replaces the
 Retool app "Inventory Tool Dashboard" and runs inside Canary7 with your own Canary7 login. Nothing
-in it holds a key. Version 1.1.0.
+in it holds a key. Version 1.1.1.
 
 It opens as its own tab at the end of Canary7's tab bar. Everything that changes Canary7 shows what
 it will do and asks first. Writes only happen in warehouse 10 (Darra).
@@ -51,7 +51,8 @@ finds WBT-001). A different company stops the run before anything changes.
 ## Today's replen
 
 Today's replenishment plans, open and finished, split into the **6:00** wave (before 10:00
-Brisbane time) and the **12:00** wave. **Refresh** reads them again.
+Brisbane time) and the **12:00** wave. **Refresh** reads them again. Little Ripples UOM Replen plans
+are left out, and so are their moves in the replenishers table.
 
 - **Replenishers today**: everyone who finished a replen move in today's plans, with how many,
   their last move (time, item, to-location) and their **rate per hour**. The rate is moves divided

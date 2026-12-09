@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Inventory Tools
 // @namespace    https://malpa.canary7.com
-// @version      1.1.0
+// @version      1.1.1
 // @description  Inventory supervisor tools inside Canary7 - book returns onto a container, un-receive a container, run or remove soft allocation, close Canary7's short-pick cycle counts, today's replen waves. Replaces the Retool "Inventory Tool Dashboard".
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -112,7 +112,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.1.0';
+  const VERSION = '1.1.1';
   const TAG = '[Malpa Inventory Tools]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const OUTBOUND = 'https://malpa.canary7.com/outbound/api/wms/v1/';
@@ -130,6 +130,7 @@
   const SHIP_FIELDS = 'id,customer_order_reference,reject_reason,company.soft_allocation_status,event_status_id,leading_status_id,trailing_status_id,company.shipment_delete_reason_class,company.shipment_hold_reason_class,on_hold,hold_comment,company.shipment_cancel_reason_class,itemImages,soft_allocation_status,shipment_type.name,shipment_number,items,warehouse.warehouse_code,company.company_code,address.ship_to_name,address.ship_to_city,address.country.name,address.ship_to_instructions,carrier.name,carrier_service.name,shipmentDetailCount,detailQuantities,created_at,planned_dispatch_date,inPoolDetailsCount,total_quantity,routing_code,customer_code';
   const SHIP_EXPAND = 'carrier,items,itemImages,company,warehouse,address.country,detailQuantities,inPoolDetailsCount,shipmentDetailCount,carrier_service,eventStatus,shipment_type';
   const REPLEN_ORDER = ['Default Replenishment Template', 'Lou Lou Replenishment Template', 'Ecoy Replen'];
+  const REPLEN_HIDDEN = ['little ripples uom replen'];   // template names left out of Today's replen (lower case)
   const REPLEN_CONCURRENCY = 3;
   const RATE_MIN_HOURS = 0.25;            // a rate over less than 15 minutes is not shown as more than n / 0.25
   const BNE_OFF = 10 * 3600;              // Brisbane, UTC+10, no daylight saving
@@ -314,7 +315,8 @@
     const OFF = BNE_OFF, day = bneDay;
     const hour = (t) => new Date((t + OFF) * 1000).getUTCHours();
     const today = day(nowSec);
-    const mine = plans.filter(p => p && p.created_at && day(p.created_at) === today);
+    const hidden = (p) => REPLEN_HIDDEN.includes(String(((p.replenishment_template || {}).name) || '').trim().toLowerCase());
+    const mine = plans.filter(p => p && p.created_at && day(p.created_at) === today && !hidden(p));
     const rank = (p) => { const i = REPLEN_ORDER.indexOf(((p.replenishment_template || {}).name) || ''); return i < 0 ? 99 : i; };
     const flat = (arr) => arr.slice().sort((a, b) => rank(a) - rank(b) || a.created_at - b.created_at).map(p => ({
       id: p.id,
