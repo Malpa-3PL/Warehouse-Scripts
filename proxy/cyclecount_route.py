@@ -2,7 +2,9 @@
 
     GET  /cyclecount/universe?warehouse_id=10[&fresh=1]  -> { ok, as_of, stale, cols, rows }   columnar
     GET  /cyclecount/state?warehouse_id=10               -> { ok, me, receiver, captain, captains, clients, recipes }
-    POST /cyclecount/captains       {captains:[{user_id, name, aisles:[..], clients:[{company_id, company_code}]}]}
+    POST /cyclecount/captains       {captains:[{user_id, name, rules:[..], aisles:[..], clients:[{company_id, company_code}]}]}
+                                    rules (1.8.0) are recipe-editor conditions, kept as given (cleaned and capped);
+                                    aisles and clients are what 1.7.0 handhelds route by.
                                     Receiver only. The whole list: a captain with aisles or clients gets only
                                     the recounts in them; one with neither gets the rest.
     POST /cyclecount/captain        {user_id, name}       Receiver only. Version 1.6.0 and before: makes that
@@ -345,12 +347,13 @@ CREATE TABLE IF NOT EXISTS escalation (
 CREATE INDEX IF NOT EXISTS escalation_open ON escalation (warehouse_id, status, captain_user_id);
 CREATE TABLE IF NOT EXISTS captains (
   warehouse_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT, aisles TEXT NOT NULL DEFAULT '[]',
-  clients TEXT NOT NULL DEFAULT '[]', position INTEGER, since REAL, by_user_id INTEGER, by_name TEXT,
+  clients TEXT NOT NULL DEFAULT '[]', rules TEXT NOT NULL DEFAULT '[]', position INTEGER, since REAL, by_user_id INTEGER, by_name TEXT,
   PRIMARY KEY (warehouse_id, user_id));
 """
 # Columns added after the table first shipped: added in place, so an existing database keeps its rows.
 ADDED_COLUMNS = {"escalation": (("started_at", "REAL"), ("started_by_user_id", "INTEGER"), ("started_by_name", "TEXT")),
-                 "captain_log": (("scope", "TEXT"),)}
+                 "captain_log": (("scope", "TEXT"),),
+                 "captains": (("rules", "TEXT NOT NULL DEFAULT '[]'"),)}
 
 
 def db() -> sqlite3.Connection:
@@ -374,16 +377,35 @@ def _rows(cur) -> list:
 
 
 def read_captains(con, warehouse_id: int) -> list:
-    rows = _rows(con.execute("SELECT user_id, name, aisles, clients, since, by_name FROM captains WHERE warehouse_id=? "
+    rows = _rows(con.execute("SELECT user_id, name, aisles, clients, rules, since, by_name FROM captains WHERE warehouse_id=? "
                              "ORDER BY position, since", (warehouse_id,)))
     if not rows:
         # Set before there could be several: the one captain takes everything.
         old = con.execute("SELECT user_id, name, since, by_name FROM captain WHERE warehouse_id=?", (warehouse_id,)).fetchone()
-        return [dict(old, aisles=[], clients=[])] if old else []
+        return [dict(old, aisles=[], clients=[], rules=[])] if old else []
     for r in rows:
         r["aisles"] = json.loads(r["aisles"] or "[]")
         r["clients"] = json.loads(r["clients"] or "[]")
+        r["rules"] = json.loads(r["rules"] or "[]")
     return rows
+
+
+RULE_FIELDS = ("client", "item", "aisle", "bay", "shelf", "ltype")
+RULE_OPS = ("is any of", "is none of", "between", "starts with")
+
+
+def _clean_rules(c: dict) -> list:
+    """Recipe-editor conditions: {id, field, op, value, join, open, close}. Anything else is dropped."""
+    out = []
+    for b in (c.get("rules") or [])[:40]:
+        if not isinstance(b, dict) or b.get("field") not in RULE_FIELDS or b.get("op") not in RULE_OPS:
+            continue
+        vals = b.get("value") if isinstance(b.get("value"), list) else []
+        vals = [v if isinstance(v, int) and not isinstance(v, bool) else str(v)[:40] for v in vals[:300]]
+        out.append({"id": str(b.get("id") or "")[:20], "field": b["field"], "op": b["op"], "value": vals,
+                    "join": "OR" if b.get("join") == "OR" else "AND",
+                    "open": max(0, min(5, int(b.get("open") or 0))), "close": max(0, min(5, int(b.get("close") or 0)))})
+    return out
 
 
 def _clean_scope(c: dict) -> tuple:
@@ -412,22 +434,23 @@ def save_captains(con, wh: int, me: dict, wanted: list, now: float) -> None:
             continue
         kept.add(uid)
         aisles, clients = _clean_scope(c)
+        rules = _clean_rules(c)
         old = before.get(uid)
-        same = old and old["aisles"] == aisles and old["clients"] == clients
-        con.execute("INSERT INTO captains (warehouse_id, user_id, name, aisles, clients, position, since, by_user_id, by_name) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (wh, uid, str(c.get("name") or (old or {}).get("name") or "")[:120], json.dumps(aisles), json.dumps(clients), pos,
+        same = old and old["aisles"] == aisles and old["clients"] == clients and old.get("rules", []) == rules
+        con.execute("INSERT INTO captains (warehouse_id, user_id, name, aisles, clients, rules, position, since, by_user_id, by_name) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (wh, uid, str(c.get("name") or (old or {}).get("name") or "")[:120], json.dumps(aisles), json.dumps(clients), json.dumps(rules), pos,
                      old["since"] if old else now, me["id"] if not same else None, me["name"] if not same else (old or {}).get("by_name")))
         if not same:
             con.execute("INSERT INTO captain_log (warehouse_id, user_id, name, at, by_user_id, by_name, scope) VALUES (?,?,?,?,?,?,?)",
-                        (wh, uid, str(c.get("name") or "")[:120], now, me["id"], me["name"], json.dumps({"aisles": aisles, "clients": clients})))
+                        (wh, uid, str(c.get("name") or "")[:120], now, me["id"], me["name"], json.dumps({"aisles": aisles, "clients": clients, "rules": rules})))
     for uid, old in before.items():
         if uid not in kept:
             con.execute("INSERT INTO captain_log (warehouse_id, user_id, name, at, by_user_id, by_name, scope) VALUES (?,?,?,?,?,?,?)",
                         (wh, uid, old.get("name"), now, me["id"], me["name"], "removed"))
     # Version 1.6.0 and before read the single captain: the one that takes everything, else the first.
-    caps = _rows(con.execute("SELECT user_id, name, aisles, clients, since FROM captains WHERE warehouse_id=? ORDER BY position", (wh,)))
-    one = next((c for c in caps if c["aisles"] == "[]" and c["clients"] == "[]"), caps[0] if caps else None)
+    caps = _rows(con.execute("SELECT user_id, name, aisles, clients, rules, since FROM captains WHERE warehouse_id=? ORDER BY position", (wh,)))
+    one = next((c for c in caps if c["aisles"] == "[]" and c["clients"] == "[]" and c["rules"] == "[]"), caps[0] if caps else None)
     if one:
         con.execute("INSERT INTO captain (warehouse_id, user_id, name, since, by_user_id, by_name) VALUES (?,?,?,?,?,?) "
                     "ON CONFLICT(warehouse_id) DO UPDATE SET user_id=excluded.user_id, name=excluded.name, since=excluded.since, "
@@ -438,7 +461,7 @@ def save_captains(con, wh: int, me: dict, wanted: list, now: float) -> None:
 
 def read_state(con, warehouse_id: int) -> dict:
     caps = read_captains(con, warehouse_id)
-    cap = next((c for c in caps if not c["aisles"] and not c["clients"]), caps[0] if caps else None)
+    cap = next((c for c in caps if not c["aisles"] and not c["clients"] and not c.get("rules")), caps[0] if caps else None)
     clients = _rows(con.execute(
         "SELECT company_id, company_code, counted, counted_at, by_name FROM client_count WHERE warehouse_id=? ORDER BY company_code",
         (warehouse_id,)))
@@ -507,7 +530,8 @@ def cc_captain():
         con.execute("BEGIN IMMEDIATE")
         old = next((c for c in read_captains(con, wh) if c["user_id"] == uid), {})
         save_captains(con, wh, me, [{"user_id": uid, "name": str(body.get("name") or "")[:120],
-                                     "aisles": old.get("aisles") or [], "clients": old.get("clients") or []}], time.time())
+                                     "aisles": old.get("aisles") or [], "clients": old.get("clients") or [],
+                                     "rules": old.get("rules") or []}], time.time())
         con.execute("COMMIT")
         st = read_state(con, wh)
     finally:

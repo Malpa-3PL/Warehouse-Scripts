@@ -515,15 +515,28 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   ok('no first count to compare: left for a Receiver, as before', gmCalls.some(c => c.url.includes('/escalations/resolve') && c.body.id === 59 && c.body.outcome === 'reconcile') && !called('cc-plan-count/reconcile') && !called('unassign-job'));
   T.S.screen = 'home'; T.S.job = null; T.R.queue = [];
 
-  console.log('\ncaptains by aisle and client');
+  console.log('\ncaptains by conditions, as a recipe step');
+  const at = (code, cos, items) => T.binRows({ location_code: code }, (cos || [46]).map((co, i) => ({ company_id: co, item_code: (items || [])[i] || 'X' })));
   T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }, { user_id: 10, name: 'Kim', aisles: [], clients: [{ company_id: 84, company_code: 'Ecoy' }] },
     { user_id: 11, name: 'Lee', aisles: [], clients: [] }] };
-  eq('aisle, then client, then the one that takes the rest; never the counter themself',
-    [T.captainForBin('A14', [46], 7).name, T.captainForBin('A2', [84], 7).name, T.captainForBin('A2', [46], 7).name, T.captainForBin('A14', [46], 9).name], ['Jo', 'Kim', 'Lee', 'Lee']);
+  eq('aisles and clients saved by 1.7.0 still route: aisle, then client, then the one that takes the rest; never the counter',
+    [T.captainForRows(at('A14-B01-S11'), 7).name, T.captainForRows(at('A2-B01-S11', [84]), 7).name, T.captainForRows(at('A2-B01-S11'), 7).name, T.captainForRows(at('A14-B01-S11'), 9).name], ['Jo', 'Kim', 'Lee', 'Lee']);
+  const CB = (field, op, value, join, open, close) => ({ id: field + String(value), field, op, value, join: join || 'AND', open: open || 0, close: close || 0 });
+  T.R.state = { captains: [
+    { user_id: 9, name: 'Jo', rules: [CB('aisle', 'between', ['A1', 'A9']), CB('client', 'is none of', [84])] },
+    { user_id: 10, name: 'Kim', rules: [CB('client', 'is any of', [84], 'AND', 1), CB('shelf', 'starts with', ['S1'], 'OR', 0, 1), CB('item', 'is any of', ['MC210'], 'OR')] },
+    { user_id: 11, name: 'Lee', rules: [] }] };
+  eq('recipe conditions: between, is not, starts with, brackets, OR; any item in the bin counts',
+    [T.captainForRows(at('A3-B02-S20'), 7).name, T.captainForRows(at('A3-B02-S20', [84]), 7).name, T.captainForRows(at('A12-B02-S11'), 7).name,
+      T.captainForRows(at('A12-B02-S20', [46, 46], ['X', 'MC210']), 7).name, T.captainForRows(at('A12-B02-S20'), 7).name], ['Jo', 'Kim', 'Kim', 'Kim', 'Lee']);
+  T.R.state = { captains: [{ user_id: 9, name: 'Jo', rules: [CB('aisle', 'is any of', ['A14'], 'AND', 1)] }, { user_id: 11, name: 'Lee', rules: [] }] };
+  eq('brackets that do not match take nothing', T.captainForRows(at('A14-B01-S11'), 7).name, 'Lee');
+  T.R.state = { captains: [{ user_id: 9, name: 'Jo', rules: [CB('aisle', 'is any of', [])] }] };
+  eq('a condition not filled in is left out, as in a recipe: Jo takes everything', T.captainForRows(at('A2-B01-S11'), 7).name, 'Jo');
   T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }] };
-  eq('nobody covers it: no captain', T.captainForBin('A2', [46], 7), null);
+  eq('nobody covers it: no captain', T.captainForRows(at('A2-B01-S11'), 7), null);
   T.R.state = { captain: { user_id: 9, name: 'Jo' } };
-  eq('a captain set before 1.7.0 takes everything', T.captainForBin('A2', [46], 7).name, 'Jo');
+  eq('a captain set before 1.7.0 takes everything', T.captainForRows(at('A2-B01-S11'), 7).name, 'Jo');
   reset({ captains: [{ user_id: 9, name: 'Jo', aisles: ['A9'], clients: [] }, { user_id: 11, name: 'Lee', aisles: [], clients: [] }], countsList: [{ id: 777, location_id: 77884, inventory_id: 2249789, status_id: 2 }] });
   T.R.state = null; gmCalls = []; await T.startProfile(12); await flush(12);
   T.handleScan('435'); T.handleScan('MC210'); T.keypadPress('2'); await T.confirmCount(); T.keypadPress('2'); await T.confirmCount(); await flush();
@@ -756,24 +769,38 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   eq('auto reconcile does only the bins within', fetchCalls.filter(c => c.u.includes('cc-plan-count/reconcile')).map(c => c.body.id), [1, 2]);
   T.S.sheet = null;
 
-  console.log('\ncaptain tab: several captains, aisles and clients');
+  console.log('\ncaptain tab: the recipe editor, for captains');
+  const keepUni = T.R.universe;
+  const UROW = (loc, code, co, coCode, itemCode) => { const p = code.split('-'); return { loc, code, aisle: p[0], bay: p[1], shelf: p[2], co, coCode, itemCode }; };
+  T.R.universe = [UROW(1, 'A14-B01-S11', 46, 'MA-TRL', 'MC210'), UROW(2, 'A15-B01-S11', 84, 'Ecoy', 'QCO'), UROW(3, 'A2-B01-S11', 46, 'MA-TRL', 'MC210')];
+  T.setOptionRows(T.R.universe);
   T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }, { user_id: 11, name: 'Lee', aisles: [], clients: [] }], clients: [], recipes: [] };
-  T.R.companies = [{ id: 46, company_code: 'MA-TRL' }, { id: 84, company_code: 'Ecoy' }]; T.S.tab = 'captain'; gmCalls = []; T.render();
-  ok('a card per captain that takes drops; their chips can be dragged; the one with none takes the rest',
-    /data-drop="9"/.test(body()) && /data-drop="11"/.test(body()) && /draggable="true" data-drag="aisle:A14"/.test(body()) && /Takes every other recount/.test(body()));
-  await T.scopeTo(11, 'aisle:A14'); await flush();
+  T.S.capDirty = false; T.S.capFrom = null; T.S.capId = null; T.S.tab = 'captain'; gmCalls = []; T.render();
+  ok('captains listed like recipe steps, the first open in the condition builder; 1.7.0 aisles read as a condition',
+    /data-sortable="caps"/.test(body()) && /data-act="cap" data-id="9"/.test(body()) && /data-act="pick-field"/.test(body()) && /Aisle is A14/.test(body()) && /Every bin nobody else takes/.test(body()));
+  ok('the card no longer vanishes when nobody takes the rest (1.7.0 bug)', (() => { T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: [], clients: [{ company_id: 84, company_code: 'Ecoy' }] }] }; T.S.capFrom = null; T.render(); return /Nobody takes the rest/.test(body()) && /data-act="cap" data-id="9"/.test(body()) && /Client is Ecoy/.test(body()); })());
+  T.R.state = { captains: [{ user_id: 9, name: 'Jo', aisles: ['A14'], clients: [] }, { user_id: 11, name: 'Lee', aisles: [], clients: [] }], clients: [], recipes: [] };
+  T.S.capFrom = null; T.render();
+  eq('the live split of the stock list: Jo 1 bin, Lee the other 2', [T.capCoverage(T.S.capDraft).bins['9'], T.capCoverage(T.S.capDraft).bins['11']], [1, 2]);
+  eq('the condition editor works on the captain, with the fields a bin has when it is counted', [T.blockOwner() === T.curCaptain(), T.fieldKeys()], [true, ['client', 'item', 'aisle', 'bay', 'shelf']]);
+  const nb = T.newBlock('client'); nb.value = [84]; nb.join = 'OR'; T.blockOwner().blocks.push(nb); T.touch(); T.render();
+  ok('an edit shows Unsaved changes and Save, as for a recipe', T.S.capDirty && /data-act="cap-save"/.test(body()));
+  eq('and moves the split: Jo now has A14 and Ecoy', T.capCoverage(T.S.capDraft).bins['9'], 2);
+  await T.setCaptain({ id: 12, name: 'Mo' }); T.render();
+  ok('a second captain with no conditions takes nothing while Lee takes the rest', /Nothing: Lee takes every other bin/.test(body()));
+  await T.saveCaptainsDraft(); await flush();
   let capPost = gmCalls.filter(c => c.url.includes('/cyclecount/captains')).pop();
-  eq('dropping A14 on Lee moves it from Jo', capPost.body.captains.map(c => [c.name, c.aisles, c.clients.map(x => x.company_code)]), [['Jo', [], []], ['Lee', ['A14'], []]]);
-  await T.scopeTo(9, 'client:84'); await flush();
-  capPost = gmCalls.filter(c => c.url.includes('/cyclecount/captains')).pop();
-  eq('a client keeps its code', capPost.body.captains[0].clients, [{ company_id: 84, company_code: 'Ecoy' }]);
-  await T.setCaptain({ id: 12, name: 'Mo' }); await flush();
-  await T.removeCaptain(9); await flush();
-  eq('add and remove captains', T.R.state.captains.map(c => c.name), ['Lee', 'Mo']);
-  NET.captains = T.R.state.captains; NET.capFail = true; await T.removeCaptain(11); await flush(8);
-  ok('refused by the Malpa server: the list goes back and says so', T.captainsList().length === 2 && /Not saved/.test(T.S.msg.text));
-  NET.captains = undefined;
-  NET.capFail = false; T.S.msg = null;
+  eq('Save sends the conditions, and aisles and clients for handhelds on 1.7.0',
+    capPost.body.captains.map(c => [c.name, c.rules.map(b => b.field + ' ' + b.op + ' ' + b.value.join('/')), c.aisles, c.clients]),
+    [['Jo', ['aisle is any of A14', 'client is any of 84'], ['A14'], [{ company_id: 84, company_code: 'Ecoy' }]], ['Lee', [], [], []], ['Mo', [], [], []]]);
+  ok('saved: nothing unsaved', !T.S.capDirty && !/data-act="cap-save"/.test(body()));
+  T.S.capId = '9'; T.S.capDraft[0].blocks[0].open = 1; T.touch(); T.render();
+  ok('brackets that do not match: a warning, and Save waits', /This captain gets nothing until they match/.test(body()) && /data-act="cap-save" disabled/.test(body()));
+  T.discardCaptains();
+  eq('Discard goes back to what was saved', [T.S.capDirty, T.S.capDraft[0].blocks[0].open], [false, 0]);
+  T.removeCaptain(9); NET.captains = undefined; NET.capFail = true; await T.saveCaptainsDraft(); await flush(8);
+  ok('refused by the Malpa server: the change is kept and it says so', T.S.capDirty && T.S.capDraft.length === 2 && /Not saved/.test(T.S.msg.text));
+  NET.capFail = false; T.S.msg = null; T.discardCaptains(); T.R.universe = keepUni; T.setOptionRows(keepUni || []);
   ok('the sidebar entry has the Malpa nav style', /#mcc-nav\{display:flex!important;align-items:center;gap:10px;padding:10px 12px;color:#f5836a!important/.test(sandbox.document.getElementById('mcc-css').textContent));
   T.R.receiver = false; T.S.tab = 'count'; T.R.state = keepState;
 
