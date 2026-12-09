@@ -11,6 +11,7 @@
     GET  /cyclecount/escalations?warehouse_id=[&status=] -> { ok, rows }   Receiver view
     POST /cyclecount/escalations    {plan_id, job_id, location_id, ...}  any signed-in counter
     POST /cyclecount/escalations/resolve {id, outcome, note?}
+    POST /cyclecount/escalations/start {id, started}       the captain opened (true) or left (false) the recount
     GET  /cyclecount/shortpicks?warehouse_id=          -> { ok, rows }   Receiver: open short-pick counts
     GET  /cyclecount/inventory-company?inventory_id=|item_id=  -> { ok, company_id, company_code }
     POST /cyclecount/audit          append-only ndjson
@@ -338,6 +339,8 @@ CREATE TABLE IF NOT EXISTS escalation (
   resolved_at REAL, resolved_by_user_id INTEGER, resolved_by_name TEXT);
 CREATE INDEX IF NOT EXISTS escalation_open ON escalation (warehouse_id, status, captain_user_id);
 """
+# Columns added after the table first shipped: added in place, so an existing database keeps its rows.
+ADDED_COLUMNS = {"escalation": (("started_at", "REAL"), ("started_by_user_id", "INTEGER"), ("started_by_name", "TEXT"))}
 
 
 def db() -> sqlite3.Connection:
@@ -348,6 +351,11 @@ def db() -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA busy_timeout=10000")
     con.executescript(SCHEMA)
+    for table, cols in ADDED_COLUMNS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
     return con
 
 
@@ -677,6 +685,27 @@ def cc_resolve():
     if not n:
         return jsonify(ok=False, error="That escalation is already closed"), 404
     return jsonify(ok=True, status=status)
+
+
+@cyclecount_bp.post("/cyclecount/escalations/start")
+def cc_escalation_start():
+    """Who is counting a recount now: set when they open it, cleared when they leave it without finishing."""
+    body, err = _json_body()
+    if err:
+        return err
+    me, err = _caller("escalate")
+    if err:
+        return err
+    started = body.get("started", True) is not False
+    con = db()
+    try:
+        n = con.execute("UPDATE escalation SET started_at=?, started_by_user_id=?, started_by_name=? WHERE id=? AND warehouse_id=? AND status='open'",
+                        ((time.time(), me["id"], me["name"]) if started else (None, None, None)) + (int(body.get("id") or 0), int(_warehouse()))).rowcount
+    finally:
+        con.close()
+    if not n:
+        return jsonify(ok=False, error="That recount is no longer open"), 404
+    return jsonify(ok=True)
 
 
 @cyclecount_bp.get("/cyclecount/shortpicks")

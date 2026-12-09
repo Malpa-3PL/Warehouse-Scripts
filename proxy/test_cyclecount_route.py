@@ -116,6 +116,29 @@ def test_escalation_lifecycle(app):
     assert c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "nope"}, headers=H(TOKEN_R)).status_code == 400
 
 
+def test_recount_records_who_is_counting(app, tmp_path):
+    import sqlite3
+    # a database from before the columns existed keeps its rows and gains them
+    old = sqlite3.connect(str(tmp_path / "cc.sqlite"))
+    old.execute("CREATE TABLE escalation (id INTEGER PRIMARY KEY AUTOINCREMENT, warehouse_id INTEGER, plan_id INTEGER, job_id INTEGER, "
+                "job_instruction_id INTEGER, profile_id INTEGER, location_id INTEGER, location_code TEXT, items TEXT, captain_user_id INTEGER, "
+                "captain_name TEXT, status TEXT NOT NULL DEFAULT 'open', outcome TEXT, note TEXT, created_at REAL, by_user_id INTEGER, by_name TEXT, "
+                "resolved_at REAL, resolved_by_user_id INTEGER, resolved_by_name TEXT)")
+    old.execute("INSERT INTO escalation (warehouse_id, plan_id, job_id, location_id, status) VALUES (10, 1, 2, 3, 'open')")
+    old.commit(); old.close()
+    c = app.test_client()
+    rows = c.get("/cyclecount/escalations", headers=H(TOKEN_R)).get_json()["rows"]
+    assert len(rows) == 1 and rows[0]["started_by_name"] is None
+    eid = rows[0]["id"]
+    assert c.post("/cyclecount/escalations/start", json={"id": eid, "started": True}, headers=H(TOKEN_P)).get_json()["ok"]
+    r = c.get("/cyclecount/escalations", headers=H(TOKEN_R)).get_json()["rows"][0]
+    assert r["started_by_name"] == "Alex" and r["started_by_user_id"] == 8 and r["started_at"]
+    c.post("/cyclecount/escalations/start", json={"id": eid, "started": False}, headers=H(TOKEN_P))
+    assert c.get("/cyclecount/escalations", headers=H(TOKEN_R)).get_json()["rows"][0]["started_by_name"] is None
+    c.post("/cyclecount/escalations/resolve", json={"id": eid, "outcome": "matched"}, headers=H(TOKEN_P))
+    assert c.post("/cyclecount/escalations/start", json={"id": eid}, headers=H(TOKEN_P)).status_code == 404
+
+
 def test_universe_unconfigured_then_receiver_only(app, monkeypatch):
     c = app.test_client()
     assert "METABASE" in c.get("/cyclecount/universe", headers=H(TOKEN_R)).get_json()["not_configured"]
