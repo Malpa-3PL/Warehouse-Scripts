@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Suspense
 // @namespace    https://malpa.canary7.com
-// @version      0.4.1
+// @version      0.4.2
 // @description  Suspended stock on the TC51 - who short-picked it, how long ago, the orders it blocks, and the fix (pool, book out, ticket, clear, movements, training) from one menu
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -93,7 +93,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '0.4.1';
+  const VERSION = '0.4.2';
   const TAG = '[Malpa Suspense]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const APP = 'https://malpa.canary7.com';
@@ -744,6 +744,7 @@ body.sidebar-minimized #msp-nav-badge{position:absolute;top:2px;left:22px;min-wi
   }
   function injectNav() {
     attachNavClick();
+    injectCSS(); // idempotent; the MutationObserver path can add the nav after tryInject has given up
     if (document.getElementById('msp-nav')) return;
     const ul = document.querySelector('div.sidebar nav ul.nav');
     if (!ul) return;

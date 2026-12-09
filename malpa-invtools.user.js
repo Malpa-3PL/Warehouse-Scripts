@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Inventory Tools
 // @namespace    https://malpa.canary7.com
-// @version      1.1.1
+// @version      1.1.2
 // @description  Inventory supervisor tools inside Canary7 - book returns onto a container, un-receive a container, run or remove soft allocation, close Canary7's short-pick cycle counts, today's replen waves. Replaces the Retool "Inventory Tool Dashboard".
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -112,7 +112,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.2';
   const TAG = '[Malpa Inventory Tools]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const OUTBOUND = 'https://malpa.canary7.com/outbound/api/wms/v1/';
@@ -535,6 +535,7 @@
   }
   function injectNav() {
     attachNavClick();
+    injectCSS(); // idempotent; the MutationObserver path can add the nav after tryInject has given up
     if (document.getElementById('mit-nav')) return;
     const ul = document.querySelector('div.sidebar nav ul.nav');
     if (!ul) return;
