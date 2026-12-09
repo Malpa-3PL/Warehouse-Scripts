@@ -65,7 +65,7 @@ def test_captain_is_receiver_only_and_logged(app):
     c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_R))
     con = cr.db()
     assert [tuple(row) for row in con.execute("SELECT user_id, scope FROM captain_log ORDER BY id")] == [
-        (8, '{"aisles": [], "clients": []}'), (9, '{"aisles": [], "clients": []}'), (8, "removed")]
+        (8, '{"aisles": [], "clients": [], "rules": []}'), (9, '{"aisles": [], "clients": [], "rules": []}'), (8, "removed")]
     assert con.execute("SELECT COUNT(*) FROM captain").fetchone()[0] == 1   # one per warehouse
     con.close()
 
@@ -97,12 +97,23 @@ def test_several_captains_with_aisles_and_clients(app):
     assert c.get("/cyclecount/state", headers=H(TOKEN_P)).get_json()["captain"] is None
 
 
+def test_captain_rules_are_kept_cleaned(app):
+    c = app.test_client()
+    good = {"id": "b1", "field": "aisle", "op": "is any of", "value": ["A14", 7], "join": "AND", "open": 1, "close": 9}
+    junk = [{"field": "qty", "op": ">", "value": 5}, {"field": "aisle", "op": "drop table"}, "x"]
+    st = c.post("/cyclecount/captains", json={"captains": [{"user_id": 9, "name": "Jo", "rules": [good] + junk}]}, headers=H(TOKEN_R)).get_json()
+    assert st["captains"][0]["rules"] == [dict(good, close=5)]
+    assert st["captain"]["user_id"] == 9                       # has rules, so not a catch-all: the first
+    st = c.post("/cyclecount/captain", json={"user_id": 9, "name": "Jo"}, headers=H(TOKEN_R)).get_json()
+    assert st["captains"][0]["rules"][0]["value"] == ["A14", 7]   # the old route keeps them
+
+
 def test_captain_set_before_several_reads_as_one(app):
     con = cr.db()
     con.execute("INSERT INTO captain (warehouse_id, user_id, name, since, by_user_id, by_name) VALUES (10, 182, 'Zaynne', 1, 182, 'Zaynne')")
     con.close()
     st = app.test_client().get("/cyclecount/state", headers=H(TOKEN_P)).get_json()
-    assert st["captains"] == [{"user_id": 182, "name": "Zaynne", "since": 1, "by_name": "Zaynne", "aisles": [], "clients": []}]
+    assert st["captains"] == [{"user_id": 182, "name": "Zaynne", "since": 1, "by_name": "Zaynne", "aisles": [], "clients": [], "rules": []}]
 
 
 def test_client_fully_counted_round_trip(app):
