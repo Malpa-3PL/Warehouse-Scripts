@@ -269,7 +269,7 @@ All console output is prefixed `[MalpaPick]`.
 
 ## Testing a change before pushing
 
-**Offline suite first:** `node malpa-pick.test.js` must print `ALL n CHECKS PASSED` (114 at 4.18.2). Section 4 reproduces the SIBP/MIBP re-scan incident: six tote scans during a slow group-perform must produce exactly one POST.
+**Syntax first:** `node --check malpa-pick.user.js`. Then watch for the SIBP/MIBP re-scan incident in the manual pass: six tote scans during a slow group-perform must produce exactly one POST.
 
 Then a manual pass on a TC51 or desktop Firefox against staging:
 

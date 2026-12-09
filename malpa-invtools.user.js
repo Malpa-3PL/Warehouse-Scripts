@@ -200,7 +200,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 2. PURE LOGIC  (no DOM, no network - exercised by malpa-invtools.test.js)
+  // 2. PURE LOGIC  (no DOM, no network)
   // ---------------------------------------------------------------------------
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
   function fmt(n) { return Number(n || 0).toLocaleString('en-AU'); }

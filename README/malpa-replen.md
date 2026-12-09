@@ -199,16 +199,10 @@ it testable offline. Keep it that way.
 
 ## Editing, testing, shipping
 
-**Test offline before it goes near the floor.** There's a harness (`malpa-replen.test.js`) that
-stubs the DOM, loads the real script, and exercises the decision logic through the
-`window.__malpaReplen` debug handle:
-
-```bash
-node malpa-replen.test.js
-```
-
-Every bug that reached the warehouse floor was one an assertion would have caught. If you change
-`overMoveReason()`, add a case.
+**Check it before it goes near the floor.** There are no test files in the repo. Run
+`node --check malpa-replen.user.js` for syntax, then exercise the decision logic on a handheld
+through the `window.__malpaReplen` debug handle. If you change `overMoveReason()`, try each case by
+hand.
 
 **Debugging on a handheld.** There is no devtools on a TC51 in practice, so the script is
 deliberately loud. Every log line is prefixed `[Malpa Replen]`. `window.__malpaReplen` exposes
@@ -217,7 +211,7 @@ live state (`R`), the job cache, and the matching functions.
 The commit URL is logged in full on every execute. That's intentional: it's how the four
 still-unknown optional parameters on `execute-replenishment-job` will eventually be identified.
 
-**Shipping.** Bump the version, run the harness, push to `main`. The handhelds auto-update from
+**Shipping.** Bump the version, check it, merge to `main`. The handhelds auto-update from
 the raw GitHub URL, which means the repo must stay **public** and the filename must match
 `@updateURL` exactly. A mismatch there once broke auto-update silently for weeks.
 

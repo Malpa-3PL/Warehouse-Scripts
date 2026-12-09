@@ -183,7 +183,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 2. PURE LOGIC  (no DOM, no network - exercised by malpa-replen-menu.test.js)
+  // 2. PURE LOGIC  (no DOM, no network)
   // ---------------------------------------------------------------------------
   function verifFlags(profile) {
     const ids = ((profile && profile.replenishmentProfileVerifications) || []).map(v => Number(v.verification_id));

@@ -87,8 +87,8 @@ These were in the export, but no button on its screen used them:
 - the replen delete query
 - the two "vagrants" warnings, whose queries did not exist
 
-## Tests
+## Checking a change
 
-```
-node malpa-invtools.test.js
-```
+There are no test files in the repo. Run `node --check malpa-invtools.user.js` for syntax, then try
+the change in Canary7 with the console open. Writes go on MA-TRL (company 46) only.
+`window.__malpaInvTools` exposes the state, the pure functions and the flows.

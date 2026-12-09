@@ -236,12 +236,9 @@ await __malpaTransfer.resolveLocation('A10-B02-S01')
 __malpaTransfer.open() / .close()
 ```
 
-There is also an **offline test harness** (`test-malpa-transfer.js`) that runs the real script under
-Node with a fake DOM and a stubbed API — no browser, no Canary7. Run `node test-malpa-transfer.js`.
-It covers the five rules above, the wildcard picker, the keypad, the tab behaviour and a full
-transfer end to end. **Get it green before shipping**; if you add behaviour, add an assertion.
-
-`node --check malpa-transfer.user.js` catches syntax errors, but is not a substitute.
+There are no test files in the repo. `node --check malpa-transfer.user.js` catches syntax errors;
+after that, try the five rules above, the wildcard picker, the keypad, the tab behaviour and one
+full transfer on the live screen before shipping.
 
 ---
 
@@ -256,7 +253,7 @@ Before you push:
 1. **Bump `@version`** (line 4). Tampermonkey ignores a push whose version didn't change — this is
    the classic "I pushed it but the devices still have the old one".
 2. **Keep `const VERSION` (line 100) in step with it.**
-3. Run the harness.
+3. Run `node --check` and try the change on one device.
 4. Prefer shipping when pickers are off the floor.
 
 To force an update on one device: Tampermonkey dashboard → the script → **Check for updates**.

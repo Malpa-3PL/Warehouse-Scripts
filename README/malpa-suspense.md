@@ -259,18 +259,10 @@ Canary7 calls use the operator's own token, so Canary7's role permissions apply 
 role needs `clear-suspense`, `multi-adjust` and `send-to-pool`. The proxy's floor denylist does not
 apply here, because these calls go to Canary7 directly, as the handheld scripts' calls always have.
 
-## Tests
+## Checking a change
 
-```bash
-node malpa-suspense.test.js
-```
-
-```bash
-cd proxy && python -m pytest -q test_suspense_route.py
-```
-
-The first gives 168 checks on the real script source, in a stubbed DOM. The second gives 26
-checks on the proxy route with Metabase, Zendesk, Slack and Canary7 stubbed.
+There are no test files in the repo. Run `node --check malpa-suspense.user.js` for syntax, and
+`/suspense/health` on the proxy after a proxy change. Then try it on MA-TRL (company 46).
 
 Debug handle on the device: `window.__malpaSuspense` (state, pure functions, and `CONFIG` with the
 VERIFY constants).

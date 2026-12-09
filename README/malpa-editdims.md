@@ -55,13 +55,6 @@ write path. The header comment at the top is long on purpose: it records what wa
 the live system, how, and when, plus an **ASSUMED / NOT CONFIRMED** block. Read that block before
 you change behaviour.
 
-**`malpa-editdims.test.js`** — an offline harness with a hand-rolled DOM and fetch stub. No npm, no
-install:
-
-```
-node malpa-editdims.test.js     # 715 assertions, must print GREEN
-```
-
 Inside the script, the sections you'll actually visit are `findAnchor()` / `findContainerTable()`
 (where the button goes), `installIntercept()` (where the data comes from), `watch()` (route changes
 and cleanup), and `submit()` (the write and its verification).
@@ -138,14 +131,10 @@ and it's reported as one.
 2. **Edit the script.** Keep the `edim` prefix on every id and class, and keep using `createElement`
    + `textContent` — never `innerHTML`, because container numbers are API-supplied data.
 3. **Bump the version in two places:** the `@version` metadata line and the internal `VERSION`
-   constant. If they drift, the handhelds won't auto-update — and the tests fail on purpose if they
-   do.
-4. **Run `node malpa-editdims.test.js`.** It must be green before anything else.
-5. **Prove your new test actually bites.** Copy the script to a scratch file, break the exact thing
-   your test is meant to catch, and confirm the suite goes red. A test that passes against broken
-   code is worse than no test — this suite has caught two tautological assertions already.
-6. **Ship it** with the `release-userscript` skill, which bumps, tests, pushes and verifies the raw
-   URL serves the new version.
+   constant. If they drift, the handhelds won't auto-update.
+4. **Check it.** `node --check malpa-editdims.user.js` for syntax, then try the change on the live
+   screen with the console open before it ships.
+5. **Ship it** through a pull request into `main`, then confirm the raw URL serves the new version.
 
 ### When something's wrong on the live screen
 

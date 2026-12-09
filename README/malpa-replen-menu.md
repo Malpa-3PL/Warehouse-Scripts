@@ -94,16 +94,12 @@ re-probing.**
 
 ## Testing and shipping
 
-```bash
-node malpa-replen-menu.test.js
-```
-
-It must print `ALL n CHECKS PASSED` (223 at 1.7.2). The harness runs the real script in a stubbed DOM with
-payloads shaped like the live ones. It covers the units maths, the execute parameters, short moves
-raising a cycle count, refusals not being retried, retry checking Canary7 first, skip and
-reassign, the 1150 empty list, profiles with no verifications, the light / dark toggle, and the tab
-framework (Canary7's panes hidden and restored with dataset bookkeeping, the grace window, close
-handing the screen back to the tab that was active).
+There are no test files in the repo. Run `node --check malpa-replen-menu.user.js` for syntax, then
+try the change on a handheld with the console open. The things most worth re-checking by hand: the
+units maths, the execute parameters, a short move raising a cycle count, refusals not being retried,
+retry checking Canary7 first, skip and reassign, the 1150 empty list, profiles with no
+verifications, the light / dark toggle, and the tab framework (Canary7's panes hidden and restored,
+close handing the screen back to the tab that was active).
 
 Ship with the `release-userscript` skill. Bump `@version` **and** the `VERSION` constant together,
 or Tampermonkey will not update the handhelds.
