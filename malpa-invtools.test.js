@@ -310,6 +310,24 @@ const callsTo = (route) => calls.filter(c => c.route === route);
   eq('6:00 wave, Default before Lou Lou', w.wave1.map(p => [p.id, p.time]), [[2, '06:01'], [1, '06:00']]);
   eq('12:00 wave', w.wave2.map(p => p.id), [3]);
 
+  console.log('\nreplen jobs + replenishers');
+  const users = { 240: 'Ana', 291: 'Ben' };
+  const ji = (status, by, at, extra) => Object.assign({ status_id: status, updated_by: by, updated_at: at, quantity: 6, item: { item_code: 'NFSOG375' }, toLocation: { location_code: 'TCC-B03-S102' } }, extra || {});
+  const jDone = T.replenJob({ id: 1, status_id: 3, quantity: 6, job: { user_id: null, user: null, jobInstructions: [ji(3, 240, today + 8 * 3600)] }, fromLocation: { location_code: 'TCS' } }, users);
+  eq('done job: done by from the instruction', [jDone.done, jDone.doneBy, jDone.item, jDone.from, jDone.to, jDone.status], [true, 'Ana', 'NFSOG375', 'TCS', 'TCC-B03-S102', 'Done']);
+  const jOpen = T.replenJob({ id: 2, status_id: 1, quantity: 6, job: { user_id: 291, user: { name: 'Ben' }, jobInstructions: [ji(1, 360, today + 6 * 3600)] } }, users);
+  eq('open job: assigned, and the plan runner is NOT "done by"', [jOpen.done, jOpen.assigned, jOpen.doneBy], [false, 'Ben', '']);
+  const jNone = T.replenJob({ id: 3, status_id: 4, job: null }, users);
+  eq('status 4: no job', [jNone.status, jNone.done, jNone.assigned], ['No job', false, '']);
+  const mk = (by, h) => T.replenJob({ id: by * 100 + h * 10, status_id: 3, job: { jobInstructions: [ji(3, by, today + h * 3600)] } }, users);
+  const ru = T.replenUsers([mk(240, 8), mk(240, 8.5), mk(240, 9), mk(291, 9.25), jOpen, jNone,
+    T.replenJob({ id: 9, status_id: 3, job: { jobInstructions: [ji(3, 291, today - 3600)] } }, users)], today + 13 * 3600);
+  eq('replenishers: most moves first, yesterday ignored', ru.map(u => [u.name, u.done]), [['Ana', 3], ['Ben', 1]]);
+  eq('rate = moves / first-to-last hours', ru[0].rate, 3);
+  eq('one move: no rate', ru[1].rate, null);
+  eq('last replen is the latest move', ru[0].lastJob.doneAt, today + 9 * 3600);
+  eq('short burst floors at 15 minutes', T.replenUsers([mk(240, 8), mk(240, 8 + 1 / 60)], today + 13 * 3600)[0].rate, 8);
+
   console.log('\ncheck out');
   reset();
   T.S.plate = '';
@@ -419,6 +437,27 @@ const callsTo = (route) => calls.filter(c => c.route === route);
   mCc.resolve(true);
   await pCc;
   eq('closes only the short-pick plans', callsTo('cycle-count/cc-plan/close').map(c => c.params.id), ['1', '3']);
+
+  console.log('\nreplen load');
+  const nowSec = Math.floor(Date.now() / 1000);
+  reset({
+    'inventory/replenishment-plan-header': () => [200, [
+      { id: 50, created_at: nowSec - 60, replenishment_template: { name: 'Default Replenishment Template' }, replenishmentDetailsCount: 2, replenishment_status: { description: 'Closed' } },
+      { id: 49, created_at: nowSec - 3 * 86400, replenishment_template: { name: 'Ecoy Replen' } }
+    ]],
+    'configuration/user': () => [200, [{ id: 240, name: 'Ana' }]],
+    'inventory/replenishment-detail': (q) => [200, [
+      { id: 1, replenishment_plan_id: Number(q.replenishment_plan_id), status_id: 3, quantity: 6, job: { jobInstructions: [{ status_id: 3, updated_by: 240, updated_at: nowSec - 30 }] } },
+      { id: 2, replenishment_plan_id: 9999, status_id: 3, job: { jobInstructions: [{ status_id: 3, updated_by: 240, updated_at: nowSec - 20 }] } }
+    ], 1]
+  });
+  T.S.planJobs = {};
+  await T.loadWaves();
+  const hdr = callsTo('inventory/replenishment-plan-header')[0];
+  ok('plans read without close=1 (that hides finished plans)', hdr && hdr.params.close === undefined);
+  eq('jobs read only for today\'s plans, by replenishment_plan_id', callsTo('inventory/replenishment-detail').map(c => c.params.replenishment_plan_id), ['50']);
+  eq('rows from another plan are dropped', (T.S.planJobs[50] || []).map(j => [j.id, j.doneBy]), [[1, 'Ana']]);
+  ok('no writes', calls.every(c => c.method === 'GET'));
 
   console.log('\nwarehouse guard');
   reset();
