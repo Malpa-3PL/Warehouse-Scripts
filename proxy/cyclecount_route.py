@@ -7,6 +7,7 @@
     POST /cyclecount/recipes/save   {id?, name, steps, version}  Receiver only. 409 when stale.
     POST /cyclecount/recipes/delete {id, version}         Receiver only.
     POST /cyclecount/runs           {recipe_id?, plans:[...], locations, by_profile}   Receiver only.
+    GET  /cyclecount/runs?days=30   -> { ok, rows }   the runs (and the plans they made) in the last days
     GET  /cyclecount/queue?user_id=&warehouse_id=        -> { ok, rows }   open escalations for a user
     GET  /cyclecount/escalations?warehouse_id=[&status=] -> { ok, rows }   Receiver view
     POST /cyclecount/escalations    {plan_id, job_id, location_id, ...}  any signed-in counter
@@ -580,6 +581,31 @@ def cc_runs():
     finally:
         con.close()
     return jsonify(ok=True, id=rid)
+
+
+@cyclecount_bp.get("/cyclecount/runs")
+def cc_runs_list():
+    """The plans recipe runs made: how the Plans tab finds them among Canary7's own short-pick plans."""
+    me = who_is(_bearer(), _warehouse())
+    if not me:
+        return jsonify(ok=False, error="Canary7 session not recognised - sign in to Canary7 again"), 401
+    try:
+        days = min(max(float(request.args.get("days") or 30), 1), 365)
+    except ValueError:
+        days = 30
+    con = db()
+    try:
+        rows = _rows(con.execute("SELECT id, recipe_id, recipe_version, plans, locations, at, by_user_id, by_name FROM run "
+                                 "WHERE warehouse_id=? AND at>=? ORDER BY at DESC LIMIT 500",
+                                 (int(_warehouse()), time.time() - days * 86400)))
+    finally:
+        con.close()
+    for r in rows:
+        try:
+            r["plans"] = json.loads(r["plans"] or "[]")
+        except ValueError:
+            r["plans"] = []
+    return jsonify(ok=True, rows=rows)
 
 
 def _escalation_rows(cur) -> list:

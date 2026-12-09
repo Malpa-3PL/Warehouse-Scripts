@@ -399,9 +399,10 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
     if (u.includes('cc-plan-count/delete-count')) { const id = Number(/cc_plan_count_id=(\d+)/.exec(u)[1]); NET.countsList = NET.countsList.filter(c => c.id !== id); return reply(200, { status: 200 }); }
     if (u.includes('r=cycle-count/cc-plan-count&')) return reply(200, NET.countsList);
     if (u.includes('r=cycle-count/cc-plan&')) return reply(200, NET.plansList || []);
-    if (u.includes('r=cycle-count/cc-plan-location&')) return reply(200, NET.planLocs || []);
+    if (u.includes('r=cycle-count/cc-plan-location&')) { const pid = (/plan_id=(\d+)/.exec(u) || [])[1]; return reply(200, (NET.planLocs || []).filter(r => !r.plan_id || String(r.plan_id) === pid)); }
     if (u.includes('job/job-instruction/view')) return reply(200, { id: 3655375, job_id: 2217091, status_id: 1 });
     if (u.includes('job/job/view')) return reply(200, { id: 2217091, job_type_id: 93 });
+    if (u.includes('cc-plan/view') && NET.planViews) { const id = (/[?&]id=(\d+)/.exec(u) || [])[1]; return NET.planViews[id] ? reply(200, NET.planViews[id]) : reply(404, { message: 'no plan' }); }
     if (u.includes('cc-plan/view')) return NET.planView ? reply(200, NET.planView) : reply(404, { message: 'no plan' });
     if (u.includes('cc-plan/confirm-plan')) return reply(200, { id: 1, leading_status_id: 4 });
     if (u.includes('configuration/adjustment-type')) return reply(200, [{ id: 8, name: 'Adjustment', adjustment_class: 1, status: 1 }]);
@@ -420,6 +421,7 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
     if (o.url.includes('/cyclecount/queue')) return send(200, { ok: true, rows: NET.queue || [] });
     if (o.url.includes('/cyclecount/escalations/resolve')) return send(200, { ok: true, status: 'closed' });
     if (o.url.includes('/cyclecount/escalations/start')) return send(200, { ok: true });
+    if (o.url.includes('/cyclecount/runs') && o.method === 'GET') return NET.runs ? send(200, { ok: true, rows: NET.runs }) : send(404, { ok: false });
     if (o.url.includes('/cyclecount/escalations') && o.method === 'GET') return send(200, { ok: true, rows: NET.escs || [] });
     if (o.url.includes('/cyclecount/escalations')) return send(200, { ok: true, id: 55 });
     if (o.url.includes('/cyclecount/inventory-company')) return NET.coFail ? undefined : send(200, { ok: true, company_id: 46, company_code: 'MA-TRL' });
@@ -644,27 +646,45 @@ const JI = { id: 3651406, job_id: 2213643, from_location_id: 77884, status_id: 2
   ok('part units refused for a whole-unit UOM', /whole Each/.test(T.S.sheet.error));
   T.S.sheet = null; T.R.receiver = false; T.S.tab = 'count';
 
-  console.log('\nwho is counting now');
-  const PL = (loc, code, status, user) => ({ id: loc, plan_id: 3700, location_id: loc, location: { location_code: code },
-    jobInstruction: { id: loc * 10, status_id: status, job: { id: loc * 100, user_id: user && user.id, user } } });
-  eq('assigned and unfinished is being counted; finished or unassigned is not',
-    [T.counterOf(PL(1, 'A1', 2, { id: 7, name: 'Sam' })), T.counterOf(PL(2, 'A2', 3, { id: 7, name: 'Sam' })), T.counterOf(PL(3, 'A3', 1, null)), T.counterOf({ id: 4 })],
-    [{ id: 7, name: 'Sam' }, null, null, null]);
-  reset({ plansList: [{ id: 3700, plan_no: 'CC3700', name: 'user_initiated_x', leading_status_id: 2, countedLocation: 1, totalCcLocation: 5 },
-                      { id: 3701, plan_no: 'CC3701', name: 'user_initiated_y', leading_status_id: 3, countedLocation: 2, totalCcLocation: 2 }],
-    planLocs: [PL(11, 'A14-B11-S101', 2, { id: 7, name: 'Sam' }), PL(12, 'A14-B11-S102', 2, { id: 7, name: 'Sam' }), PL(13, 'A2-B01-S01', 1, { id: 8, name: 'Alex' }),
-               PL(14, 'A3-B01-S01', 2, { id: 9, name: 'Jo' }), PL(15, 'A4-B01-S01', 3, { id: 8, name: 'Alex' })],
-    escs: [{ id: 70, status: 'open', plan_id: 3700, location_id: 14, location_code: 'A3-B01-S01', captain_user_id: 9, captain_name: 'Jo', items: [], created_at: 1,
+  console.log('\nopen plans by profile, and who is counting');
+  // job 501: Ground Level (93), Sam has it, on A14-B11-S102; job 502: Forklift (95), nobody; job 503: Ground Level, Alex
+  const PL = (plan, loc, code, job, type, seq, status, user) => ({ id: loc, plan_id: plan, location_id: loc, location: { location_code: code, work_zone_id: 116 },
+    jobInstruction: { id: loc * 10, sequence: seq, status_id: status, job: { id: job, job_type_id: type, user_id: user && user.id, user } } });
+  const SAM = { id: 7, name: 'Sam' }, ALEX = { id: 8, name: 'Alex' }, JO = { id: 9, name: 'Jo' };
+  eq('assigned and unfinished is being counted; counted or unassigned is not',
+    [T.counterOf(PL(1, 1, 'A1', 1, 93, 1, 2, SAM)), T.counterOf(PL(1, 2, 'A2', 1, 93, 1, 3, SAM)), T.counterOf(PL(1, 3, 'A3', 1, 93, 1, 1, null)), T.counterOf({ id: 4 })],
+    [SAM, null, null, null]);
+  reset({
+    plansList: [
+      { id: 3700, plan_no: 'CC3700', name: 'user_initiated_1796775160', leading_status_id: 2, created_at: 1796775161 },
+      { id: 3699, plan_no: 'CC3699', name: 'user_initiated_job_1796768145', leading_status_id: 1 },   // a short-pick plan
+      { id: 3698, plan_no: 'CC3698', name: 'user_initiated_1796000000', leading_status_id: 4 }],      // closed
+    runs: [{ id: 1, plans: [{ plan_id: 3700 }, { plan_id: 3600 }, { plan_id: 3500 }] }],
+    planViews: { 3600: { id: 3600, plan_no: 'CC3600', name: 'user_initiated_1795000000', leading_status_id: 3, created_at: 1795000000 },
+                 3500: { id: 3500, plan_no: 'CC3500', name: 'user_initiated_1794000000', leading_status_id: 4 } },
+    planLocs: [
+      PL(3700, 11, 'A14-B11-S101', 501, 93, 1, 3, SAM), PL(3700, 12, 'A14-B11-S102', 501, 93, 2, 2, SAM), PL(3700, 13, 'A14-B11-S103', 501, 93, 3, 1, SAM),
+      PL(3700, 14, 'A15-B21-S22', 502, 95, 1, 1, null), PL(3700, 15, 'A15-B26-S41', 502, 95, 2, 1, null),
+      PL(3700, 16, 'A3-B01-S01', 503, 93, 1, 2, JO),                        // the captain's recount: not "counting now"
+      PL(3600, 21, 'A2-B01-S01', 601, 93, 1, 3, null), PL(3600, 22, 'A2-B01-S02', 601, 93, 2, 3, null)],
+    escs: [{ id: 70, status: 'open', plan_id: 3700, location_id: 16, location_code: 'A3-B01-S01', captain_user_id: 9, captain_name: 'Jo', items: [], created_at: 1,
              started_by_name: 'Jo', started_at: 1796775700 },
-           { id: 71, status: 'open', plan_id: 3700, location_id: 16, location_code: 'A5-B01-S01', captain_user_id: 9, captain_name: 'Jo', items: [], created_at: 2 }] });
-  T.R.receiver = true; T.S.tab = 'plans';
-  await T.loadPlans(); await flush(12);
-  const planRow = (code) => (body().split('<tr>').find(r => r.includes(code)) || '');
-  ok('open plan lists each person counting, with their bins', /Sam<\/b>[^]*A14-B11-S101, A14-B11-S102/.test(planRow('CC3700')) && /Alex<\/b>[^]*A2-B01-S01/.test(planRow('CC3700')));
-  ok('a finished bin and the captain\'s recount are not listed there', !/A4-B01-S01|A3-B01-S01/.test(planRow('CC3700')));
-  ok('a plan waiting to be confirmed is not read', !fetchCalls.some(c => c.u.includes('cc-plan-location') && c.u.includes('plan_id=3701')));
-  ok('the captain\'s recount says who is counting it, and since when', /Counting: Jo<\/span><span class="mcc-sub">since \d+:\d\d [ap]m/.test(planRow('A3-B01-S01')));
-  ok('a recount not started yet still says Recount pending', /Recount pending/.test(planRow('A5-B01-S01')));
+           { id: 71, status: 'open', plan_id: 3700, location_id: 17, location_code: 'A5-B01-S01', captain_user_id: 9, captain_name: 'Jo', items: [], created_at: 2 }] });
+  T.R.receiver = true; T.S.tab = 'plans'; T.S.planOpen = new Set();
+  await T.loadPlans(); await flush(16);
+  eq('our open plans only: the run record finds older ones; short-pick and closed plans are left out', T.S.plans.map(p => p.plan_no), ['CC3700', 'CC3600']);
+  const heads = () => [...body().matchAll(/data-act="plan-prof" data-id="(-?\d+)"[^>]*>([^]*?)<\/button>/g)].map(m => [Number(m[1]), m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()]);
+  eq('one accordion per profile, in the Count tab\'s order, closed, with plans, bins and who is counting',
+    heads(), [[10, '▸ Ground Level 2 plans · 3 of 6 bins counted Sam'], [12, '▸ Forklift 1 plan · 0 of 2 bins counted']]);
+  ok('closed: no plan rows yet', !/CC3700/.test(body()));
+  T.S.planOpen.add(10); T.render();
+  const prow = (code) => (body().split('<tr>').find(r => r.includes(code)) || '');
+  ok('opened: CC3700 counts only its Ground Level bins (1 of 4)', /1 \/ 4/.test(prow('CC3700')));
+  ok('Sam is on the bin he started, with what is left of his job', /Sam<\/b> <span class="mcc-mono mcc-sub">A14-B11-S102 · 2 left/.test(prow('CC3700')));
+  ok('the captain\'s recount is not "counting now" there', !/Jo<\/b>/.test(prow('CC3700')));
+  ok('a counted plan offers Confirm', /2 \/ 2/.test(prow('CC3600')) && /data-act="confirm-plan" data-id="3600"/.test(prow('CC3600')));
+  ok('the captain\'s recount says who is counting it, and since when', /Counting: Jo<\/span><span class="mcc-sub">since \d+:\d\d [ap]m/.test(prow('A3-B01-S01')));
+  ok('a recount not started yet still says Recount pending', /Recount pending/.test(prow('A5-B01-S01')));
   T.R.receiver = false; T.S.tab = 'count';
 
   console.log('\nsend a bin back to the captain (confirmed on CC3664)');

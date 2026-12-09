@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.5.0
+// @version      1.6.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -126,9 +126,17 @@
  *              job/job-instruction/view&id= -> {job_id}; job/job/view&id= -> {job_type_id};
  *              assign-job&job_id=&user_id= -> {code:200}, job.user_id then reads the captain.
  *  COUNTING    cc-plan-location&plan_id=&expand=jobInstruction,jobInstruction.job,jobInstruction.job.user
- *              gives each bin's job and the user it is assigned to (read 9 Dec 2026). A plan bin is
- *              assigned when someone opens it (get-next-job-instruction) and unassigned when they
- *              leave it, so an assigned, unfinished instruction (status 1 or 2) is a bin being counted.
+ *              gives each bin's job and the user it is assigned to (read 9 Dec 2026). Canary7 assigns
+ *              the whole JOB (one per profile per plan, many bins) when someone opens it with
+ *              get-next-job-instruction, and the script unassigns it when they leave, so an assigned
+ *              job with unfinished instructions (status 1 or 2; 3 = counted) is one being counted.
+ *              The bin they are on is the job's status-2 instruction, else its lowest sequence left.
+ *  PROFILES    A plan has no profile: each bin's job type (and the bin's work zone) picks it, so one
+ *              plan can sit under Ground Level and Forklift at once (CC4136, 9 Dec 2026).
+ *  OUR PLANS   Plans made here are named user_initiated_<time>; Canary7's own short-pick plans are
+ *              user_initiated_job_<time> (job type 70) and are ~95 of the newest 100. cc-plan
+ *              ignores name and leading_status_id filters, so the plan ids come from the Malpa
+ *              server's record of recipe runs (/cyclecount/runs) and are read with cc-plan/view.
  *              A captain recount is assigned the moment it is sent, so for those the Malpa server
  *              records when the captain opens and leaves it (/cyclecount/escalations/start).
  *
@@ -146,7 +154,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -594,7 +602,7 @@
     // receivers
     recipes: [], recipeId: null, draft: null, dirty: false, stepId: null, pvOpen: new Set(),
     runResult: null, running: null,
-    plans: null, planCounts: {}, counting: {}, escalations: null, ready: null, withCaptain: null,
+    plans: null, planCounts: {}, planBins: null, planOpen: new Set(), escalations: null, ready: null, withCaptain: null,
     userQ: '', clientQ: ''
   };
   const R = {
@@ -727,6 +735,8 @@
 .mcc-rcform{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0}
 .mcc-rcform .wide{grid-column:1 / -1}
 .mcc-ro{display:flex;align-items:center;background:var(--bg-hover)}
+.mcc-acc.inpanel{margin:10px 12px 12px}
+.mcc-acc-head .mcc-counting{font-size:12px;color:var(--text-muted)}
 .mcc-counting{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .mcc-counting .mcc-sub{display:inline;margin:0}
 .mcc-dot{width:7px;height:7px;border-radius:50%;background:var(--ok-fg,#3fb950);flex:none}
@@ -1960,20 +1970,34 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   const COUNT_EXPAND = 'location,item,company,itemUnitOfMeasure.unitOfMeasure,inventory,countedUser,plan';
   /** Plans made here, every count waiting to be reconciled on them (by bin), and the recounts with the captain. */
   async function loadPlans() {
-    S.plans = null; S.ready = null; S.counting = {}; render();
-    const [plans, pend, escR] = await Promise.all([
+    S.plans = null; S.ready = null; S.planBins = null; render();
+    const [plans, pend, escR, runR] = await Promise.all([
       apiGet('cycle-count/cc-plan', { 'per-page': 100, sort: '-id', expand: 'totalCcLocation,countedLocation' }).catch(e => { say('err', 'Could not read the plans: ' + e.message); return []; }),
       apiGet('cycle-count/cc-plan-count', { status_id: 2, 'per-page': 200, sort: '-id', expand: COUNT_EXPAND }).catch(e => { say('err', 'Could not read the counts waiting: ' + e.message); return []; }),
-      proxyGet('/cyclecount/escalations?status=all')
+      proxyGet('/cyclecount/escalations?status=all'),
+      proxyGet('/cyclecount/runs?days=' + PLAN_DAYS)
     ]);
-    S.plans = (Array.isArray(plans) ? plans : []).filter(p => /^user_initiated_/.test(p.name || '') && Number(p.leading_status_id) < 4);
     const escs = escR.ok ? escR.body.rows || [] : [];
     S.escalations = escs;
     S.withCaptain = escs.filter(e => e.status === 'open' && e.captain_user_id);
     S.ready = readyBins(Array.isArray(pend) ? pend : [], escs);
+    S.plans = await ourPlans(Array.isArray(plans) ? plans : [], runR.ok ? runR.body.rows || [] : []);
     render();
-    S.counting = await loadCounting(S.plans.filter(p => Number(p.leading_status_id) < 3).map(p => p.id), escs);
+    await loadProfiles().catch(() => null);
+    S.planBins = await loadPlanBins(S.plans.map(p => p.id), escs);
     render();
+  }
+  const PLAN_DAYS = 30, PLAN_MAX = 40;
+  function isOurPlan(p) { return /^user_initiated_\d+$/.test((p && p.name) || ''); }
+  /** Open plans made here: those the run record names (read one by one) and any on Canary7's first page. */
+  async function ourPlans(page, runs) {
+    const have = new Map(page.filter(isOurPlan).map(p => [Number(p.id), p]));
+    const ids = [];
+    runs.forEach(r => (r.plans || []).forEach(x => { const id = Number(x.plan_id); if (id && !have.has(id) && !ids.includes(id)) ids.push(id); }));
+    const more = await Promise.all(ids.sort((a, b) => b - a).slice(0, PLAN_MAX).map(id =>
+      apiGet('cycle-count/cc-plan/view', { id, expand: 'totalCcLocation,countedLocation' }).catch(() => null)));
+    more.filter(isOurPlan).forEach(p => have.set(Number(p.id), p));
+    return [...have.values()].filter(p => Number(p.leading_status_id) < 4).sort((a, b) => b.id - a.id).slice(0, PLAN_MAX);
   }
   const PL_EXPAND = 'jobInstruction,jobInstruction.job,jobInstruction.job.user,location';
   /** The user a plan bin's job is with while it is being counted, or null. */
@@ -1982,27 +2006,77 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!job || !job.user_id || ![1, 2].includes(Number(ji.status_id))) return null;
     return { id: Number(job.user_id), name: (job.user && job.user.name) || 'user ' + job.user_id };
   }
-  /** Bins being counted now, by plan. Recounts with the captain are left out: the Malpa server says when those start. */
-  async function loadCounting(planIds, escs) {
+  /** One plan bin as Canary7 has it: its profile (job type + work zone), whether it is counted, and who has its job. */
+  function binOf(pl, recount) {
+    const ji = pl.jobInstruction || {}, job = ji.job || {}, loc = pl.location || {}, st = Number(ji.status_id);
+    const prof = job.job_type_id ? profileFor(Number(job.job_type_id), loc.work_zone_id, R.profiles) : null;
+    return { plan_id: Number(pl.plan_id), location_id: Number(pl.location_id), code: loc.location_code || String(pl.location_id),
+      profile_id: prof ? Number(prof.id) : 0, job_id: job.id || null, seq: Number(ji.sequence) || 0, done: st >= 3, started: st === 2,
+      user: recount.has(pl.plan_id + ':' + pl.location_id) ? null : counterOf(pl) };
+  }
+  /** Every bin of each plan, by plan id; null where Canary7 could not be read. Recounts with the captain carry no counter: the Malpa server says when those start. */
+  async function loadPlanBins(planIds, escs) {
     const recount = new Set((escs || []).filter(e => e.status === 'open').map(e => e.plan_id + ':' + e.location_id));
     const out = {};
-    await Promise.all(planIds.slice(0, 30).map(id => apiGet('cycle-count/cc-plan-location', { plan_id: id, 'per-page': 200, expand: PL_EXPAND })
-      .then(rows => {
-        out[id] = (Array.isArray(rows) ? rows : []).filter(pl => !recount.has(pl.plan_id + ':' + pl.location_id))
-          .map(pl => { const u = counterOf(pl); return u && { user: u, location_code: (pl.location && pl.location.location_code) || String(pl.location_id) }; })
-          .filter(Boolean);
-      }, () => { out[id] = null; })));
+    await Promise.all(planIds.map(id => apiGet('cycle-count/cc-plan-location', { plan_id: id, 'per-page': 200, expand: PL_EXPAND })
+      .then(rows => { out[id] = (Array.isArray(rows) ? rows : []).map(pl => binOf(Object.assign({ plan_id: id }, pl), recount)); }, () => { out[id] = null; })));
     return out;
   }
-  /** "Sam · A14-B11-S101" per person counting in a plan. */
+  /** Who is counting among some bins: one entry per job someone has, with the bin they are on and how many are left. */
+  function countersFor(bins) {
+    const jobs = new Map();
+    bins.filter(b => !b.done && b.user).forEach(b => { if (!jobs.has(b.job_id)) jobs.set(b.job_id, []); jobs.get(b.job_id).push(b); });
+    return [...jobs.values()].map(bs => {
+      const on = bs.find(b => b.started) || bs.slice().sort((a, b) => a.seq - b.seq)[0];
+      return { user: on.user, current: on.code, left: bs.length };
+    });
+  }
+  /** Open plans by profile, in the Count tab's order: each profile's plans with only that profile's bins. */
+  function profileGroups(plans, planBins) {
+    const order = (R.profiles || []).map(p => Number(p.id)), groups = new Map();
+    const group = (pid) => { if (!groups.has(pid)) groups.set(pid, { profile_id: pid, rows: [], total: 0, done: 0, counters: new Map() }); return groups.get(pid); };
+    plans.forEach(p => {
+      const bins = planBins && planBins[p.id];
+      if (!Array.isArray(bins)) { group(-1).rows.push({ plan: p, bins: null, counting: [] }); return; }
+      const byProf = new Map();
+      bins.forEach(b => { if (!byProf.has(b.profile_id)) byProf.set(b.profile_id, []); byProf.get(b.profile_id).push(b); });
+      byProf.forEach((bs, pid) => {
+        const g = group(pid), counting = countersFor(bs);
+        g.rows.push({ plan: p, bins: bs, counting });
+        g.total += bs.length; g.done += bs.filter(b => b.done).length;
+        counting.forEach(c => g.counters.set(c.user.id, c.user.name));
+      });
+    });
+    const rank = (pid) => pid === -1 ? 1e6 : pid === 0 ? 1e5 : (order.indexOf(pid) + 1 || 1e4);
+    return [...groups.values()].sort((a, b) => rank(a.profile_id) - rank(b.profile_id));
+  }
+  function groupName(pid) { return pid === -1 ? 'Not read' : pid === 0 ? 'No profile' : profileName(pid); }
+  /** "Sam  A15-B26-S302 · 7 left" per job being counted. */
   function countingHtml(list) {
-    if (list === undefined) return '<span class="mcc-sub">…</span>';
-    if (list === null) return '<span class="mcc-sub">Not read</span>';
     if (!list.length) return '<span class="mcc-sub">Nobody</span>';
-    const by = new Map();
-    list.forEach(x => { if (!by.has(x.user.id)) by.set(x.user.id, { name: x.user.name, bins: [] }); by.get(x.user.id).bins.push(x.location_code); });
-    return [...by.values()].map(u => '<div class="mcc-counting"><span class="mcc-dot"></span><b>' + esc(u.name) + '</b> <span class="mcc-mono mcc-sub">' +
-      esc(u.bins.slice(0, 3).join(', ') + (u.bins.length > 3 ? ' +' + (u.bins.length - 3) : '')) + '</span></div>').join('');
+    return list.map(c => '<div class="mcc-counting"><span class="mcc-dot"></span><b>' + esc(c.user.name) + '</b> <span class="mcc-mono mcc-sub">' +
+      esc(c.current) + (c.left > 1 ? ' · ' + c.left + ' left' : '') + '</span></div>').join('');
+  }
+  function openPlansHtml() {
+    if (S.plans === null || (S.plans.length && S.planBins === null)) return SKEL2;
+    if (!S.plans.length) return '<div class="mcc-empty">No open plans made here. Canary7\'s own short-pick counts are not shown.</div>';
+    return '<div class="mcc-acc inpanel">' + profileGroups(S.plans, S.planBins).map(g => {
+      const open = S.planOpen.has(g.profile_id), names = [...g.counters.values()];
+      let body = '';
+      if (open) {
+        body = '<div class="mcc-acc-body"><table class="mcc-table"><thead><tr><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th>Counting now</th><th></th></tr></thead><tbody>' +
+          g.rows.map(r => '<tr><td class="mcc-mono">' + esc(r.plan.plan_no) + '</td><td>' + esc(dateText(r.plan.created_at)) + '</td><td class="mcc-num">' +
+            (r.bins ? fmt(r.bins.filter(b => b.done).length) + ' / ' + fmt(r.bins.length) : fmt(r.plan.countedLocation) + ' / ' + fmt(r.plan.totalCcLocation)) + '</td><td>' + statusPill(r.plan.leading_status_id) + '</td>' +
+            '<td>' + (r.bins ? countingHtml(r.counting) : '<span class="mcc-sub">Not read</span>') + '</td>' +
+            '<td class="mcc-num">' + (Number(r.plan.leading_status_id) === 3 ? '<button class="mcc-btn sm" data-act="confirm-plan" data-id="' + r.plan.id + '">Confirm</button>' : '') + '</td></tr>').join('') +
+          '</tbody></table>' + (g.profile_id === 0 ? '<div class="mcc-hint" style="padding:6px 10px">These bins\' jobs match no cycle count profile, so nobody is offered them on the Count tab.</div>' : '') + '</div>';
+      }
+      return '<div class="mcc-acc-item"><button class="mcc-acc-head" data-act="plan-prof" data-id="' + g.profile_id + '" aria-expanded="' + open + '">' +
+        '<span class="chev" aria-hidden="true">' + (open ? '▾' : '▸') + '</span><b>' + esc(groupName(g.profile_id)) + '</b>' +
+        '<span class="mcc-muted">' + fmt(g.rows.length) + ' plan' + (g.rows.length === 1 ? '' : 's') + (g.profile_id === -1 ? '' : ' · ' + fmt(g.done) + ' of ' + fmt(g.total) + ' bins counted') + '</span>' +
+        '<span class="mcc-spacer"></span>' + (names.length ? '<span class="mcc-counting"><span class="mcc-dot"></span><span>' + esc(names.slice(0, 3).join(', ') + (names.length > 3 ? ' +' + (names.length - 3) : '')) + '</span></span>' : '') +
+        '</button>' + body + '</div>';
+    }).join('') + '</div>';
   }
   /** Counts in Reconciliation Pending, one entry per bin, with the newest escalation for that bin. */
   function readyBins(counts, escs) {
@@ -2052,13 +2126,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
         '<td>' + esc(e.captain_name || '') + '</td><td>' + esc(e.by_name || '') + '</td><td>' + (e.started_by_name
           ? '<span class="mcc-pill ok">Counting: ' + esc(e.started_by_name) + '</span><span class="mcc-sub">since ' + esc(timeText(e.started_at)) + '</span>'
           : '<span class="mcc-pill pick">Recount pending</span>') + '</td></tr>').join('') + '</tbody></table></div>';
-    h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>Open plans</h2></div>';
-    if (S.plans === null) h += SKEL2;
-    else if (!S.plans.length) h += '<div class="mcc-empty">No open plans made here.</div>';
-    else h += '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th>Counting now</th><th></th></tr></thead><tbody>' +
-      S.plans.map(p => '<tr><td class="mcc-mono">' + esc(p.plan_no) + '</td><td>' + esc(dateText(p.created_at)) + '</td><td class="mcc-num">' + fmt(p.countedLocation) + ' / ' + fmt(p.totalCcLocation) + '</td><td>' + statusPill(p.leading_status_id) + '</td>' +
-        '<td>' + (Number(p.leading_status_id) < 3 ? countingHtml(S.counting[p.id]) : '') + '</td>' +
-        '<td class="mcc-num">' + (Number(p.leading_status_id) === 3 ? '<button class="mcc-btn sm" data-act="confirm-plan" data-id="' + p.id + '">Confirm</button>' : '') + '</td></tr>').join('') + '</tbody></table></div>';
+    h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>Open plans</h2>' + (S.plans && S.plans.length ? '<span class="mcc-pill">' + S.plans.length + '</span>' : '') + '</div>';
+    h += openPlansHtml();
     return h + '</div></div>';
   }
   let _plansLoading = false;
@@ -2485,6 +2554,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'add-step': edit(() => { const n = { id: uid(), name: 'Step ' + (S.draft.steps.length + 1), active: true, expand: true, blocks: [newBlock('client')] }; S.draft.steps.push(n); S.stepId = n.id; }); return;
       case 'join': if (b) openMenu(t, JOIN_MENU.map(x => Object.assign({ current: x.v === b.join }, x)), it => edit(() => { b.join = it.v; })); return;
       case 'aisle': if (S.pvOpen.has(id)) S.pvOpen.delete(id); else S.pvOpen.add(id); render(); return;
+      case 'plan-prof': { const k = Number(id); if (S.planOpen.has(k)) S.planOpen.delete(k); else S.planOpen.add(k); render(); return; }
       case 'pick-field': if (b) pickField(t, b); return;
       case 'pick-op': if (b) pickOp(t, b); return;
       case 'pick-val': if (b) pickVal(t, b); return;
@@ -2669,7 +2739,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     natCmp, rowsFrom, FIELDS, newBlock, complete, evalBlock, bracketState, compile, sqlCmp, c7Rule, jobTypeFor, profileFor, runPreview, chunk,
     countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
     handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, startEscalation, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder,
-    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain, counterOf, loadCounting
+    loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain, counterOf, binOf, loadPlanBins, countersFor, profileGroups, ourPlans
   };
 
   let _tries = 0;
