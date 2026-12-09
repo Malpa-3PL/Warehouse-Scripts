@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Replen
 // @namespace    https://malpa.canary7.com
-// @version      1.7.3
+// @version      1.7.4
 // @description  Fast replenishment job execution for Canary7 WMS - pick a profile, scan item, confirm units, scan check digit, next job. TC51 optimised
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -74,7 +74,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.7.3';
+  const VERSION = '1.7.4';
   const TAG = '[Malpa Replen]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';      // canary7-proxy on the VM (optional)
@@ -699,6 +699,7 @@
 
   function injectNav() {
     attachNavClick();
+    injectCSS(); // idempotent; the MutationObserver path can add the nav after tryInject has given up
     if (document.getElementById('mrp-nav')) return;
     const ul = document.querySelector('div.sidebar nav ul.nav');
     if (!ul) return;

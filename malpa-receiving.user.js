@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Receiving
 // @namespace    https://malpa.canary7.com
-// @version      2.7.1
+// @version      2.7.2
 // @description  Fast single-screen receiving for Canary7 WMS - TC51 optimised
 // @author       Malpa 3PL
 // @updateURL    https://raw.githubusercontent.com/Malpa-3PL/Warehouse-Scripts/main/malpa-receiving.user.js
@@ -719,6 +719,7 @@
   let _prefetched = false;
   function injectNav() {
     attachNavClick();
+    injectCSS(); // idempotent; the MutationObserver path can add the nav after tryInject has given up
     if (document.getElementById('mrc-nav')) return;
     const ul = document.querySelector('div.sidebar nav ul.nav');
     if (!ul) return;
