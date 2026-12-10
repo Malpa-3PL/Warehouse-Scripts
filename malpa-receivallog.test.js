@@ -229,9 +229,14 @@ const reply = (status, body) => ({ status, responseText: typeof body === 'string
 
 (async () => {
   console.log('malpa-receivallog ' + T.version);
-  eq('version', T.version, '1.10.0');
+  eq('version', T.version, '1.11.0');
   ok('no Retool or Metabase key in the source', !/retool_wk_|mb_[A-Za-z0-9/+]{10}|X-Workflow-Api-Key|X-API-Key/.test(src));
-  ok('connects only to the VM', /@connect\s+192\.168\.1\.27/.test(src) && !/@connect\s+(api\.retool\.com|metrics\.malpasoft\.com)/.test(src));
+  const connects = (src.match(/@connect\s+(\S+)/g) || []).map((l) => l.split(/\s+/)[1]);
+  eq('connects only to the VM and the two internal sites', connects, [
+    '192.168.1.27',
+    'wms-internalsoft-com.jordan-4c9.workers.dev',
+    'wms-internalsoft-com-staging.jordan-4c9.workers.dev',
+  ]);
 
   // list: posted to /receivallog with the operator's own bearer
   sandbox._gm.length = 0;
@@ -277,6 +282,47 @@ const reply = (status, body) => ({ status, responseText: typeof body === 'string
   try { await T.serverCall({ mode: 'list' }); } catch (e) { noTok = e.message; }
   sandbox.localStorage.setItem('access_token', saved);
   ok('without a Canary7 token nothing is sent', sandbox._gm.length === 0 && /not signed in/.test(noTok || ''), noTok);
+
+  /* ------------------------------------------------------------------- 1.11.0: soft allocation */
+  const REC = { receipt_num: 'BPRIMAL-VIVO', company_code: 'Bprimal' };
+
+  sandbox._gm.length = 0;
+  sandbox._gmReply = () => reply(202, { ok: true, queued: true, already: false, items: 7,
+    message: 'Soft allocation queued on the site for the 7 items received on BPRIMAL-VIVO, oldest orders first.' });
+  const alloc = await T.allocateReceipt(REC);
+  const ac = sandbox._gm[0];
+  eq('allocate goes to the production site', ac && [ac.method, ac.url],
+    ['POST', 'https://wms-internalsoft-com.jordan-4c9.workers.dev/api/receivals/allocate']);
+  ok('allocate carries the Canary7 bearer', ac && /^Bearer ey/.test(ac.headers.Authorization));
+  eq('allocate names the receipt, client and warehouse', ac && JSON.parse(ac.data),
+    { receiptNum: 'BPRIMAL-VIVO', companyCode: 'Bprimal', warehouseId: 10 });
+  eq('allocate hands back the site\'s answer', alloc.items, 7);
+
+  // the site's refusal is the operator's sentence
+  sandbox._gmReply = () => reply(403, { ok: false, message: 'You don’t have “Soft allocate a receipt’s items from the receival log” in this warehouse.' });
+  let refused = null;
+  try { await T.allocateReceipt(REC); } catch (e) { refused = e.message; }
+  ok('a refusal reads as the site wrote it', /Soft allocate a receipt/.test(refused || ''), refused);
+
+  sandbox._gmReply = () => 'network';
+  let offline = null;
+  try { await T.allocateReceipt(REC); } catch (e) { offline = e.message; }
+  ok('off the network says so', /could not be reached/.test(offline || ''), offline);
+
+  // only the two known sites, whatever is in storage
+  sandbox.localStorage.setItem('malpa.receivallog.site', 'staging');
+  eq('staging switch', T.siteBase(), 'https://wms-internalsoft-com-staging.jordan-4c9.workers.dev');
+  sandbox.localStorage.setItem('malpa.receivallog.site', 'https://evil.example');
+  eq('any other value is production', T.siteBase(), 'https://wms-internalsoft-com.jordan-4c9.workers.dev');
+  sandbox.localStorage.setItem('malpa.receivallog.site', '');
+
+  // no Canary7 token: nothing is sent
+  sandbox._gm.length = 0;
+  sandbox.localStorage.setItem('access_token', '');
+  let noTok2 = null;
+  try { await T.allocateReceipt(REC); } catch (e) { noTok2 = e.message; }
+  sandbox.localStorage.setItem('access_token', saved);
+  ok('allocate without a Canary7 token sends nothing', sandbox._gm.length === 0 && /not signed in/.test(noTok2 || ''), noTok2);
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
