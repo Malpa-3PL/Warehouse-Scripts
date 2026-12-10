@@ -39,8 +39,8 @@
  * background, oldest orders first; Tools > Soft Allocation there shows it.
  *
  *   - It goes with your own Canary7 session, like everything else here. The
- *     site checks it with Canary7, and you need the site permission "Soft
- *     allocate a receipt's items from the receival log" (Users > Roles).
+ *     site checks it with Canary7 and its staff rule; no site role is needed.
+ *     What your login may do is Canary7's call: the run uses it.
  *   - A refusal or a network fault never touches the ticket or the log: the
  *     message under the form says what happened and to run it from Tools.
  *   - Pressing Submit ZDT again while that receipt's run is still queued does
