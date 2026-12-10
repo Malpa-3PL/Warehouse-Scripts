@@ -40,9 +40,9 @@ client with any item received on the receipt, oldest orders first. It runs in th
 the site; **Tools > Soft Allocation** there shows it. The message under the form says it was
 queued, or why not — a refusal never affects the ticket or the log.
 
-- It goes with your own Canary7 session. The site checks it with Canary7, applies the staff rule
-  and needs the permission **Soft allocate a receipt's items from the receival log** in that
-  warehouse (Users > Roles). Without it the message says so; run it from Tools instead.
+- It goes with your own Canary7 session. The site checks it with Canary7 and applies the staff
+  rule; no role on the site is needed. The allocation runs with your Canary7 login, so if Canary7
+  doesn't let your login soft allocate, the run's log on the site says so.
 - Pressing Submit ZDT again while that receipt's run is still queued doesn't queue another.
 - To try it against the staging site, set `localStorage['malpa.receivallog.site'] = 'staging'` in
   the Canary7 tab. Nothing else can change where it goes.
