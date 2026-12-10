@@ -60,7 +60,9 @@ are left out, and so are their moves in the replenishers table.
   wait between the 6:00 and 12:00 waves) is left out, and so is the move straight after it, since
   how long that one took is unknown. There is no minimum time, so a short run reads high (two
   moves a minute apart is 60/h). No rate until two moves land within 10 minutes of each other.
-  Hover the rate to see how many moves and minutes it is based on. Moves made in Malpa Replen and in Canary7's own replen
+  Hover the rate to see how many moves and minutes it is based on. **Click a replenisher** to
+  open their moves: each one's time, the gap since the move before, item, from, to, quantity,
+  plan, and whether it counted in the rate (first move, gap over 10 minutes, or counted). Moves made in Malpa Replen and in Canary7's own replen
   screen both count.
 - **Each plan opens** to its jobs: item, from, to, quantity, status, who it is assigned to, and
   who finished it and when. Open jobs come first. The bar shows how much of the plan is done.
