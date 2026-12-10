@@ -24,8 +24,10 @@ Log already set. Anything missing makes only this route answer 503 {"not_configu
     METABASE_URL / METABASE_API_KEY, SUSPENSE_ZENDESK_REQUESTERS*   the client -> Zendesk contact map
     RECEIPTDATE_ZENDESK_SUBJECT / _BODY   the ticket's words; {receipt_num} {company_code}
                                           {date} are filled in (defaults below)
-    RECEIPTDATE_ZENDESK_TYPE_FIELD_ID / _TYPE_VALUE / _ASN_FIELD_ID / _STATUS / _TAGS
-                                          defaults as Receival Log sets them; _TYPE_VALUE="" drops it
+    RECEIPTDATE_ZENDESK_TYPE_FIELD_ID / _TYPE_VALUE / _STATUS / _PRIORITY
+                                          defaults as the Retool tickets had them: Detailed Request
+                                          Type = drt_asn_query, pending, normal; _TYPE_VALUE="" drops it
+    RECEIPTDATE_ZENDESK_ASN_FIELD_ID / _TAGS   off by default (the Retool tickets set neither)
     RECEIPTDATE_LEDGER                    default /opt/canary7-proxy/receiptdate-tickets.ndjson
 
 WHY IT IS SHAPED LIKE THIS
@@ -41,9 +43,10 @@ WHY IT IS SHAPED LIKE THIS
 - Zendesk does not de-duplicate. A receipt whose Source City already names a ticket is refused
   (409, with that ticket); a receipt this route already opened a ticket for gives back that ticket
   instead of a second one (the ledger), so a retry after a failed receipt update is safe.
-- The ticket is made the way Receival Log makes its tickets: the client's contact is the requester,
-  Inventory Management writes the public comment and is the assignee, Order / ASN Number = the
-  receipt. Receival Log's Submit ZDT later comments on THIS ticket (it reads Source City).
+- The ticket is the Retool workflow's, word for word (DEFAULT_SUBJECT / DEFAULT_BODY): the client's
+  contact is the requester, Inventory Management writes the public comment and is the assignee,
+  pending, normal, Detailed Request Type = ASN query. Receival Log's Submit ZDT later comments on
+  THIS ticket (it reads Source City).
 """
 
 from __future__ import annotations
@@ -71,13 +74,16 @@ C7_TIMEOUT = 15
 AUTH_TTL = 600
 RATE = (60, 3600)   # tickets per user per hour
 
-DEFAULT_SUBJECT = "Delivery received - {receipt_num}"
+# Word for word what the Retool workflow "zd Ticket create" sent (read from tickets 50811, 50929,
+# 50930 on 11 Dec 2026). The receipt is in capitals, as the script scans it. Zendesk adds the
+# agent's newsletter signature itself; it is not part of the body.
+DEFAULT_SUBJECT = "Receipt {receipt_num} Has Arrived at the Warehouse"
 DEFAULT_BODY = (
-    "<p>Hi,</p>"
-    "<p>Your delivery <strong>{receipt_num}</strong> arrived at our warehouse on {date} and is "
-    "now being received.</p>"
-    "<p>We will update this ticket once it has been checked in and is available for orders.</p>"
-    "<p>Kind regards,<br>Malpa 3PL Inventory Management</p>"
+    "Hey team,<br><br>"
+    "Receipt {receipt_num} has arrived to Malpa today.<br><br>"
+    "The team will begin processing this receipt when they are able. "
+    "You will be notified upon completion of this receipt.<br><br>"
+    "Kind regards."
 )
 
 receiptdate_bp = Blueprint("receiptdate", __name__)
@@ -90,7 +96,7 @@ def _env(name: str, default: str = "") -> str:
 
 def _cfg() -> dict:
     """Read on every call so a proxy.env change only needs a restart, never a code change."""
-    tags = _env("RECEIPTDATE_ZENDESK_TAGS", "receipt_date_setter")
+    tags = _env("RECEIPTDATE_ZENDESK_TAGS", "")
     return {
         "zd_subdomain": _env("ZENDESK_SUBDOMAIN", "malpa3plsupport") or "malpa3plsupport",
         "zd_email": _env("ZENDESK_EMAIL"),
@@ -98,10 +104,11 @@ def _cfg() -> dict:
         "subject": _env("RECEIPTDATE_ZENDESK_SUBJECT") or DEFAULT_SUBJECT,
         "body": _env("RECEIPTDATE_ZENDESK_BODY") or DEFAULT_BODY,
         "status": _env("RECEIPTDATE_ZENDESK_STATUS", "pending") or "pending",
+        "priority": _env("RECEIPTDATE_ZENDESK_PRIORITY", "normal"),
         "tags": [t for t in re.split(r"[\s,]+", tags) if t],
         "type_field": _int_or_none(_env("RECEIPTDATE_ZENDESK_TYPE_FIELD_ID", "19513272295705")),
         "type_value": _env("RECEIPTDATE_ZENDESK_TYPE_VALUE", "drt_asn_query"),
-        "asn_field": _int_or_none(_env("RECEIPTDATE_ZENDESK_ASN_FIELD_ID", "20404017733913")),
+        "asn_field": _int_or_none(_env("RECEIPTDATE_ZENDESK_ASN_FIELD_ID", "")),
         "ledger": _env("RECEIPTDATE_LEDGER", os.path.join(BASE_DIR, "receiptdate-tickets.ndjson")),
     }
 
@@ -177,6 +184,8 @@ def ticket_payload(cfg: dict, ctx: dict, requester: dict, me_id) -> dict:
         "requester_id": requester["requester_id"],
         "status": cfg["status"],
     }
+    if cfg.get("priority"):
+        t["priority"] = cfg["priority"]
     fields = []
     if cfg["type_field"] and cfg["type_value"]:
         fields.append({"id": cfg["type_field"], "value": cfg["type_value"]})
@@ -388,7 +397,7 @@ def rd_ticket():
                                        f"(company {company_id}) - add them to zd_company_requester, "
                                        f"then try again"), 422
 
-    ctx = {"receipt_num": receipt.get("receipt_num") or receipt_num, "company_code": company_code,
+    ctx = {"receipt_num": (receipt.get("receipt_num") or receipt_num).strip().upper(), "company_code": company_code,
            "date": clean_date(body.get("date"))}
     try:
         try:
