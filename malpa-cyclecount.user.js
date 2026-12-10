@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.9.0
+// @version      1.10.0
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -80,7 +80,13 @@
  *  STATUSES    configuration/config/get-cc-plan-status: 1 Count Pending, 2 Reconciliation
  *              Pending, 3 Confirmation Pending, 4 Closed (counts, plan-locations, plans).
  *  ASSIGN      GET job/job/assign-job&job_id=&user_id= / job/job/unassign-job&job_id=
- *              (malpa-replen-menu, confirmed 30 Nov 2026).
+ *              (malpa-replen-menu, confirmed 30 Nov 2026). 1.10.0 uses it to give a plan's count
+ *              jobs to people when it is made and from the Plans tab, and reads the jobs back.
+ *  ADD MORE    1.10.0: an item scanned again after it was counted in this bin sends a second
+ *              create-cc-record with the new total. CONFIRMED 10 Dec 2026 on MA-TRL A0-B01-S31
+ *              (plan CC4148, stock 56, left as it was): the second call UPDATES the same count
+ *              (19727: 55 status 2 -> 56 status 3, difference 0); no second count is made. The
+ *              screen still reads the counts back and stops on anything but one count of the total.
  *  ME          GET configuration/user/me&expand=roles -> {id, name, username, roles:[{id}]}.
  *              Receiver = role 11.
  *
@@ -170,13 +176,13 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.9.0';
+  const VERSION = '1.10.0';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
   const RECEIVER_ROLE_ID = 11;
   const MAX_COUNTS = 4;              // approved default 1: then it goes to the captain anyway
-  const PLAN_CHUNK = 100;            // bins per user-initiated plan
+  const PLAN_CHUNK = 100;            // most bins in one user-initiated plan (Bins per plan goes up to this)
   const GUARD_WAIT_MS = 4000;        // approved default 5
   const STATE_TTL = 5 * 60000;
   const NO_JOBS = 1150;
@@ -491,7 +497,7 @@
     const live = steps.filter(x => !x.skipped && !x.broken), byProfile = {};
     live.forEach(x => Object.keys(x.byProfile).forEach(k => { byProfile[k] = (byProfile[k] || 0) + x.byProfile[k]; }));
     return {
-      steps, byProfile, used, byLoc,
+      steps, byProfile, used, byLoc, profOf,
       locs: live.reduce((a, x) => a.concat(x.locs), []),
       records: live.reduce((a, x) => a + x.records, 0),
       units: live.reduce((a, x) => a + x.units, 0),
@@ -576,6 +582,7 @@
     return ((o.item.company && o.item.company.company_code) || '') + ' · ' + o.item.item_code + ' · ' + (f > 1 ? name + ' of ' + f : name);
   }
   function isReceiver(me) { return !!(me && (me.roles || []).some(r => Number(r.id) === RECEIVER_ROLE_ID)); }
+  function storedPlanSize() { try { const v = Math.floor(Number(localStorage.getItem('mcc_plansize'))); return v >= 1 && v <= PLAN_CHUNK ? v : PLAN_CHUNK; } catch (_) { return PLAN_CHUNK; } }
   function storedPct() { try { const v = Number(localStorage.getItem('mcc_autopct')); return Number.isFinite(v) && v >= 0 && v <= 100 && localStorage.getItem('mcc_autopct') !== null ? v : 5; } catch (_) { return 5; } }
   function userFilter(list, q) {
     const t = String(q || '').trim().toLowerCase();
@@ -624,8 +631,8 @@
     busy: false,
     lastBin: null,                  // summary of the bin just finished
     // receivers
-    recipes: [], recipeId: null, draft: null, dirty: false, stepId: null, pvOpen: new Set(),
-    runResult: null, running: null,
+    recipes: [], recipeId: null, draft: null, dirty: false, stepId: null, pvOpen: new Set(), pvProf: null, planSize: storedPlanSize(),
+    runResult: null, running: null, adding: false, plSel: new Set(),
     plans: null, planCounts: {}, planBins: null, planOpen: new Set(), capDraft: null, capId: null, capDirty: false, capFrom: null, capSaving: false, rcSel: new Set(), autoPct: storedPct(), escalations: null, ready: null, withCaptain: null,
     userQ: '', clientQ: ''
   };
@@ -723,6 +730,9 @@
 .mcc-inp:hover{border-color:var(--border-strong)}
 .mcc-pill{display:inline-flex;align-items:center;gap:5px;height:var(--h-badge);padding:0 8px;border-radius:999px;font-size:var(--t-xs);font-weight:var(--fw-semibold);white-space:nowrap;background:var(--st-pool-bg);color:var(--st-pool-fg)}
 .mcc-pill::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+button.mcc-pill{border:0;font-family:inherit;cursor:pointer}button.mcc-pill[aria-pressed="true"]{box-shadow:0 0 0 2px currentColor}
+.mcc-planrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}.mcc-planrow .mcc-inp{width:84px}
+.mcc-runtypes .mcc-tok{max-width:220px;overflow:hidden;text-overflow:ellipsis}
 .mcc-pill.ok{background:var(--ok-bg);color:var(--ok-fg)}.mcc-pill.warn{background:var(--warn-bg);color:var(--warn-fg)}.mcc-pill.crit{background:var(--crit-bg);color:var(--crit-fg)}
 .mcc-pill.brand{background:var(--brand-subtle);color:var(--brand-on-subtle)}.mcc-pill.pick{background:var(--st-pick-bg);color:var(--st-pick-fg)}.mcc-pill.pack{background:var(--st-pack-bg);color:var(--st-pack-fg)}.mcc-pill.consign{background:var(--st-consign-bg);color:var(--st-consign-fg)}
 .mcc-panel{background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--r);min-width:0}
@@ -1166,7 +1176,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   // ---------------------------------------------------------------------------
   // 8. COUNT FLOW
   // ---------------------------------------------------------------------------
-  function resetBin() { S.job = null; S.recs = []; S.refs = []; S.entries = {}; S.queue = []; S.missing = 0; S.keypad = ''; S.binLoaded = false; S.found = null; }
+  function resetBin() { S.adding = false; S.job = null; S.recs = []; S.refs = []; S.entries = {}; S.queue = []; S.missing = 0; S.keypad = ''; S.binLoaded = false; S.found = null; }
 
   async function startProfile(profileId) {
     if (S.busy) return;
@@ -1240,7 +1250,12 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!S.binLoaded) { toast('Still reading the bin - scan again in a moment.'); sound.warn(); return; }
     const hits = matchScan(v, todoRecs(), S.refs);
     if (hits.length) {
-      S.queue = hits.map(r => r.inventory_id); S.keypad = ''; S.screen = 'qty'; say(null); sound.scan(); render(); return;
+      S.queue = hits.map(r => r.inventory_id); S.keypad = ''; S.adding = false; S.screen = 'qty'; say(null); sound.scan(); render(); return;
+    }
+    // Counted earlier in this bin and found more: what is entered is added to that count.
+    const more = matchScan(v, S.recs, S.refs).filter(r => ['match', 'differs'].includes(S.entries[r.inventory_id].state));
+    if (more.length) {
+      S.queue = more.map(r => r.inventory_id); S.keypad = ''; S.adding = true; S.screen = 'qty'; say(null); sound.scan(); render(); return;
     }
     if (matchScan(v, S.recs, S.refs).length) { toast('Already counted.'); sound.warn(); return; }
     lookupFound(v);
@@ -1319,6 +1334,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   async function confirmCount() {
     const rec = curRec();
     if (!rec || S.busy) return;
+    if (S.adding) { await addMore(rec); return; }
     const ok = validCount(S.keypad, rec);
     if (!ok.ok) { say('err', ok.error); sound.err(); render(); return; }
     const e = S.entries[rec.inventory_id];
@@ -1331,6 +1347,39 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!sent) { render(); return; }
     S.queue.shift();
     S.screen = S.queue.length ? 'qty' : 'scan';
+    render();
+  }
+
+  /**
+   * A second scan of an item counted earlier in this bin: what is entered is added to that count and
+   * Canary7's count becomes the total (no blind recount: more were found). Read back afterwards.
+   */
+  async function addMore(rec) {
+    const e = S.entries[rec.inventory_id], ok = validCount(S.keypad, rec);
+    if (!ok.ok) { say('err', ok.error); sound.err(); render(); return; }
+    if (!(ok.value > 0)) { say('err', 'Enter how many more you found.'); sound.err(); render(); return; }
+    const before = Number(e.value) || 0, total = Math.round((before + ok.value) * 1e6) / 1e6;
+    const okTotal = validCount(String(total), rec);
+    if (!okTotal.ok) { say('err', okTotal.error); sound.err(); render(); return; }
+    S.keypad = '';
+    e.counts.push(total);
+    const d = { state: sameQty(total, stockUnits(rec)) ? 'match' : 'confirmed', value: total };
+    say(null);
+    if (!(await sendCount(rec, d))) { e.state = e.state === 'todo' ? 'differs' : e.state; e.value = before; render(); return; }
+    try {
+      const rows = await apiGet('cycle-count/cc-plan-count', { plan_id: S.job.planId, 'per-page': 200 });
+      const mine = (Array.isArray(rows) ? rows : []).filter(c => Number(c.inventory_id) === Number(rec.inventory_id) && Number(c.location_id) === Number(S.job.loc.id) && [2, 3].includes(Number(c.status_id)));
+      const f = Number(rec.factor) || 1;
+      if (mine.length !== 1 || !sameQty((Number(mine[0].counted_quantity) || 0) / f, total)) {
+        audit('add_more_mismatch', { location: S.job.loc.location_code, plan_id: S.job.planId, inventory_id: rec.inventory_id, before, total, counts: mine.map(c => [c.id, c.counted_quantity]) });
+        say('err', 'Canary7 holds ' + (mine.length === 1 ? fmt((Number(mine[0].counted_quantity) || 0) / f) : mine.length + ' counts') + ' for ' + rec.item_code + ', not ' + fmt(total) + '. Tell a Receiver before finishing this bin.');
+        sound.err(); render(); return;
+      }
+    } catch (err) { say('warn', 'Sent ' + fmt(total) + ', but it could not be read back: ' + err.message); }
+    audit('add_more', { location: S.job.loc.location_code, plan_id: S.job.planId, inventory_id: rec.inventory_id, before, added: ok.value, total });
+    toast(rec.item_code + ': ' + fmt(before) + ' + ' + fmt(ok.value) + ' = ' + fmt(total));
+    S.queue.shift();
+    if (!S.queue.length) { S.adding = false; S.screen = 'scan'; }
     render();
   }
 
@@ -1634,7 +1683,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       return {
         body: '<div class="mcc-wrap">' + m + '<div class="mcc-loccard"><div class="mcc-loccode">' + code + '</div>' + stepper(2) + '</div>' +
           '<input class="mcc-scan" id="mcc-scan" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Scan an item" aria-label="Scan an item">' +
-          '<div class="mcc-row" style="justify-content:center">' + (done ? '<span class="mcc-pill ok">' + done + ' counted</span>' : '<span class="mcc-hint">Scan each item in the bin.</span>') + '</div></div>',
+          '<div class="mcc-row" style="justify-content:center">' + (done ? '<span class="mcc-pill ok">' + done + ' counted</span><span class="mcc-hint">Found more of one? Scan it again to add.</span>' : '<span class="mcc-hint">Scan each item in the bin.</span>') + '</div></div>',
         dock: '<button class="mcc-btn ghost" data-act="leave"' + (S.busy ? ' disabled' : '') + '>Leave bin</button>' +
           '<button class="mcc-btn primary" data-act="nothing"' + (S.busy || !S.job ? ' disabled' : '') + '>Nothing else here</button>'
       };
@@ -1660,13 +1709,15 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       const rec = curRec();
       if (!rec) { S.screen = 'scan'; return countView(); }
       const e = S.entries[rec.inventory_id], n = e.counts.length;
-      const again = n > 0;
+      const adding = S.adding && ['match', 'differs'].includes(e.state), again = !adding && n > 0;
       const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'back', '0', 'ok'].concat(Number(rec.allow_partial_units) ? ['.'] : []);
       return {
         body: '<div class="mcc-wrap">' + m + '<div class="mcc-qtyhead"><b>' + esc(rec.item_code) + '</b><span class="mcc-muted">' + esc(uomText(rec, 2)) +
           (rec.batch_number ? ' · batch ' + esc(rec.batch_number) : '') + (rec.license_plate_no ? ' · LP ' + esc(rec.license_plate_no) : '') + '</span></div>' +
           (rec.item_description ? '<div class="mcc-hint" style="text-align:center">' + esc(rec.item_description) + '</div>' : '') +
-          '<input class="mcc-display' + (again ? ' again' : '') + '" id="mcc-qty" inputmode="none" autocomplete="off" value="' + esc(S.keypad) + '" aria-label="' + (again ? 'Count it again' : 'How many') + '" placeholder="' + (again ? 'Again' : '0') + '">' +
+          (adding ? '<div class="mcc-callout info" style="text-align:center">' + fmt(e.value) + ' counted already. Enter how many more you found.</div>' : '') +
+          '<input class="mcc-display' + (again ? ' again' : '') + '" id="mcc-qty" inputmode="none" autocomplete="off" value="' + esc(S.keypad) + '" aria-label="' + (adding ? 'How many more' : again ? 'Count it again' : 'How many') + '" placeholder="' + (adding ? '+0' : again ? 'Again' : '0') + '">' +
+          (adding && Number(S.keypad) > 0 ? '<div class="mcc-hint" style="text-align:center">Total ' + fmt(Math.round((Number(e.value) + Number(S.keypad)) * 1e6) / 1e6) + '</div>' : '') +
           (again ? '<div class="mcc-hint" style="text-align:center">Count ' + (n + 1) + ' of up to ' + MAX_COUNTS + '</div>' : '') +
           '<div class="mcc-keypad">' + keys.map(k => '<button data-act="key" data-k="' + k + '"' + (k === 'ok' ? ' class="ok"' : '') + (S.busy ? ' disabled' : '') + ' aria-label="' + (k === 'back' ? 'Delete' : k === 'ok' ? 'Enter count' : k) + '">' +
             (k === 'back' ? '&#9003;' : k === 'ok' ? 'Enter' : k) + '</button>').join('') + '</div></div>',
@@ -1760,10 +1811,18 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   function runnableLocs(pv) {
     return pv.locs.filter(l => { const r = pv.byLoc.get(l)[0]; return profileFor(jobTypeFor(r, R.rules), r.wz, R.profiles); });
   }
-  function profilePills(byProfile) {
+  /** clickable: each pill shows only that job type's bins in the preview (click again for all). */
+  function profilePills(byProfile, clickable) {
     const ids = Object.keys(byProfile).sort((a, b) => byProfile[b] - byProfile[a]);
     const tone = ['pick', 'pack', 'consign', 'brand'];
-    return ids.map((id, i) => '<span class="mcc-pill ' + tone[i % tone.length] + '">' + esc(profileName(id)) + ' ' + fmt(byProfile[id]) + '</span>').join(' ');
+    return ids.map((id, i) => clickable
+      ? '<button class="mcc-pill ' + tone[i % tone.length] + '" data-act="pv-prof" data-id="' + esc(id) + '" aria-pressed="' + (String(S.pvProf) === String(id)) + '" title="Show only these bins">' + esc(profileName(id)) + ' ' + fmt(byProfile[id]) + '</button>'
+      : '<span class="mcc-pill ' + tone[i % tone.length] + '">' + esc(profileName(id)) + ' ' + fmt(byProfile[id]) + '</span>').join(' ');
+  }
+  /** The bins of one job type, when a pill is chosen. */
+  function profFilter(p, profOf) {
+    if (S.pvProf == null || !profOf) return p;
+    return Object.assign({}, p, { locs: p.locs.filter(l => { const v = profOf.get(l); return v && String(v.profileId) === String(S.pvProf); }) });
   }
   function valText(b) {
     const F = FIELDS[b.field];
@@ -1794,7 +1853,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       '<button class="mcc-btn sm primary" data-act="save"' + (allBalanced() && !R.stateErr ? '' : ' disabled') + '>Save</button></div>';
     h += '<div class="mcc-runbar"><button class="mcc-tok val" data-act="recipe-pick" aria-haspopup="menu">' + esc(S.draft.name) + '</button>' +
       '<button class="mcc-iconbtn" data-act="recipe-menu" aria-label="Recipe options" aria-haspopup="menu">' + ICON.dots + '</button><span class="mcc-spacer"></span>';
-    if (pv) h += '<span class="mcc-pvline"><span class="mcc-pvn">' + fmt(runLocs.length) + '</span> bins</span>' + profilePills(pv.byProfile);
+    if (pv) h += '<span class="mcc-pvline"><span class="mcc-pvn">' + fmt(runLocs.length) + '</span> bins</span>' + profilePills(pv.byProfile, true);
     h += '<button class="mcc-btn ' + (S.dirty ? '' : 'primary') + '" data-act="run"' + (pv && runLocs.length && !S.running ? '' : ' disabled') + '>Create counts</button></div>';
     if (S.running) h += '<div class="mcc-runbar"><span class="mcc-hint">Creating plans ' + S.running.done + ' of ' + S.running.total + '</span><div class="mcc-bar-p"><i style="width:' + Math.round(S.running.done / Math.max(1, S.running.total) * 100) + '%"></i></div></div>';
     h += '<div class="mcc-rgrid" style="padding:12px"><div>' + stepsHtml(pv) + '</div><div class="mcc-panel">' + (s ? builderHtml(s, pv, bs) : '') + '</div></div></div>';
@@ -1831,10 +1890,11 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       if (p.taken) bits.push(fmt(p.taken) + ' taken by earlier steps');
       if (p.busy) bits.push(fmt(p.busy) + ' already being counted');
       pvh = '<div class="mcc-pvline">' + n('locs', p.locs.length === 1 ? 'bin' : 'bins') + ' · ' + n('records', 'records') + ' · ' + n('units', 'units') + '</div>' +
-        '<div class="mcc-hint">' + bits.join(' · ') + '</div><div class="mcc-row">' + profilePills(p.byProfile) + '</div>' +
+        '<div class="mcc-hint">' + bits.join(' · ') + '</div><div class="mcc-row">' + profilePills(p.byProfile, true) + '</div>' +
+        (S.pvProf != null ? '<div class="mcc-row"><span class="mcc-hint">Showing only ' + esc(profileName(S.pvProf)) + ': ' + fmt(profFilter(p, pv.profOf).locs.length) + ' of ' + fmt(p.locs.length) + ' bins.</span><button class="mcc-btn sm ghost" data-act="pv-prof" data-id="' + esc(S.pvProf) + '">Show all</button></div>' : '') +
         (p.unreachable ? '<div class="mcc-warnbar">' + fmt(p.unreachable) + ' bin' + (p.unreachable > 1 ? 's have' : ' has') + ' no profile that would show the job. They are left out when counts are created.</div>' : '') +
         (R.universeStale ? '<div class="mcc-hint">Stock list from ' + esc(new Date(R.universeAt).toLocaleTimeString()) + ' (the latest could not be read).</div>' : '') +
-        aisleAccordion(s, p, pv.byLoc);
+        aisleAccordion(s, profFilter(p, pv.profOf), pv.byLoc);
     }
     return '<div class="mcc-bhead"><input class="mcc-stepname" id="mcc-stepname" value="' + esc(s.name) + '" data-act="s-name" aria-label="Step name">' +
       '<label class="mcc-switch"><input type="checkbox" data-act="s-active"' + (s.active !== false ? ' checked' : '') + '> Active</label>' +
@@ -1872,8 +1932,9 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     return '<div class="mcc-panel"><div class="mcc-panel-head"><h2>' + (r.error ? 'Stopped' : 'Counts created') + '</h2><span class="mcc-spacer"></span>' +
       '<button class="mcc-iconbtn" data-act="run-clear" aria-label="Dismiss">' + ICON.close + '</button></div>' +
       (r.error ? '<div style="padding:10px 12px"><div class="mcc-callout err">' + esc(r.error) + '</div></div>' : '') +
-      '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Plan</th><th class="mcc-num">Bins</th><th class="mcc-num">Skipped</th></tr></thead><tbody>' +
-      r.plans.map(p => '<tr><td class="mcc-mono">' + esc(p.plan_no) + '</td><td class="mcc-num">' + fmt(p.included) + '</td><td class="mcc-num">' + fmt(p.skipped) + '</td></tr>').join('') +
+      '<div class="mcc-tablewrap"><table class="mcc-table"><thead><tr><th>Plan</th><th>Job type</th><th class="mcc-num">Bins</th><th class="mcc-num">Skipped</th><th>Assigned to</th></tr></thead><tbody>' +
+      r.plans.map(p => '<tr><td class="mcc-mono">' + esc(p.plan_no) + '</td><td>' + (p.profile_id ? esc(profileName(p.profile_id)) : '') + '</td><td class="mcc-num">' + fmt(p.included) + '</td><td class="mcc-num">' + fmt(p.skipped) + '</td>' +
+        '<td>' + (p.assigned_to ? esc(p.assigned_to) + (p.assign_note && !/^to /.test(p.assign_note) ? '<span class="mcc-sub">' + esc(p.assign_note) + '</span>' : '') : '<span class="mcc-sub">Nobody</span>') + '</td></tr>').join('') +
       '</tbody></table></div></div>';
   }
 
@@ -1901,24 +1962,98 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     selectRecipe(S.recipes[0] && S.recipes[0].id); toast('Recipe deleted.'); render();
   }
 
-  /** Create the counts: one user-initiated plan per PLAN_CHUNK bins, in order. Stops at the first failure. */
+  /**
+   * The plans a run makes: the bins by job type (profile), so each plan holds one job type and so
+   * one job to hand out, then split into plans of `size` bins, in pick order. skip: profile ids left out.
+   */
+  function planParts(pv, size, skip) {
+    const by = new Map(), n = Math.max(1, Math.min(PLAN_CHUNK, Math.floor(Number(size)) || PLAN_CHUNK));
+    runnableLocs(pv).forEach(l => {
+      const pid = String(pv.profOf.get(l).profileId);
+      if (skip && skip.has(pid)) return;
+      if (!by.has(pid)) by.set(pid, []);
+      by.get(pid).push(l);
+    });
+    const out = [];
+    by.forEach((locs, pid) => chunk(locs, n).forEach(ids => out.push({ profileId: pid, ids })));
+    return out;
+  }
+  function userName(id) { const u = (R.users || []).find(x => String(x.id) === String(id)); return u ? u.name : 'user ' + id; }
+  /**
+   * Give a plan's count jobs to someone (userId null: to nobody). Only the jobs of profile pid when
+   * given. A job someone has started stays with them. Reads the jobs back.
+   * -> { done, held:[names], bad:[messages] }
+   */
+  async function assignPlanJobs(planId, userId, pid) {
+    // A recount with a captain keeps its job: the captain's list depends on it.
+    const recount = new Map((S.escalations || []).filter(e => e.status === 'open').map(e => [e.plan_id + ':' + e.location_id, e]));
+    const read = async () => {
+      const rows = await apiGet('cycle-count/cc-plan-location', { plan_id: planId, 'per-page': 200, expand: PL_EXPAND });
+      const jobs = new Map();
+      (Array.isArray(rows) ? rows : []).forEach(pl => {
+        const b = binOf(Object.assign({ plan_id: planId }, pl), new Set()), job = (pl.jobInstruction && pl.jobInstruction.job) || {};
+        if (!b.job_id || (pid != null && String(b.profile_id) !== String(pid))) return;
+        if (!jobs.has(b.job_id)) jobs.set(b.job_id, { bins: [], userId: job.user_id ? Number(job.user_id) : null, holder: null, captain: null });
+        const j = jobs.get(b.job_id);
+        j.bins.push(b);
+        if (!j.holder && b.user) j.holder = b.user;
+        const esc = recount.get(planId + ':' + b.location_id);
+        if (esc) j.captain = esc.captain_name || 'the captain';
+      });
+      return jobs;
+    };
+    const out = { done: 0, held: [], bad: [] }, sent = [];
+    const jobs = await read();
+    for (const [jobId, j] of jobs) {
+      if (j.bins.every(b => b.done)) continue;
+      if (j.captain) { out.held.push(j.captain); continue; }
+      const want = userId == null ? null : Number(userId);
+      if (j.userId === want) { out.done++; continue; }
+      if (j.userId !== null && j.bins.some(b => b.started || b.done)) { out.held.push((j.holder && j.holder.name) || 'someone'); continue; }
+      try {
+        if (want === null) await apiGet('job/job/unassign-job', { job_id: jobId });
+        else await apiGet('job/job/assign-job', { job_id: jobId, user_id: want });
+        sent.push(jobId);
+      } catch (e) { out.bad.push(e.message); }
+    }
+    if (sent.length) {
+      // Never trust a write's answer: read the jobs back.
+      const after = await read();
+      sent.forEach(id => { const j = after.get(id); if (j && j.userId === (userId == null ? null : Number(userId))) out.done++; else out.bad.push('job ' + id + ' did not change'); });
+    }
+    return out;
+  }
+  function assignNote(r, name) {
+    return [r.done ? (name ? 'to ' + name : 'cleared') : '', r.held.length ? 'left with ' + r.held.join(', ') : '', r.bad.length ? 'not assigned: ' + r.bad[0] : ''].filter(Boolean).join('; ');
+  }
+  /** Create the counts: Bins per plan at a time, one job type per plan, in order; each plan's job to the next person chosen for its job type. Stops at the first failure. */
   async function runCounts() {
+    const sh = S.sheet && S.sheet.kind === 'run' ? S.sheet : { skip: new Set(), assign: {} };
     S.sheet = null;
     const pv = preview(); if (!pv) return;
-    const locs = runnableLocs(pv), parts = chunk(locs, PLAN_CHUNK);
+    const parts = planParts(pv, S.planSize, sh.skip), turn = {};
     S.running = { done: 0, total: parts.length }; S.runResult = null; render();
     const plans = []; let error = null;
-    for (const ids of parts) {
+    for (const part of parts) {
       try {
-        const res = await apiPost('cycle-count/cc-plan/create-and-run-user-initiated', { location_ids: ids });
+        const res = await apiPost('cycle-count/cc-plan/create-and-run-user-initiated', { location_ids: part.ids });
         if (!res || !res.plan_id) throw new Error('Canary7 did not return a plan.');
-        plans.push({ plan_id: res.plan_id, plan_no: res.plan_no, included: (res.included_location_ids || []).length, skipped: (res.skipped || []).length });
+        const plan = { plan_id: res.plan_id, plan_no: res.plan_no, profile_id: Number(part.profileId), included: (res.included_location_ids || []).length, skipped: (res.skipped || []).length };
+        plans.push(plan);
+        const who = sh.assign[part.profileId] || [];
+        if (who.length) {
+          const k = turn[part.profileId] || 0; turn[part.profileId] = k + 1;
+          const uid = who[k % who.length];
+          plan.assigned_to = userName(uid);
+          try { plan.assign_note = assignNote(await assignPlanJobs(res.plan_id, uid, null), plan.assigned_to); }
+          catch (e) { plan.assign_note = 'not assigned: ' + e.message; }
+        }
       } catch (e) { error = e.message + ' ' + fmt(plans.reduce((a, p) => a + p.included, 0)) + ' bins were created before it stopped.'; break; }
       S.running.done++; render();
     }
     S.running = null; S.runResult = { plans, error };
     proxyPost('/cyclecount/runs', { recipe_id: S.draft.id, recipe_version: S.draft.version, plans, locations: plans.reduce((a, p) => a + p.included, 0), by_profile: pv.byProfile });
-    audit('run', { recipe_id: S.draft.id, plans: plans.map(p => p.plan_id), error });
+    audit('run', { recipe_id: S.draft.id, plans: plans.map(p => p.plan_id), plan_size: S.planSize, assigned: plans.filter(p => p.assigned_to).map(p => [p.plan_id, p.assigned_to]), error });
     render();
     loadUniverse(true);
   }
@@ -2134,6 +2269,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     S.withCaptain = escs.filter(e => e.status === 'open' && e.captain_user_id);
     S.ready = readyBins(Array.isArray(pend) ? pend : [], escs);
     const still = new Set(S.ready.map(b => b.key)); [...S.rcSel].forEach(k => { if (!still.has(k)) S.rcSel.delete(k); });
+    S.plSel.clear();
     S.plans = await ourPlans(Array.isArray(plans) ? plans : [], runR.ok ? runR.body.rows || [] : []);
     render();
     await loadProfiles().catch(() => null);
@@ -2217,11 +2353,12 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       const open = S.planOpen.has(g.profile_id), names = [...g.counters.values()];
       let body = '';
       if (open) {
-        body = '<div class="mcc-acc-body"><table class="mcc-table"><thead><tr><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th>Counting now</th><th></th></tr></thead><tbody>' +
-          g.rows.map(r => '<tr><td class="mcc-mono">' + esc(r.plan.plan_no) + '</td><td>' + esc(dateText(r.plan.created_at)) + '</td><td class="mcc-num">' +
+        body = '<div class="mcc-acc-body"><table class="mcc-table"><thead><tr><th class="mcc-ckcol"></th><th>Plan</th><th>Created</th><th class="mcc-num">Bins counted</th><th>Status</th><th>Assigned / counting</th><th></th></tr></thead><tbody>' +
+          g.rows.map(r => { const k = r.plan.id + ':' + g.profile_id, can = g.profile_id > 0 && r.bins && r.bins.some(b => !b.done);
+            return '<tr><td class="mcc-ckcol">' + (can ? '<input type="checkbox" data-act="pl-sel" data-id="' + esc(k) + '" aria-label="Select ' + esc(r.plan.plan_no) + '"' + (S.plSel.has(k) ? ' checked' : '') + '>' : '') + '</td><td class="mcc-mono">' + esc(r.plan.plan_no) + '</td><td>' + esc(dateText(r.plan.created_at)) + '</td><td class="mcc-num">' +
             (r.bins ? fmt(r.bins.filter(b => b.done).length) + ' / ' + fmt(r.bins.length) : fmt(r.plan.countedLocation) + ' / ' + fmt(r.plan.totalCcLocation)) + '</td><td>' + statusPill(r.plan.leading_status_id) + '</td>' +
             '<td>' + (r.bins ? countingHtml(r.counting) : '<span class="mcc-sub">Not read</span>') + '</td>' +
-            '<td class="mcc-num">' + (Number(r.plan.leading_status_id) === 3 ? '<button class="mcc-btn sm" data-act="confirm-plan" data-id="' + r.plan.id + '">Confirm</button>' : '') + '</td></tr>').join('') +
+            '<td class="mcc-num">' + (Number(r.plan.leading_status_id) === 3 ? '<button class="mcc-btn sm" data-act="confirm-plan" data-id="' + r.plan.id + '">Confirm</button>' : '') + '</td></tr>'; }).join('') +
           '</tbody></table>' + (g.profile_id === 0 ? '<div class="mcc-hint" style="padding:6px 10px">These bins\' jobs match no cycle count profile, so nobody is offered them on the Count tab.</div>' : '') + '</div>';
       }
       return '<div class="mcc-acc-item"><button class="mcc-acc-head" data-act="plan-prof" data-id="' + g.profile_id + '" aria-expanded="' + open + '">' +
@@ -2289,10 +2426,30 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
           ? '<span class="mcc-pill ok">Counting: ' + esc(e.started_by_name) + '</span><span class="mcc-sub">since ' + esc(timeText(e.started_at)) + '</span>'
           : '<span class="mcc-pill pick">Recount pending</span>') + '</td></tr>').join('') + '</tbody></table></div>';
     h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>Open plans</h2>' + (S.plans && S.plans.length ? '<span class="mcc-pill">' + S.plans.length + '</span>' : '') + '</div>';
+    if (S.plSel.size) h += '<div class="mcc-bulk"><b>' + S.plSel.size + ' plan' + (S.plSel.size > 1 ? 's' : '') + ' selected</b><span class="mcc-spacer"></span>' +
+      '<button class="mcc-btn sm ghost" data-act="pl-clear">Clear</button><button class="mcc-btn sm primary" data-act="pl-assign" aria-haspopup="listbox"' + (S.busy ? ' disabled' : '') + '>Assign user</button></div>';
     h += openPlansHtml();
     return h + '</div></div>';
   }
   let _plansLoading = false;
+  /** Assign user on the Plans tab: the chosen plans' jobs of their job type go to one person (or nobody). */
+  async function assignPlans(keys, userId) {
+    S.sheet = null; S.busy = true;
+    const name = userId == null ? null : userName(userId);
+    say('ok', (name ? 'Assigning to ' + name : 'Clearing') + '…'); render();
+    let done = 0; const held = [], bad = [];
+    for (const k of keys) {
+      const [planId, pid] = k.split(':');
+      try { const r = await assignPlanJobs(Number(planId), userId, pid); done += r.done; held.push(...r.held); bad.push(...r.bad); }
+      catch (e) { bad.push(e.message); }
+    }
+    audit('assign_plans', { plans: keys, user_id: userId, done, held: held.length, bad: bad.length });
+    S.busy = false;
+    if (bad.length) say('err', 'Not every job was assigned: ' + bad[0] + (bad.length > 1 ? ' (+' + (bad.length - 1) + ' more)' : ''));
+    else say(null);
+    toast((name ? fmt(done) + ' job' + (done === 1 ? '' : 's') + ' assigned to ' + name : fmt(done) + ' job' + (done === 1 ? '' : 's') + ' cleared') + (held.length ? '; ' + held.length + ' left with whoever started ' + (held.length === 1 ? 'it' : 'them') : '') + '.');
+    await loadPlans();
+  }
 
   /** Canary7 keeps difference_at_count as system - counted; its own dialog offers the opposite as the change. */
   function suggestedAmount(c) {
@@ -2672,6 +2829,25 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   // ---------------------------------------------------------------------------
   // 14. MODALS
   // ---------------------------------------------------------------------------
+  /** Create counts: Bins per plan, and per job type whether to make it and who gets its jobs. */
+  function runModal(sh) {
+    const pv = preview(), parts = pv ? planParts(pv, S.planSize, sh.skip) : [], bins = parts.reduce((a, p) => a + p.ids.length, 0);
+    const all = pv ? planParts(pv, S.planSize, null) : [], types = [];
+    all.forEach(p => { let x = types.find(y => y.pid === p.profileId); if (!x) types.push(x = { pid: p.profileId, bins: 0, plans: 0 }); x.bins += p.ids.length; x.plans++; });
+    const who = (pid) => (sh.assign[pid] || []).map(userName);
+    const rows = types.map(x => { const on = !sh.skip.has(x.pid), w = who(x.pid);
+      return '<tr><td class="mcc-ckcol"><input type="checkbox" data-act="run-skip" data-id="' + esc(x.pid) + '" aria-label="Create ' + esc(profileName(x.pid)) + ' counts"' + (on ? ' checked' : '') + '></td>' +
+        '<td>' + esc(profileName(x.pid)) + '</td><td class="mcc-num">' + fmt(x.bins) + '</td><td class="mcc-num">' + fmt(x.plans) + '</td>' +
+        '<td><button class="mcc-tok val' + (w.length ? '' : ' empty') + '" data-act="run-assign" data-id="' + esc(x.pid) + '" aria-haspopup="listbox"' + (on ? '' : ' disabled') + '>' +
+        esc(w.length ? (w.length > 2 ? w.slice(0, 2).join(', ') + ' +' + (w.length - 2) : w.join(', ')) : 'Nobody') + '</button></td></tr>'; }).join('');
+    return modal('Create ' + fmt(bins) + ' counts?',
+      '<p>Canary7 gets ' + fmt(parts.length) + ' new plan' + (parts.length === 1 ? '' : 's') + ', one job type each, with one count job per bin. They show on the handhelds straight away.</p>' +
+      '<div class="mcc-planrow"><label for="mcc-plansize">Bins per plan</label><input class="mcc-inp" id="mcc-plansize" type="number" min="1" max="' + PLAN_CHUNK + '" step="1" inputmode="numeric" data-act="plan-size" value="' + esc(S.planSize) + '"><span class="mcc-muted">up to ' + PLAN_CHUNK + '</span></div>' +
+      '<div class="mcc-tablewrap mcc-runtypes"><table class="mcc-table"><thead><tr><th class="mcc-ckcol"></th><th>Job type</th><th class="mcc-num">Bins</th><th class="mcc-num">Plans</th><th>Assign to</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<p class="mcc-hint">With more than one person on a job type, its plans are shared out in turn. Jobs nobody is given wait for whoever starts them; you can assign them later on the Plans tab.</p>' +
+      (pv && pv.unreachable ? '<div class="mcc-callout">' + fmt(pv.unreachable) + ' bins with no profile are left out.</div>' : ''),
+      CANCEL + '<button class="mcc-btn primary" data-act="run-yes"' + (parts.length ? '' : ' disabled') + '>Create counts</button>');
+  }
   function modal(title, body, foot) {
     return '<div class="mcc-scrim" data-act="sheet-close"></div><div class="mcc-modal" role="dialog" aria-modal="true" aria-labelledby="mcc-mt"><div class="mb"><h3 id="mcc-mt">' + title + '</h3>' + body + '</div><div class="mf">' + foot + '</div></div>';
   }
@@ -2682,11 +2858,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     if (!sh) { el.innerHTML = ''; return; }
     let h = '';
     if (sh.kind === 'leave') h = modal('Leave this bin?', '<p>Counts already entered stay in Canary7. The bin goes back to the list for someone else.</p>', CANCEL + '<button class="mcc-btn primary" data-act="leave-yes">Leave bin</button>');
-    else if (sh.kind === 'run') {
-      const pv = preview(), locs = pv ? runnableLocs(pv) : [], plans = Math.ceil(locs.length / PLAN_CHUNK);
-      h = modal('Create ' + fmt(locs.length) + ' counts?', '<p>Canary7 gets ' + plans + ' new plan' + (plans > 1 ? 's' : '') + ' with one count job per bin. They show on the handhelds straight away.</p><div class="mcc-row">' + profilePills(pv ? pv.byProfile : {}) + '</div>' +
-        (pv && pv.unreachable ? '<div class="mcc-callout">' + fmt(pv.unreachable) + ' bins with no profile are left out.</div>' : ''), CANCEL + '<button class="mcc-btn primary" data-act="run-yes">Create counts</button>');
-    } else if (sh.kind === 'rename') h = modal('Rename recipe', '<input class="mcc-inp" id="mcc-rename" value="' + esc(sh.value) + '" aria-label="Recipe name">', CANCEL + '<button class="mcc-btn primary" data-act="rename-yes">Rename</button>');
+    else if (sh.kind === 'run') h = runModal(sh); else if (sh.kind === 'rename') h = modal('Rename recipe', '<input class="mcc-inp" id="mcc-rename" value="' + esc(sh.value) + '" aria-label="Recipe name">', CANCEL + '<button class="mcc-btn primary" data-act="rename-yes">Rename</button>');
     else if (sh.kind === 'delrecipe') h = modal('Delete ' + esc(S.draft.name) + '?', '<p>The recipe goes for everyone. Counts it already created stay in Canary7.</p>', CANCEL + '<button class="mcc-btn danger solid" data-act="delrecipe-yes">Delete recipe</button>');
     else if (sh.kind === 'captain') {
       const list = userFilter(R.users, S.userQ);
@@ -2711,6 +2883,12 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
         '<p>The ' + (n === 1 ? 'count is' : n + ' counts are') + ' deleted in Canary7 and a new count job for the bin goes to ' + esc(cap ? cap.name : 'the captain') + '. Stock does not change.</p>' +
         '<p class="mcc-hint">It shows under With the captain until the recount is done.</p>',
         CANCEL + '<button class="mcc-btn primary" data-act="send-captain-yes">Send for recount</button>');
+    }
+    else if (sh.kind === 'assign-plans') {
+      const rows = sh.keys.map(k => { const [planId, pid] = k.split(':'), p = (S.plans || []).find(x => String(x.id) === planId); return '<li><span class="mcc-mono">' + esc(p ? p.plan_no : planId) + '</span> · ' + esc(profileName(pid)) + '</li>'; }).join('');
+      h = modal(sh.userId == null ? 'Clear who has ' + sh.keys.length + ' plan' + (sh.keys.length > 1 ? 's' : '') + '?' : 'Assign ' + sh.keys.length + ' plan' + (sh.keys.length > 1 ? 's' : '') + ' to ' + esc(userName(sh.userId)) + '?',
+        '<ul>' + rows + '</ul><p>' + (sh.userId == null ? 'Their count jobs go back to anyone who starts them.' : 'Their count jobs go to ' + esc(userName(sh.userId)) + ' in Canary7 now.') + ' A job someone has started stays with them.</p>',
+        CANCEL + '<button class="mcc-btn primary" data-act="assign-plans-yes">' + (sh.userId == null ? 'Clear' : 'Assign') + '</button>');
     }
     else if (sh.kind === 'confirm-plan') h = modal('Confirm ' + esc(sh.code) + '?', '<p>Every count in this plan is applied to stock in Canary7 at once. This cannot be undone.</p>', CANCEL + '<button class="mcc-btn primary" data-act="confirm-plan-yes">Confirm plan</button>');
     else if (sh.kind === 'reconcile') h = reconcileModal(sh);
@@ -2892,7 +3070,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'found-pick': if (S.found) { S.found.pick = Number(id); render(); } return;
       case 'found-add': addFound(); return;
       case 'found-back': S.found = null; S.screen = 'scan'; say(null); render(); return;
-      case 'qty-back': S.queue = []; S.keypad = ''; S.screen = 'scan'; say(null); render(); return;
+      case 'qty-back': S.queue = []; S.keypad = ''; S.adding = false; S.screen = 'scan'; say(null); render(); return;
       case 'home': resetBin(); S.screen = 'home'; say(null); loadQueue().then(render); render(); return;
       case 'step': if (!e.target.closest('[data-grip]')) { S.stepId = id; R.lastLive = null; render(); } return;
       case 'add-step': edit(() => { const n = { id: uid(), name: 'Step ' + (S.draft.steps.length + 1), active: true, expand: true, blocks: [newBlock('client')] }; S.draft.steps.push(n); S.stepId = n.id; }); return;
@@ -2909,7 +3087,32 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       case 'recipe-menu': recipeMenu(t); return;
       case 'discard': selectRecipe(S.recipeId); _pvMemo = null; render(); return;
       case 'save': saveRecipe(); return;
-      case 'run': S.sheet = { kind: 'run' }; render(); return;
+      case 'run': S.sheet = { kind: 'run', skip: new Set(), assign: {} }; render(); loadUsers().then(render, () => null); return;
+      case 'run-skip': if (S.sheet && S.sheet.kind === 'run') { if (S.sheet.skip.has(id)) S.sheet.skip.delete(id); else S.sheet.skip.add(id); render(); } return;
+      case 'run-assign': {
+        const sh = S.sheet; if (!sh || sh.kind !== 'run') return;
+        loadUsers().then(users => {
+          if (S.sheet !== sh) return;
+          const cur = sh.assign[id] || [];
+          openPicker(t, users.map(u => ({ v: String(u.id), l: u.name })), cur, true, (v, on) => {
+            const l = (sh.assign[id] || []).filter(x => x !== String(v));
+            if (on) l.push(String(v));
+            sh.assign[id] = l;
+          }, 'Who gets ' + profileName(id) + ' jobs');
+        }, err => say('err', err.message));
+        return;
+      }
+      case 'pv-prof': S.pvProf = String(S.pvProf) === String(id) ? null : id; render(); return;
+      case 'pl-sel': if (S.plSel.has(id)) S.plSel.delete(id); else S.plSel.add(id); render(); return;
+      case 'pl-clear': S.plSel.clear(); render(); return;
+      case 'pl-assign': {
+        const keys = [...S.plSel];
+        loadUsers().then(users => openPicker(t, [{ v: '', l: 'Nobody (clear)' }].concat(users.map(u => ({ v: String(u.id), l: u.name }))), [], false, v => {
+          S.sheet = { kind: 'assign-plans', keys, userId: v === '' ? null : Number(v) }; render();
+        }, 'Give these plans to'), err => { say('err', err.message); render(); });
+        return;
+      }
+      case 'assign-plans-yes': if (S.sheet && S.sheet.kind === 'assign-plans') assignPlans(S.sheet.keys, S.sheet.userId); return;
       case 'run-yes': runCounts(); return;
       case 'run-clear': S.runResult = null; render(); return;
       case 'universe': loadUniverse(true); return;
@@ -2979,6 +3182,13 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     const t = e.target, act = t.dataset && t.dataset.act, s = blockOwner(), b = t.dataset && t.dataset.id && s ? s.blocks.find(x => x.id === t.dataset.id) : null;
     if (t.id === 'mcc-batch' && S.found) { S.found.batch = t.value; return; }
     if (t.id === 'mcc-lp' && S.found) { S.found.lp = t.value; return; }
+    if (act === 'plan-size') {
+      const v = Math.floor(Number(t.value));
+      if (!(v >= 1 && v <= PLAN_CHUNK)) return;
+      S.planSize = v; try { localStorage.setItem('mcc_plansize', String(v)); } catch (_) {}
+      keepFocus(() => {});
+      return;
+    }
     if (act === 'auto-pct') {
       const v = Math.min(100, Math.max(0, Number(t.value) || 0));
       S.autoPct = v; try { localStorage.setItem('mcc_autopct', String(v)); } catch (_) {}
@@ -3102,7 +3312,8 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     countDecision, stockUnits, validCount, uomText, matchScan, locMatches, isLocLabel, foundOptions, optionText, isReceiver, userFilter, guardTargets, guardCheck, guardDecide, installGuard, setOptionRows, friendly,
     handleScan, lookupFound, addFound, keypadPress, confirmCount, nothingElse, finishBin, startProfile, startEscalation, openJob, loadBin, leaveBin, nextBin, selectRecipe, runCounts, saveRecipe, preview, reorder,
     loadMe, loadPlans, readyCount, openReconcile, doReconcile, confirmIfDone, suggestedAmount, aisleGroups, aisleAccordion, itemOptsFor, JOIN_MENU, liveBlocks, sendToCaptain, counterOf, binOf, loadPlanBins, countersFor, profileGroups, ourPlans,
-    captainsList, captainForRows, binRows, capRules, capCoverage, curCaptain, saveCaptainsDraft, discardCaptains, blockOwner, fieldKeys, touch, captainForReady, captainVerdict, captainDone, acceptBins, withinPct, autoBins, openAccept, doAccept, setCaptain, removeCaptain
+    captainsList, captainForRows, binRows, capRules, capCoverage, curCaptain, saveCaptainsDraft, discardCaptains, blockOwner, fieldKeys, touch, captainForReady, captainVerdict, captainDone, acceptBins, withinPct, autoBins, openAccept, doAccept, setCaptain, removeCaptain,
+    planParts, assignPlanJobs, assignPlans, profFilter, profilePills, runModal, addMore
   };
 
   let _tries = 0;
