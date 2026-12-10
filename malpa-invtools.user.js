@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Inventory Tools
 // @namespace    https://malpa.canary7.com
-// @version      1.1.3
+// @version      1.1.4
 // @description  Inventory supervisor tools inside Canary7 - book returns onto a container, un-receive a container, run or remove soft allocation, close Canary7's short-pick cycle counts, today's replen waves. Replaces the Retool "Inventory Tool Dashboard".
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -112,7 +112,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.1.3';
+  const VERSION = '1.1.4';
   const TAG = '[Malpa Inventory Tools]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const OUTBOUND = 'https://malpa.canary7.com/outbound/api/wms/v1/';
@@ -132,7 +132,6 @@
   const REPLEN_ORDER = ['Default Replenishment Template', 'Lou Lou Replenishment Template', 'Ecoy Replen'];
   const REPLEN_HIDDEN = ['little ripples uom replen'];   // template names left out of Today's replen (lower case)
   const REPLEN_CONCURRENCY = 3;
-  const RATE_MIN_HOURS = 0.25;            // a rate over less than 15 minutes is not shown as more than n / 0.25
   const RATE_MAX_GAP = 600;               // seconds: a longer gap between two moves is a break, not replen time
   const BNE_OFF = 10 * 3600;              // Brisbane, UTC+10, no daylight saving
   const DETAIL_EXPAND = 'job,job.user,job.jobInstructions,job.jobInstructions.item,job.jobInstructions.toLocation,fromLocation';
@@ -362,8 +361,8 @@
    * rate. Only gaps of 10 minutes or less between two moves count as replen time; a longer gap
    * (a break, other work, the wait between waves) is left out, and the move after it is not
    * counted in the rate either, since its time is unknown. Rate = moves that came within 10
-   * minutes of the previous one / the time those gaps add up to (at least 15 minutes). No such
-   * move: no rate.
+   * minutes of the previous one / the time those gaps add up to. No minimum time: two moves a
+   * minute apart read 60/h. No such move (or only same-second moves): no rate.
    */
   function replenUsers(jobs, nowSec) {
     const today = bneDay(nowSec), by = {};
@@ -380,8 +379,8 @@
       const t = u.times.sort((a, b) => a - b);
       let paced = 0, secs = 0;
       for (let i = 1; i < t.length; i++) { const gap = t[i] - t[i - 1]; if (gap <= RATE_MAX_GAP) { paced++; secs += gap; } }
-      u.activeMins = Math.round(secs / 60);
-      u.rate = paced ? Math.round(paced / Math.max(secs / 3600, RATE_MIN_HOURS) * 10) / 10 : null;
+      u.paced = paced; u.activeSecs = secs;
+      u.rate = paced && secs > 0 ? Math.round(paced / (secs / 3600) * 10) / 10 : null;
       delete u.times;
       return u;
     }).sort((a, b) => b.done - a.done || b.last - a.last);
@@ -1162,7 +1161,7 @@
     return '<table class="mit-table"><thead><tr><th>Replenisher</th><th class="num">Done today</th><th>Last replen</th><th class="num">Per hour</th></tr></thead><tbody>' +
       users.map(u => '<tr><td>' + esc(u.name) + '</td><td class="num">' + fmt(u.done) + '</td>' +
         '<td><span class="mono">' + esc(bneTime(u.last)) + '</span> <span class="mit-faint">' + esc(u.lastJob.item) + (u.lastJob.to ? ' &rarr; ' + esc(u.lastJob.to) : '') + '</span></td>' +
-        '<td class="num" title="' + (u.rate == null ? 'No two moves within 10 minutes of each other yet' : esc(u.activeMins + ' min of replen time counted')) + '">' + (u.rate == null ? '<span class="mit-faint">-</span>' : '<b>' + u.rate.toFixed(1) + '</b>') + '</td></tr>').join('') +
+        '<td class="num" title="' + (u.rate == null ? 'No two moves within 10 minutes of each other yet' : esc(plural(u.paced, 'move') + ' over ' + (u.activeSecs < 60 ? u.activeSecs + ' s' : Math.round(u.activeSecs / 60) + ' min') + ' of replen time')) + '">' + (u.rate == null ? '<span class="mit-faint">-</span>' : '<b>' + u.rate.toFixed(1) + '</b>') + '</td></tr>').join('') +
       '</tbody></table>';
   }
 
@@ -1217,7 +1216,7 @@
         (S.wavesErr ? '<div class="mit-callout err">' + esc(S.wavesErr) + '</div>' : '') +
         (S.jobsErr ? '<div class="mit-callout err">' + esc(S.jobsErr) + '</div>' : '') +
         (S.waves ? '<div class="mit-eyebrow">Replenishers today</div>' + replenUsersHtml() +
-            '<p class="mit-hint">Per hour counts only the time between moves made within 10 minutes of each other: breaks, other work and the wait between waves are left out (at least 15 minutes is counted). Counts the jobs of today\'s plans, done in Malpa Replen or Canary7\'s own screen.</p>' +
+            '<p class="mit-hint">Per hour counts only the time between moves made within 10 minutes of each other: breaks, other work and the wait between waves are left out. Counts the jobs of today\'s plans, done in Malpa Replen or Canary7\'s own screen.</p>' +
             '<div class="mit-eyebrow">6:00 replen</div>' + wavesTable(S.waves.wave1) + '<div class="mit-eyebrow">12:00 replen</div>' + wavesTable(S.waves.wave2)
           : (S.wavesErr ? '' : '<div class="mit-empty">Loading...</div>')) +
       '</div></section>' +
