@@ -32,6 +32,21 @@ review; changing one already billed marks it disputed so it is looked at again.
 The server knows who you are from your own Canary7 session; there is no key in this script. It is
 on the warehouse network only.
 
+## Submit ZDT soft allocates the receipt (1.11.0)
+
+Once the Zendesk ticket has gone, the form asks the internal site
+(`POST /api/receivals/allocate` on wms-internalsoft-com) to soft allocate every order of that
+client with any item received on the receipt, oldest orders first. It runs in the background on
+the site; **Tools > Soft Allocation** there shows it. The message under the form says it was
+queued, or why not — a refusal never affects the ticket or the log.
+
+- It goes with your own Canary7 session. The site checks it with Canary7, applies the staff rule
+  and needs the permission **Soft allocate a receipt's items from the receival log** in that
+  warehouse (Users > Roles). Without it the message says so; run it from Tools instead.
+- Pressing Submit ZDT again while that receipt's run is still queued doesn't queue another.
+- To try it against the staging site, set `localStorage['malpa.receivallog.site'] = 'staging'` in
+  the Canary7 tab. Nothing else can change where it goes.
+
 ## Install the server side
 
 ```

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Receival Log
 // @namespace    https://malpa.canary7.com
-// @version      1.10.0
+// @version      1.11.0
 // @description  Adds a Billed column to the Canary7 Receipt Enquiry grid; opens the receival log form and saves it to the Malpa server
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -11,11 +11,13 @@
 // @match        https://*.canary7.com/*
 // @grant        GM_xmlhttpRequest
 // @connect      192.168.1.27
+// @connect      wms-internalsoft-com.jordan-4c9.workers.dev
+// @connect      wms-internalsoft-com-staging.jordan-4c9.workers.dev
 // @run-at       document-idle
 // ==/UserScript==
 
 /* =============================================================================
- * malpa-receivallog.user.js  -  v1.10.0
+ * malpa-receivallog.user.js  -  v1.11.0
  *
  * WHAT IT DOES
  *   Receipt Enquiry (sidebar > RECEIVING > Receipt Enquiry, which opens as a
@@ -25,6 +27,26 @@
  *   (canary7-proxy /receivallog, proxy/receivallog_route.py), which writes
  *   Supabase receivals.receival_log - what the office bills from.
  *
+ * ---------------------------------------------------------------------------
+ * v1.11.0  -  SUBMIT ZDT ALSO SOFT ALLOCATES THE RECEIPT'S STOCK.
+ *
+ * The ticket tells the client "all stock ... is now available and ready to be
+ * allocated to orders", and the house rule is to run soft allocation after a
+ * receipt is finalised. Nothing did it since the log left Retool. Now, once the
+ * ticket has gone, the form asks the internal site to soft allocate every order
+ * of that client with any item received on this receipt (POST
+ * /api/receivals/allocate on wms-internalsoft-com). The site runs it in the
+ * background, oldest orders first; Tools > Soft Allocation there shows it.
+ *
+ *   - It goes with your own Canary7 session, like everything else here. The
+ *     site checks it with Canary7, and you need the site permission "Soft
+ *     allocate a receipt's items from the receival log" (Users > Roles).
+ *   - A refusal or a network fault never touches the ticket or the log: the
+ *     message under the form says what happened and to run it from Tools.
+ *   - Pressing Submit ZDT again while that receipt's run is still queued does
+ *     not queue a second one.
+ *   - Testing: localStorage 'malpa.receivallog.site' = 'staging' sends it to
+ *     the staging site instead. Only those two sites can ever be chosen.
  * ---------------------------------------------------------------------------
  * v1.10.0  -  SAVED TO THE MALPA SERVER, NOT RETOOL. NOTHING SECRET IN HERE.
  *
@@ -250,12 +272,23 @@
    * ======================================================================== */
 
   const TAG     = '[Receival Log]';
-  const VERSION = '1.10.0';                // keep in step with @version
+  const VERSION = '1.11.0';                // keep in step with @version
 
   // ---- THE MALPA SERVER ---------------------------------------------------
   // canary7-proxy on the VM (proxy/receivallog_route.py). Nothing secret: it
   // knows who is asking from the operator's own Canary7 bearer.
   const PROXY = 'http://192.168.1.27:8790';
+  // The internal site (wms.internalsoft.com's Workers). Never a host from the page or storage:
+  // the operator's Canary7 bearer goes there, so only these two can be chosen.
+  const SITES = {
+    production: 'https://wms-internalsoft-com.jordan-4c9.workers.dev',
+    staging: 'https://wms-internalsoft-com-staging.jordan-4c9.workers.dev',
+  };
+  function siteBase() {
+    let pick = null;
+    try { pick = localStorage.getItem('malpa.receivallog.site'); } catch (_) {}
+    return pick === 'staging' ? SITES.staging : SITES.production;
+  }
 
   // ---- CANARY7 ------------------------------------------------------------
   // Lifted verbatim from malpa-transfer / malpa-receiving.
@@ -1182,6 +1215,49 @@
         },
         onerror:   function () { reject(new Error('the Malpa server could not be reached (are you on the warehouse network?)')); },
         ontimeout: function () { reject(new Error('the Malpa server did not answer in time')); },
+      });
+    });
+  }
+
+  /* ASK THE SITE TO SOFT ALLOCATE THIS RECEIPT'S STOCK (v1.11.0). Resolves with
+   * the site's answer ({ queued, already, items, message }); rejects with a
+   * sentence for the operator. Never throws into the caller's ticket path. */
+  function allocateReceipt(rec) {
+    return new Promise(function (resolve, reject) {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        reject(new Error('GM_xmlhttpRequest is unavailable'));
+        return;
+      }
+      const token = getToken();
+      if (!token) {
+        reject(new Error('not signed in to Canary7 in this browser'));
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'POST',
+        url: siteBase() + '/api/receivals/allocate',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: 'Bearer ' + token,
+        },
+        data: JSON.stringify({
+          receiptNum: rec.receipt_num,
+          companyCode: rec.company_code,
+          warehouseId: WAREHOUSE_ID,
+        }),
+        timeout: 30000,
+        onload: function (res) {
+          let body = null;
+          try { body = JSON.parse(res.responseText); } catch (_) {}
+          if (res.status >= 200 && res.status < 300 && body && body.ok) {
+            resolve(body);
+            return;
+          }
+          reject(new Error((body && body.message) || ('the site answered ' + res.status)));
+        },
+        onerror:   function () { reject(new Error('the site could not be reached')); },
+        ontimeout: function () { reject(new Error('the site did not answer in time')); },
       });
     });
   }
@@ -3353,6 +3429,19 @@
         'Receipt ' + rec.receipt_num,
         rec.company_code ? 'Client ' + rec.company_code : null,
       ].filter(Boolean));
+
+      // THE CLIENT HAS JUST BEEN TOLD THE STOCK IS READY TO ALLOCATE: allocate it.
+      // After the ticket, and apart from it - a refusal here says so under the
+      // form and changes nothing about the ticket or the log.
+      const sent = verb + ' #' + out.ticket_id + ' — ' + ticketSubject(rec);
+      try {
+        const alloc = await allocateReceipt(rec);
+        setMsg(sent + '\n' + alloc.message, 'ok');
+      } catch (e) {
+        warn('soft allocation not started', e);
+        setMsg(sent + '\nSoft allocation not started: ' + (e && e.message ? e.message : String(e)) +
+               '\nRun it from Tools > Soft Allocation on the site.', 'warn');
+      }
     } catch (err) {
       warn('zendesk failed', err);
       setBusy2(false);
@@ -3494,6 +3583,8 @@
     fetchUsers: fetchUsers,
     fetchReceipt: fetchReceipt,
     serverCall: serverCall,
+    allocateReceipt: allocateReceipt,
+    siteBase: siteBase,
     loadBilled: loadBilled,
     reloadBilled: reloadBilled,
     isBilled: isBilled,
