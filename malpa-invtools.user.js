@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Inventory Tools
 // @namespace    https://malpa.canary7.com
-// @version      1.1.3
+// @version      1.1.4
 // @description  Inventory supervisor tools inside Canary7 - book returns onto a container, un-receive a container, run or remove soft allocation, close Canary7's short-pick cycle counts, today's replen waves. Replaces the Retool "Inventory Tool Dashboard".
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -112,7 +112,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.1.3';
+  const VERSION = '1.1.4';
   const TAG = '[Malpa Inventory Tools]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const OUTBOUND = 'https://malpa.canary7.com/outbound/api/wms/v1/';
@@ -132,7 +132,6 @@
   const REPLEN_ORDER = ['Default Replenishment Template', 'Lou Lou Replenishment Template', 'Ecoy Replen'];
   const REPLEN_HIDDEN = ['little ripples uom replen'];   // template names left out of Today's replen (lower case)
   const REPLEN_CONCURRENCY = 3;
-  const RATE_MIN_HOURS = 0.25;            // a rate over less than 15 minutes is not shown as more than n / 0.25
   const RATE_MAX_GAP = 600;               // seconds: a longer gap between two moves is a break, not replen time
   const BNE_OFF = 10 * 3600;              // Brisbane, UTC+10, no daylight saving
   const DETAIL_EXPAND = 'job,job.user,job.jobInstructions,job.jobInstructions.item,job.jobInstructions.toLocation,fromLocation';
@@ -332,6 +331,7 @@
 
   const bneDay = (t) => new Date((t + BNE_OFF) * 1000).toISOString().slice(0, 10);
   const bneTime = (t) => t ? new Date((t + BNE_OFF) * 1000).toISOString().slice(11, 16) : '';
+  const bneTimeSec = (t) => t ? new Date((t + BNE_OFF) * 1000).toISOString().slice(11, 19) : '';
   const DETAIL_STATUS = { 1: 'Open', 2: 'In progress', 3: 'Done', 4: 'No job' };
 
   /** One replen-detail row -> what the accordion shows. users: {id: name}. */
@@ -362,27 +362,28 @@
    * rate. Only gaps of 10 minutes or less between two moves count as replen time; a longer gap
    * (a break, other work, the wait between waves) is left out, and the move after it is not
    * counted in the rate either, since its time is unknown. Rate = moves that came within 10
-   * minutes of the previous one / the time those gaps add up to (at least 15 minutes). No such
-   * move: no rate.
+   * minutes of the previous one / the time those gaps add up to. No minimum time: two moves a
+   * minute apart read 60/h. No such move (or only same-second moves): no rate.
    */
   function replenUsers(jobs, nowSec) {
     const today = bneDay(nowSec), by = {};
     for (const j of jobs || []) {
       if (!j || !j.done || !j.doneAt || j.doneById == null || bneDay(j.doneAt) !== today) continue;
-      const u = by[j.doneById] || (by[j.doneById] = { id: j.doneById, name: j.doneBy, done: 0, first: j.doneAt, last: j.doneAt, lastJob: j, times: [] });
+      const u = by[j.doneById] || (by[j.doneById] = { id: j.doneById, name: j.doneBy, done: 0, first: j.doneAt, last: j.doneAt, lastJob: j, moves: [] });
       u.done++;
-      u.times.push(j.doneAt);
+      u.moves.push(j);
       if (j.doneAt < u.first) u.first = j.doneAt;
       if (j.doneAt >= u.last) { u.last = j.doneAt; u.lastJob = j; }
     }
     return Object.keys(by).map(k => {
       const u = by[k];
-      const t = u.times.sort((a, b) => a - b);
-      let paced = 0, secs = 0;
-      for (let i = 1; i < t.length; i++) { const gap = t[i] - t[i - 1]; if (gap <= RATE_MAX_GAP) { paced++; secs += gap; } }
-      u.activeMins = Math.round(secs / 60);
-      u.rate = paced ? Math.round(paced / Math.max(secs / 3600, RATE_MIN_HOURS) * 10) / 10 : null;
-      delete u.times;
+      // moves: oldest first, each with its gap since the one before and whether it counts in the rate
+      u.moves = u.moves.slice().sort((a, b) => a.doneAt - b.doneAt || (a.id || 0) - (b.id || 0))
+        .map((j, i, arr) => { const gap = i ? j.doneAt - arr[i - 1].doneAt : null; return { job: j, at: j.doneAt, gap, counted: gap !== null && gap <= RATE_MAX_GAP }; });
+      let paced = 0, secs = 0, skipped = 0, skippedSecs = 0;
+      for (const m of u.moves) { if (m.counted) { paced++; secs += m.gap; } else if (m.gap !== null) { skipped++; skippedSecs += m.gap; } }
+      u.paced = paced; u.activeSecs = secs; u.gapsLeftOut = skipped; u.gapSecsLeftOut = skippedSecs;
+      u.rate = paced && secs > 0 ? Math.round(paced / (secs / 3600) * 10) / 10 : null;
       return u;
     }).sort((a, b) => b.done - a.done || b.last - a.last);
   }
@@ -397,7 +398,8 @@
     waves: null, wavesErr: null, wavesAt: 0,
     planJobs: {},    // plan id -> [replenJob]
     jobsErr: null, jobsLoading: false,
-    openPlans: {}    // plan id -> true while its accordion is open
+    openPlans: {},   // plan id -> true while its accordion is open
+    openUsers: {}    // user id -> true while their moves are showing
   };
   const R = { open: false, busy: null, expired: false, companies: null, profile: null, modal: null, users: null };
 
@@ -502,6 +504,16 @@
 .mit-table td.mono,.mit-table td.nw{white-space:nowrap}
 .mit-faint{color:var(--text-faint)}
 .mit-table tr.dim td{color:var(--text-faint)}
+.mit-users tr.mit-user-row{cursor:pointer}
+.mit-users tr.mit-user-row:hover td{background:var(--bg-hover)}
+.mit-users tr.mit-user-row.open td{background:var(--bg-subtle);border-bottom-color:transparent}
+.mit-users .mit-user-btn{all:unset;display:inline-flex;align-items:center;gap:8px;cursor:pointer;color:var(--text)}
+.mit-users .mit-user-btn:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}
+.mit-users tr.mit-user-row.open .mit-chev{transform:rotate(45deg)}
+.mit-users tr.mit-user-detail>td{padding:0;height:auto}
+.mit-users tr.mit-user-detail .mit-plan-body{border-top:0}
+.mit-moves td{height:30px}
+.mit-moves td.mit-gap-long{color:var(--warn-fg);font-weight:var(--fw-semibold)}
 .mit-head .mit-btn+.mit-btn{margin-left:6px}
 .mit-eyebrow{font-size:var(--t-xs);text-transform:uppercase;letter-spacing:.07em;color:var(--text-muted);font-weight:var(--fw-semibold);margin:4px 0}
 .mit-pill{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:var(--t-xs);font-weight:var(--fw-semibold);background:var(--warn-bg);color:var(--warn-fg)}
@@ -814,7 +826,7 @@
           replenishment_plan_id: pl.id, expand: DETAIL_EXPAND, fields: DETAIL_FIELDS, 'per-page': 200, page: p
         }), 200)));
         res.forEach((x, i) => {
-          if (x.status === 'fulfilled') S.planJobs[group[i].id] = x.value.filter(d => Number(d.replenishment_plan_id || group[i].id) === Number(group[i].id)).map(d => replenJob(d, users));
+          if (x.status === 'fulfilled') S.planJobs[group[i].id] = x.value.filter(d => Number(d.replenishment_plan_id || group[i].id) === Number(group[i].id)).map(d => Object.assign(replenJob(d, users), { planId: group[i].id, plan: group[i].template }));
           else { failed.push(group[i].id); if (isFatal(x.reason)) throw x.reason; }
         });
       }
@@ -1154,15 +1166,49 @@
         '<td class="nw">' + esc(j.doneBy) + '</td><td class="mono">' + esc(bneTime(j.doneAt)) + '</td></tr>').join('') +
       '</tbody></table>';
   }
+  /** 34 min 39 s / 3 min 1 s / 43 s */
+  function dur(secs) {
+    secs = Math.round(Number(secs) || 0);
+    const h = Math.floor(secs / 3600), m = Math.floor(secs % 3600 / 60), x = secs % 60;
+    return h ? h + ' h ' + m + ' min' : m ? m + ' min' + (x ? ' ' + x + ' s' : '') : x + ' s';
+  }
+  /** 0:43 / 31:08 / 1:02:10 */
+  function clock(secs) {
+    secs = Math.round(Number(secs) || 0);
+    const h = Math.floor(secs / 3600), m = Math.floor(secs % 3600 / 60), x = String(secs % 60).padStart(2, '0');
+    return h ? h + ':' + String(m).padStart(2, '0') + ':' + x : m + ':' + x;
+  }
+  function rateWhy(u) {
+    if (u.rate == null) return 'No two moves within 10 minutes of each other yet, so no rate.';
+    return plural(u.paced, 'move') + ' over ' + dur(u.activeSecs) + ' of replen time = ' + u.rate.toFixed(1) + ' per hour.' +
+      (u.gapsLeftOut ? ' Left out: the first move and ' + plural(u.gapsLeftOut, 'move') + ' after a gap over 10 minutes (' + dur(u.gapSecsLeftOut) + ').' : ' The first move is left out: there is nothing to time it against.');
+  }
+  function userMovesHtml(u) {
+    return '<div class="mit-sub">' + esc(rateWhy(u)) + '</div>' +
+      '<table class="mit-table mit-moves"><thead><tr><th class="num">#</th><th>Time</th><th class="num">Gap</th><th>Item</th><th>From</th><th>To</th><th class="num">Qty</th><th>Plan</th><th>In the rate</th></tr></thead><tbody>' +
+      u.moves.map((m, i) => {
+        const j = m.job, long = m.gap !== null && !m.counted;
+        return '<tr' + (m.counted ? '' : ' class="dim"') + '><td class="num">' + (i + 1) + '</td><td class="mono">' + esc(bneTimeSec(m.at)) + '</td>' +
+          '<td class="num mono' + (long ? ' mit-gap-long' : '') + '">' + (m.gap === null ? '' : esc(clock(m.gap))) + '</td>' +
+          '<td class="mono">' + esc(j.item || '-') + '</td><td class="mono">' + esc(j.from) + '</td><td class="mono">' + esc(j.to) + '</td>' +
+          '<td class="num">' + fmt(j.qty) + '</td><td class="nw">' + esc(j.plan || '') + '</td>' +
+          '<td class="nw">' + (m.counted ? '<span class="mit-tag ok">Counted</span>' : m.gap === null ? '<span class="mit-faint">First move</span>' : '<span class="mit-tag warn">Gap over 10 min</span>') + '</td></tr>';
+      }).join('') + '</tbody></table>';
+  }
   function replenUsersHtml() {
     const all = [];
     Object.keys(S.planJobs).forEach(k => all.push.apply(all, S.planJobs[k]));
     const users = replenUsers(all, Date.now() / 1000);
     if (!users.length) return '<div class="mit-empty">' + (S.jobsLoading ? 'Loading jobs...' : 'No replen moves done today yet.') + '</div>';
-    return '<table class="mit-table"><thead><tr><th>Replenisher</th><th class="num">Done today</th><th>Last replen</th><th class="num">Per hour</th></tr></thead><tbody>' +
-      users.map(u => '<tr><td>' + esc(u.name) + '</td><td class="num">' + fmt(u.done) + '</td>' +
-        '<td><span class="mono">' + esc(bneTime(u.last)) + '</span> <span class="mit-faint">' + esc(u.lastJob.item) + (u.lastJob.to ? ' &rarr; ' + esc(u.lastJob.to) : '') + '</span></td>' +
-        '<td class="num" title="' + (u.rate == null ? 'No two moves within 10 minutes of each other yet' : esc(u.activeMins + ' min of replen time counted')) + '">' + (u.rate == null ? '<span class="mit-faint">-</span>' : '<b>' + u.rate.toFixed(1) + '</b>') + '</td></tr>').join('') +
+    return '<table class="mit-table mit-users"><thead><tr><th>Replenisher</th><th class="num">Done today</th><th>Last replen</th><th class="num">Per hour</th></tr></thead><tbody>' +
+      users.map(u => {
+        const isOpen = !!S.openUsers[u.id];
+        return '<tr class="mit-user-row' + (isOpen ? ' open' : '') + '" data-act="user" data-id="' + esc(u.id) + '"><td><button class="mit-user-btn" data-act="user" data-id="' + esc(u.id) + '" aria-expanded="' + isOpen + '">' +
+            '<span class="mit-chev" aria-hidden="true"></span>' + esc(u.name) + '</button></td><td class="num">' + fmt(u.done) + '</td>' +
+          '<td><span class="mono">' + esc(bneTime(u.last)) + '</span> <span class="mit-faint">' + esc(u.lastJob.item) + (u.lastJob.to ? ' &rarr; ' + esc(u.lastJob.to) : '') + '</span></td>' +
+          '<td class="num" title="' + esc(rateWhy(u)) + '">' + (u.rate == null ? '<span class="mit-faint">-</span>' : '<b>' + u.rate.toFixed(1) + '</b>') + '</td></tr>' +
+          (isOpen ? '<tr class="mit-user-detail"><td colspan="4"><div class="mit-plan-body">' + userMovesHtml(u) + '</div></td></tr>' : '');
+      }).join('') +
       '</tbody></table>';
   }
 
@@ -1217,7 +1263,7 @@
         (S.wavesErr ? '<div class="mit-callout err">' + esc(S.wavesErr) + '</div>' : '') +
         (S.jobsErr ? '<div class="mit-callout err">' + esc(S.jobsErr) + '</div>' : '') +
         (S.waves ? '<div class="mit-eyebrow">Replenishers today</div>' + replenUsersHtml() +
-            '<p class="mit-hint">Per hour counts only the time between moves made within 10 minutes of each other: breaks, other work and the wait between waves are left out (at least 15 minutes is counted). Counts the jobs of today\'s plans, done in Malpa Replen or Canary7\'s own screen.</p>' +
+            '<p class="mit-hint">Per hour counts only the time between moves made within 10 minutes of each other: breaks, other work and the wait between waves are left out. Counts the jobs of today\'s plans, done in Malpa Replen or Canary7\'s own screen.</p>' +
             '<div class="mit-eyebrow">6:00 replen</div>' + wavesTable(S.waves.wave1) + '<div class="mit-eyebrow">12:00 replen</div>' + wavesTable(S.waves.wave2)
           : (S.wavesErr ? '' : '<div class="mit-empty">Loading...</div>')) +
       '</div></section>' +
@@ -1245,6 +1291,7 @@
     if (act === 'cc-close') return closeShortPickCounts();
     if (act === 'waves') return loadWaves();
     if (act === 'open-replen') return openMalpaReplen();
+    if (act === 'user') { const id = t.dataset.id; if (S.openUsers[id]) delete S.openUsers[id]; else S.openUsers[id] = true; return render(); }
     if (act === 'plan') { const id = t.dataset.id; if (S.openPlans[id]) delete S.openPlans[id]; else S.openPlans[id] = true; return render(); }
   }
   function onInput(e) {
