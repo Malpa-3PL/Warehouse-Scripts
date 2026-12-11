@@ -33,17 +33,32 @@ Now it is one call to **canary7-proxy on the VM** (`http://192.168.1.27:8790`),
 
 ## The ticket
 
+Word for word what the Retool workflow sent (checked against tickets 50811, 50929 and 50930):
+
+> **Receipt VAN4520-9 Has Arrived at the Warehouse**
+>
+> Hey team,
+>
+> Receipt VAN4520-9 has arrived to Malpa today.
+>
+> The team will begin processing this receipt when they are able. You will be notified upon
+> completion of this receipt.
+>
+> Kind regards.
+
 Requester = the client's contact, organisation = theirs, public comment by and assigned to
-Inventory Management, status pending, Order / ASN Number = the receipt, tag
-`receipt_date_setter`. The words are set on the VM, no code change needed:
+Inventory Management (Zendesk adds that agent's newsletter signature), status pending, priority
+normal, Detailed Request Type = ASN query. The receipt number is in capitals.
+
+To change it later, set these in `proxy.env` on the VM and restart; no code change needed:
 
 | `proxy.env` | Default |
 |---|---|
-| `RECEIPTDATE_ZENDESK_SUBJECT` | `Delivery received - {receipt_num}` |
-| `RECEIPTDATE_ZENDESK_BODY` | HTML: the delivery arrived on `{date}` and is being received; we will update the ticket when it is available for orders |
+| `RECEIPTDATE_ZENDESK_SUBJECT` | `Receipt {receipt_num} Has Arrived at the Warehouse` |
+| `RECEIPTDATE_ZENDESK_BODY` | the HTML above |
 | `RECEIPTDATE_ZENDESK_TYPE_FIELD_ID` / `_TYPE_VALUE` | Detailed Request Type = `drt_asn_query` (set `_TYPE_VALUE=` to leave it off) |
-| `RECEIPTDATE_ZENDESK_ASN_FIELD_ID` | `20404017733913` |
-| `RECEIPTDATE_ZENDESK_STATUS` / `_TAGS` | `pending` / `receipt_date_setter` |
+| `RECEIPTDATE_ZENDESK_STATUS` / `_PRIORITY` | `pending` / `normal` |
+| `RECEIPTDATE_ZENDESK_ASN_FIELD_ID` / `_TAGS` | off (the Retool tickets set neither; `20404017733913` is Order / ASN Number) |
 
 `{receipt_num}`, `{company_code}` and `{date}` are filled in. Zendesk and the requester map reuse
 what Suspense and Receival Log already set (`ZENDESK_EMAIL`, `ZENDESK_API_TOKEN`, `METABASE_*`).
