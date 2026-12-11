@@ -2,7 +2,7 @@
 
 A Tampermonkey userscript that adds **Malpa Inventory Tools** to the Canary7 sidebar. It replaces the
 Retool app "Inventory Tool Dashboard" and runs inside Canary7 with your own Canary7 login. Nothing
-in it holds a key. Version 1.1.4.
+in it holds a key. Version 1.1.5.
 
 It opens as its own tab at the end of Canary7's tab bar. Everything that changes Canary7 shows what
 it will do and asks first. Writes only happen in warehouse 10 (Darra).
@@ -56,13 +56,13 @@ are left out, and so are their moves in the replenishers table.
 
 - **Replenishers today**: everyone who finished a replen move in today's plans, with how many,
   their last move (time, item, to-location) and their **rate per hour**. Only the time between
-  moves made within **10 minutes** of each other counts: a longer gap (a break, other work, the
+  moves made within **20 minutes** of each other counts: a longer gap (a break, other work, the
   wait between the 6:00 and 12:00 waves) is left out, and so is the move straight after it, since
   how long that one took is unknown. There is no minimum time, so a short run reads high (two
-  moves a minute apart is 60/h). No rate until two moves land within 10 minutes of each other.
+  moves a minute apart is 60/h). No rate until two moves land within 20 minutes of each other.
   Hover the rate to see how many moves and minutes it is based on. **Click a replenisher** to
   open their moves: each one's time, the gap since the move before, item, from, to, quantity,
-  plan, and whether it counted in the rate (first move, gap over 10 minutes, or counted). Moves made in Malpa Replen and in Canary7's own replen
+  plan, and whether it counted in the rate (first move, gap over 20 minutes, or counted). Moves made in Malpa Replen and in Canary7's own replen
   screen both count.
 - **Each plan opens** to its jobs: item, from, to, quantity, status, who it is assigned to, and
   who finished it and when. Open jobs come first. The bar shows how much of the plan is done.
