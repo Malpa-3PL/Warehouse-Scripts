@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.10.1
+// @version      1.10.2
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -176,7 +176,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.10.1';
+  const VERSION = '1.10.2';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -2416,7 +2416,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
         '<td rowspan="' + b.counts.length + '"><b class="mcc-mono">' + esc(b.location_code) + '</b><span class="mcc-sub">' + esc(b.plan_no) + '</span>' + captainPill(b) + '<div class="mcc-binacts"><button class="mcc-btn sm primary" data-act="reconcile" data-id="' + esc(b.key) + '">Reconcile</button>' +
         (captainForReady(b) ? '<button class="mcc-btn sm" data-act="send-captain" data-id="' + esc(b.key) + '">Send to ' + esc(captainForReady(b).name) + '</button>' : '') + '</div></td>' : '') +
         '<td class="mcc-mono">' + esc(itemCode(c)) + '<span class="mcc-sub">' + esc([(c.company && c.company.company_code) || '', uomName(c)].filter(Boolean).join(' · ')) + '</span></td>' +
-        '<td class="mcc-num">' + fmt(c.on_hand_quantity_at_count) + '</td><td class="mcc-num">' + fmt(c.counted_quantity) + (c.countedUser && c.countedUser.name ? '<span class="mcc-sub">' + esc(c.countedUser.name) + '</span>' : '') + '</td></tr>').join('')).join('') +
+        '<td class="mcc-num">' + fmt(inUom(c, c.on_hand_quantity_at_count)) + '</td><td class="mcc-num">' + fmt(inUom(c, c.counted_quantity)) + (c.countedUser && c.countedUser.name ? '<span class="mcc-sub">' + esc(c.countedUser.name) + '</span>' : '') + '</td></tr>').join('')).join('') +
       '</tbody></table></div>';
     }
     h += '</div><div class="mcc-panel"><div class="mcc-panel-head"><h2>With the captain</h2>' + (wc.length ? '<span class="mcc-pill">' + wc.length + '</span>' : '') + '</div>';
@@ -2453,10 +2453,17 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
     await loadPlans();
   }
 
-  /** Canary7 keeps difference_at_count as system - counted; its own dialog offers the opposite as the change. */
+  /** Eaches -> the count's own UOM. Canary7 keeps counts in eaches but reconciles in the UOM
+   *  ('units'), as its own dialog does: an Outer of 20 holding 100 eaches is 5; -100 would ask
+   *  for 2,000 ("quantity not enough", A16-B23-S42, 16 Dec 2026). */
+  function inUom(c, n) {
+    const f = Number(c.itemUnitOfMeasure && c.itemUnitOfMeasure.factor) || 1;
+    return Math.round(((Number(n) || 0) / f) * 1e6) / 1e6;
+  }
+  /** Canary7 keeps difference_at_count as system - counted; its own dialog offers the opposite as the change, in the UOM. */
   function suggestedAmount(c) {
-    if (c.difference_at_count !== null && c.difference_at_count !== undefined && c.difference_at_count !== '' && Number.isFinite(Number(c.difference_at_count))) return -Number(c.difference_at_count);
-    return (Number(c.counted_quantity) || 0) - (Number(c.on_hand_quantity_at_count) || 0);
+    if (c.difference_at_count !== null && c.difference_at_count !== undefined && c.difference_at_count !== '' && Number.isFinite(Number(c.difference_at_count))) return -inUom(c, c.difference_at_count);
+    return inUom(c, c.counted_quantity) - inUom(c, c.on_hand_quantity_at_count);
   }
   async function loadAdjLists() {
     if (R.adjTypes && R.reasons) return;
@@ -2493,7 +2500,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       const v = String(r.amount).trim(), n = Number(v);
       if (v === '' || !Number.isFinite(n)) return 'Enter the change for ' + itemCode(c) + ', or choose No adjustment.';
       if (!Number.isInteger(n) && !Number(c.itemUnitOfMeasure && c.itemUnitOfMeasure.allow_partial_units)) return itemCode(c) + ' is counted in whole ' + (uomName(c) || 'units') + '.';
-      if ((Number(c.on_hand_quantity_at_count) || 0) + n < 0) return 'That would leave less than 0 of ' + itemCode(c) + '.';
+      if (inUom(c, c.on_hand_quantity_at_count) + n < 0) return 'That would leave less than 0 of ' + itemCode(c) + '.';
     }
     const adj = sh.counts.some(c => sh.rows[c.id].mode === 'adjust' && Number(sh.rows[c.id].amount) !== 0);
     if (adj && !sh.typeId) return 'Choose an adjustment type.';
@@ -2926,12 +2933,12 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
   const RC_MODES = [['adjust', 'Adjust'], ['none', 'No adjustment'], ['delete', 'Delete']];
   function newStockText(c, r) {
     const n = Number(String(r.amount).trim());
-    return String(r.amount).trim() !== '' && Number.isFinite(n) ? 'Stock becomes ' + fmt((Number(c.on_hand_quantity_at_count) || 0) + n) : '';
+    return String(r.amount).trim() !== '' && Number.isFinite(n) ? 'Stock becomes ' + fmt(inUom(c, c.on_hand_quantity_at_count) + n) : '';
   }
   function reconcileRow(c, r) {
     const code = itemCode(c);
     return '<div class="mcc-rcitem"><div class="mcc-rchead"><span><b class="mcc-mono">' + esc(code) + '</b><span class="mcc-sub">' + esc([(c.company && c.company.company_code) || '', uomName(c)].filter(Boolean).join(' · ')) + '</span></span>' +
-      '<span class="mcc-rcnums"><span>System <b>' + fmt(c.on_hand_quantity_at_count) + '</b></span><span>Counted <b>' + fmt(c.counted_quantity) + '</b></span></span></div>' +
+      '<span class="mcc-rcnums"><span>System <b>' + fmt(inUom(c, c.on_hand_quantity_at_count)) + '</b></span><span>Counted <b>' + fmt(inUom(c, c.counted_quantity)) + '</b></span></span></div>' +
       '<div class="mcc-seg" role="group" aria-label="What to do with ' + esc(code) + '">' + RC_MODES.map(([k, l]) =>
         '<button data-act="rc-mode" data-id="' + c.id + '" data-mode="' + k + '" aria-pressed="' + (r.mode === k) + '">' + l + '</button>').join('') + '</div>' +
       (r.mode === 'adjust' ? '<div class="mcc-rcamt"><label><span class="mcc-flabel">Change by</span><input class="mcc-inp" data-act="rc-amt" data-id="' + c.id + '" value="' + esc(r.amount) + '" aria-label="Change ' + esc(code) + ' by"></label>' +
