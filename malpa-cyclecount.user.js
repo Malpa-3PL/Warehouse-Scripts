@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Malpa Cycle Count
 // @namespace    https://malpa.canary7.com
-// @version      1.10.0
+// @version      1.10.1
 // @description  Cycle counting for Canary7 WMS - blind scan-and-count on the TC51, recipe-style count builder with a live preview, cycle count captain, and "client fully counted" adjustment warnings
 // @author       Malpa 3PL
 // @homepageURL  https://github.com/Malpa-3PL/Warehouse-Scripts
@@ -176,7 +176,7 @@
   // ---------------------------------------------------------------------------
   // 0. CONSTANTS
   // ---------------------------------------------------------------------------
-  const VERSION = '1.10.0';
+  const VERSION = '1.10.1';
   const TAG = '[Malpa Cycle Count]';
   const API = 'https://stgauth.canary7.com/index.php?r=';
   const PROXY = 'http://192.168.1.27:8790';
@@ -480,7 +480,9 @@
       Array.from(all).sort((a, b) => (byLoc.get(a)[0].seq - byLoc.get(b)[0].seq) || natCmp(byLoc.get(a)[0].code, byLoc.get(b)[0].code)).forEach(loc => {
         if (used.has(loc)) { out.taken++; return; }
         const recs = byLoc.get(loc);
-        if (recs.some(r => r.open)) { out.busy++; return; }
+        // 1.10.1: a bin already in an open plan is counted anyway (Canary7's "Exclude locations within
+        // a Plan that is Not Closed" is off), and said.
+        if (recs.some(r => r.open)) out.busy++;
         used.set(loc, idx);
         out.locs.push(loc);
         if (!hit.has(loc)) out.extra.add(loc);
@@ -1888,7 +1890,7 @@ body.mcc-dragging,body.mcc-dragging *{cursor:grabbing!important;user-select:none
       if (p.extra.size) bits.push('+' + fmt(p.extra.size) + ' other bin' + (p.extra.size === 1 ? '' : 's') + ' holding the same items (Also count)');
       if (p.empty) bits.push(fmt(p.empty) + ' empty');
       if (p.taken) bits.push(fmt(p.taken) + ' taken by earlier steps');
-      if (p.busy) bits.push(fmt(p.busy) + ' already being counted');
+      if (p.busy) bits.push(fmt(p.busy) + ' also in an open plan');
       pvh = '<div class="mcc-pvline">' + n('locs', p.locs.length === 1 ? 'bin' : 'bins') + ' · ' + n('records', 'records') + ' · ' + n('units', 'units') + '</div>' +
         '<div class="mcc-hint">' + bits.join(' · ') + '</div><div class="mcc-row">' + profilePills(p.byProfile, true) + '</div>' +
         (S.pvProf != null ? '<div class="mcc-row"><span class="mcc-hint">Showing only ' + esc(profileName(S.pvProf)) + ': ' + fmt(profFilter(p, pv.profOf).locs.length) + ' of ' + fmt(p.locs.length) + ' bins.</span><button class="mcc-btn sm ghost" data-act="pv-prof" data-id="' + esc(S.pvProf) + '">Show all</button></div>' : '') +
