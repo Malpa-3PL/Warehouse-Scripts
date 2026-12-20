@@ -1702,7 +1702,7 @@
     { key: 'carton_receival', label: 'Carton receival',
       note: 'delivered on a multi sku pallet, or no pallet', kids: [
       { key: 'carton_qty_0_14',  kind: 'qty', label: 'Carton quantity, 0–14kg',  unit: 'cartons' },
-      { key: 'carton_qty_14_25', kind: 'qty', label: 'Carton quantity, 14–25kg', unit: 'cartons' },
+      { key: 'carton_qty_14_25', kind: 'qty', label: 'Carton quantity, 14–25kg', unit: 'cartons' }, // gitleaks:allow (form field key)
     ] },
     { key: 'pallet_receival', label: 'Pallet receival', note: 'single sku pallet', kids: [
       { key: 'pallet_qty',         kind: 'qty', label: 'Pallet quantity', unit: 'pallets' },
