@@ -157,6 +157,48 @@ def rows_as_dicts(body: dict) -> list:
     return [dict(zip(cols, r)) for r in rows]
 
 
+# -----------------------------------------------------------------------------
+# Metabase 0.65: every card parameter carries its template tag's own id
+# -----------------------------------------------------------------------------
+# 0.65 rejects a card parameter with no `id`, and SILENTLY DROPS one whose id matches none of the
+# card's template tags (the card then runs without that filter). So the id is read from the card,
+# never made up, and a tag the card does not declare is refused rather than sent. 0.56 accepts the
+# id and ignores ?legacy-mbql, so this is safe on both sides of the upgrade. Kept in this file, not
+# a shared module, so the route still deploys with one `cp`.
+_TAG_ID_TTL = 600   # seconds; a tag's id changes only if the tag is deleted and re-made
+_tag_ids: dict = {}  # card id -> (fetched_at, {tag name: tag id})
+
+
+def _card_tag_ids(card: dict) -> dict:
+    dq = (card or {}).get("dataset_query") or {}
+    tags = (dq.get("native") or {}).get("template-tags")
+    if tags is None and dq.get("stages"):
+        tags = (dq["stages"][0] or {}).get("template-tags")
+    return {n: t["id"] for n, t in (tags or {}).items() if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]}
+
+
+def _with_tag_ids(card_id, params: list, now: float | None = None) -> list:
+    """`params` with each one's `id` set from the card. Raises ValueError for a tag the card lacks."""
+    if not params:
+        return params
+    now = time.time() if now is None else now
+    hit = _tag_ids.get(str(card_id))
+    if hit is None or now - hit[0] >= _TAG_ID_TTL:
+        c = _cfg()
+        r = requests.get(f"{c['metabase_url']}/api/card/{card_id}", params={"legacy-mbql": "true"},
+                         headers={"x-api-key": c["metabase_key"]}, timeout=TIMEOUT)
+        r.raise_for_status()
+        hit = (now, _card_tag_ids(r.json()))
+        _tag_ids[str(card_id)] = hit
+    out = []
+    for p in params:
+        name = p["target"][1][1]
+        if name not in hit[1]:
+            raise ValueError(f"card {card_id} has no template tag {name!r} with an id")
+        out.append({**p, "id": hit[1][name]})
+    return out
+
+
 def run_card(card_id: str, params: list) -> list:
     """Run a card, never from Metabase's result cache.
 
@@ -167,7 +209,7 @@ def run_card(card_id: str, params: list) -> list:
     r = requests.post(
         f"{c['metabase_url']}/api/card/{card_id}/query",
         headers={"x-api-key": c["metabase_key"], "Content-Type": "application/json"},
-        json={"parameters": params, "ignore_cache": True},
+        json={"parameters": _with_tag_ids(card_id, params), "ignore_cache": True},
         timeout=TIMEOUT,
     )
     r.raise_for_status()
