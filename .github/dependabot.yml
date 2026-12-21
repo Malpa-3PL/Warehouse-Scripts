@@ -1,15 +1,16 @@
 # Dependabot version updates. Security updates (for known vulnerabilities) are switched on in
-# the repo settings and arrive whenever an advisory lands; these are the routine weekly bumps.
-# Minor and patch bumps come grouped into one pull request so they do not pile up.
+# the repo settings and still arrive whenever an advisory lands; these are the routine bumps.
+# Monthly, and at most ONE open pull request per ecosystem: every pull request runs CI, and the
+# weekly first run on 21 Dec 2026 opened about 30 across the org's repos at once, just before
+# GitHub stopped running the org's Actions for billing. Minor and patch bumps come grouped; GitHub Actions bumps all come as one.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
       timezone: Australia/Brisbane
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     groups:
-      minor-and-patch:
-        update-types: [minor, patch]
+      actions:
+        patterns: ["*"]
