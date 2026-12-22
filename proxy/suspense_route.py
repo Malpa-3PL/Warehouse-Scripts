@@ -179,6 +179,8 @@ def _card_tag_ids(card: dict) -> dict:
 
 def _with_tag_ids(card_id, params: list, now: float | None = None) -> list:
     """`params` with each one's `id` set from the card. Raises ValueError for a tag the card lacks."""
+    # 22 Dec 2026: GET /api/card/:id froze Metabase, and 0.56.5 needs no ids. See docs before 0.65.
+    return params
     if not params:
         return params
     now = time.time() if now is None else now
